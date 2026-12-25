@@ -1,0 +1,6 @@
+{
+  "name": "Cerra API",
+  "description": "AI gateway platform with usage dashboard, free OpenRouter models explorer, Cerra AI assistant, balance top-up, and account profile management.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

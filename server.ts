@@ -1,0 +1,5061 @@
+import express from 'express';
+import dotenv from 'dotenv';
+import path from 'path';
+import fs from 'fs';
+import crypto from 'crypto';
+import { fileURLToPath } from 'url';
+import { GoogleGenAI } from '@google/genai';
+import { Resend } from 'resend';
+import {
+  findSupabaseUserByEmail,
+  isSupabaseConfigured,
+  upsertSupabaseUser,
+} from './src/lib/supabaseServer.ts';
+
+dotenv.config();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const app = express();
+app.use(express.json({ limit: '15mb' }));
+
+const PORT = Number(process.env.PORT) || 3000;
+
+// Shared Gemini client (server-side only)
+function getGeminiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY is not configured on the server.');
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+}
+
+// Dedicated v1beta clients for audio (TTS/transcribe) and media (Lyria/Omni video)
+let _audioAi: GoogleGenAI | null = null;
+function getAudioAiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY is not configured on the server.');
+  }
+  if (!_audioAi) {
+    _audioAi = new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+  }
+  return _audioAi;
+}
+
+let _mediaBetaAi: GoogleGenAI | null = null;
+function getMediaBetaAiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY is not configured on the server.');
+  }
+  if (!_mediaBetaAi) {
+    _mediaBetaAi = new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: { timeout: 300_000, headers: { 'User-Agent': 'aistudio-build' } },
+    });
+  }
+  return _mediaBetaAi;
+}
+
+// Types for OpenRouter & xKiro free models
+interface OpenRouterModelRaw {
+  id: string;
+  name?: string;
+  description?: string;
+  context_length?: number;
+  expiration_date?: string | null;
+  status?: string;
+  created?: number;
+  architecture?: {
+    modality?: string;
+    input_modalities?: string[];
+    output_modalities?: string[];
+    tokenizer?: string;
+  };
+  pricing?: {
+    prompt?: string;
+    completion?: string;
+    request?: string;
+    image?: string;
+  };
+  top_provider?: {
+    context_length?: number;
+    max_completion_tokens?: number | null;
+    is_moderated?: boolean;
+  };
+}
+
+interface XKiroModelRaw {
+  id: string;
+  display_name?: string;
+  description?: string;
+  owned_by?: string;
+  modality?: string;
+  access_tier?: string;
+  maintenance_until?: string | null;
+  status?: string;
+  available?: boolean;
+  context_length?: number;
+  max_output_tokens?: number | null;
+  created?: number;
+  pricing?: {
+    input?: number | string;
+    output?: number | string;
+  };
+  capabilities?: {
+    vision?: boolean;
+    tools?: boolean;
+    reasoning?: boolean;
+    web_search?: Record<string, boolean> | boolean;
+  };
+}
+
+interface YuianaiModelEntry {
+  id: string;
+  name?: string;
+  provider?: string;
+  specLabel?: string;
+  ctxNum?: number;
+  outNum?: number;
+  vision?: boolean;
+  unlimitedOnly?: boolean;
+  inputPrice?: number;
+  outputPrice?: number;
+}
+
+interface YuianaiStatsItem {
+  model?: string;
+  requests?: number;
+  updated_at?: number;
+  health?: {
+    status?: string;
+    consec_fail?: number;
+  };
+}
+
+export type ModelSource = 'openrouter' | 'xkiro' | 'yuianai' | 'gemini';
+
+export interface CerraModel {
+  id: string;
+  name: string;
+  provider: string;
+  group: string;
+  source: ModelSource;
+  description: string;
+  contextLength: number;
+  maxOutputTokens: number | null;
+  inputPrice: string;
+  outputPrice: string;
+  requestPrice?: string;
+  tier: 'free' | 'paid';
+  status: 'active' | 'maintenance';
+  maintenanceUntil?: string | null;
+  inputModalities: string[];
+  outputModalities: string[];
+  capabilities: string[];
+  created: number;
+}
+
+function isBlockedModel(id?: string, name?: string): boolean {
+  const combined = `${id || ''} ${name || ''}`.toLowerCase();
+  return combined.includes('iceman');
+}
+
+function deriveCapabilities(opts: {
+  id: string;
+  name?: string;
+  inputModalities: string[];
+  outputModalities: string[];
+  vision?: boolean;
+  reasoning?: boolean;
+  tools?: boolean;
+  webSearch?: boolean;
+}): string[] {
+  const caps = new Set<string>();
+  const lower = `${opts.id} ${opts.name || ''}`.toLowerCase();
+  if (opts.inputModalities.includes('text') || opts.outputModalities.includes('text')) {
+    caps.add('chat');
+  }
+  if (opts.vision || opts.inputModalities.includes('image') || opts.outputModalities.includes('image')) {
+    caps.add('vision');
+  }
+  if (opts.inputModalities.includes('video') || opts.outputModalities.includes('video')) {
+    caps.add('video');
+  }
+  if (opts.inputModalities.includes('audio') || opts.outputModalities.includes('audio') || lower.includes('lyria') || lower.includes('lyra')) {
+    caps.add('audio');
+  }
+  if (opts.reasoning || /r1|reason|think|intellect/i.test(lower)) {
+    caps.add('reasoning');
+  }
+  if (/coder|codestral|\bcode\b/i.test(lower)) {
+    caps.add('code');
+  }
+  if (opts.tools) {
+    caps.add('tools');
+  }
+  if (opts.webSearch) {
+    caps.add('web_search');
+  }
+  return Array.from(caps);
+}
+
+// Shared normalization helpers matching src/lib/modelGroups.ts
+function cleanDisplayName(raw: string): string {
+  return (raw || '')
+    .replace(/\s*\([^)]*\)\s*/g, ' ')
+    .replace(/\s*\[[^\]]*\]\s*/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/:\s*$/, '')
+    .trim();
+}
+
+function normalizeGroupSlug(raw: string, modelId?: string): string {
+  const combined = `${raw || ''} ${modelId || ''}`.toLowerCase().replace(/^~+/, '').trim();
+  const base = (raw || '').toLowerCase().replace(/^~+/, '').trim();
+
+  if (base.includes('qwen') || combined.includes('qwen/')) return 'qwen';
+  if (base.includes('meta') || base.includes('llama') || combined.includes('meta-llama/')) return 'meta';
+  if (base.includes('google') || base.includes('gemini') || combined.startsWith('google/') || combined.startsWith('gemini/')) return 'google';
+  if (base.includes('nvidia') || combined.includes('nvidia/')) return 'nvidia';
+  if (base.includes('cohere') || combined.includes('cohere/')) return 'cohere';
+  if (base.includes('deepseek') || combined.includes('deepseek')) return 'deepseek';
+  if (base.includes('mistral') || combined.includes('mistral')) return 'mistral';
+  if (base.includes('z-ai') || base.includes('zai') || base.includes('zhipu') || base.includes('glm') || combined.includes('glm')) return 'z-ai';
+  if (base.includes('openai') || combined.includes('openai/')) return 'openai';
+  if (base.includes('anthropic') || combined.includes('anthropic/')) return 'anthropic';
+  if (base.includes('microsoft') || combined.includes('microsoft/')) return 'microsoft';
+  if (base.includes('amazon') || combined.includes('amazon/')) return 'amazon';
+  if (base.includes('minimax') || combined.includes('minimax/')) return 'minimax';
+  if (base.includes('moonshot') || base.includes('kimi') || combined.includes('moonshot')) return 'moonshot';
+  if (base.includes('tencent') || combined.includes('tencent/')) return 'tencent';
+  if (base === 'x-ai' || base === 'xai' || combined.includes('x-ai/') || combined.includes('grok')) return 'x-ai';
+  if (base.includes('xiaomi') || combined.includes('xiaomi/')) return 'xiaomi';
+  if (base.includes('prime-intellect') || base.includes('prime')) return 'prime-intellect';
+  if (base.includes('particle')) return 'particle-ai';
+  if (base.includes('recursive')) return 'recursive';
+  if (base.includes('liquid')) return 'liquid';
+  if (base.includes('scaledown')) return 'scaledown';
+  if (base.includes('stealth')) return 'stealth';
+  if (base.includes('reflection')) return 'reflection';
+  if (base.includes('subquadratic')) return 'subquadratic';
+  if (base.includes('sensenova')) return 'sensenova';
+  if (base.includes('openrouter')) return 'openrouter';
+  if (base.includes('inferway')) return 'qwen';
+  if (base.includes('yuianai') || combined.startsWith('yuianai/')) return 'yuianai';
+  return base || 'other';
+}
+
+const GROUP_LABELS: Record<string, string> = {
+  qwen: 'Qwen',
+  meta: 'Meta',
+  google: 'Google',
+  nvidia: 'NVIDIA',
+  cohere: 'Cohere',
+  deepseek: 'DeepSeek',
+  mistral: 'Mistral',
+  'z-ai': 'Z.ai',
+  openai: 'OpenAI',
+  anthropic: 'Anthropic',
+  microsoft: 'Microsoft',
+  amazon: 'Amazon',
+  minimax: 'MiniMax',
+  moonshot: 'Moonshot AI',
+  tencent: 'Tencent',
+  'x-ai': 'xAI',
+  xiaomi: 'Xiaomi',
+  'prime-intellect': 'Prime Intellect',
+  'particle-ai': 'Particle AI',
+  recursive: 'Recursive',
+  liquid: 'Liquid AI',
+  scaledown: 'ScaleDown',
+  stealth: 'Stealth',
+  reflection: 'Reflection',
+  subquadratic: 'Subquadratic',
+  sensenova: 'SenseNova',
+  yuianai: 'Cerra Special',
+  openrouter: 'Auto Router',
+  other: 'Lainnya',
+};
+
+function formatGroupLabel(slug: string): string {
+  if (GROUP_LABELS[slug]) return GROUP_LABELS[slug];
+  return cleanDisplayName(
+    slug
+      .split(/[-_]+/)
+      .filter(Boolean)
+      .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+      .join(' ')
+  );
+}
+
+// Pay-as-you-go pricing helper (per 1K tokens in IDR)
+const PAYG_RATE_INPUT_PER_1K_IDR = 45;
+const PAYG_RATE_OUTPUT_PER_1K_IDR = 90;
+
+function calculatePayAsYouGoIDR(inputTokens: number, outputTokens: number): number {
+  const cost =
+    (Math.max(0, inputTokens) / 1000) * PAYG_RATE_INPUT_PER_1K_IDR +
+    (Math.max(0, outputTokens) / 1000) * PAYG_RATE_OUTPUT_PER_1K_IDR;
+  return Math.max(1, Math.round(cost));
+}
+
+// Persistent server-side wallet & QRIS credit ledger
+interface WalletDepositRecord {
+  id: string;
+  reference: string;
+  date: string;
+  method: string;
+  amount: number;
+  status: 'completed' | 'pending';
+}
+
+const DEFAULT_FREE_TOKENS = 0;
+
+interface WalletState {
+  balanceIdr: number;
+  totalSpendIdr: number;
+  totalRequests: number;
+  totalOutputTokens: number;
+  freeTokensRemaining: number;
+  creditedTransactionIds: string[];
+  deposits: WalletDepositRecord[];
+}
+
+interface AccountAuthState {
+  email: string;
+  passwordSalt: string;
+  passwordHash: string;
+  passwordUpdatedAt: string;
+}
+
+const DATA_DIR = path.resolve(__dirname, '.data');
+const WALLET_FILE = path.resolve(DATA_DIR, 'wallet.json');
+const ACCOUNT_FILE = path.resolve(DATA_DIR, 'account.json');
+if (!WALLET_FILE.startsWith(DATA_DIR + path.sep) || !ACCOUNT_FILE.startsWith(DATA_DIR + path.sep)) {
+  throw new Error('Invalid server data storage path.');
+}
+
+function loadWalletState(): WalletState {
+  try {
+    if (!fs.existsSync(WALLET_FILE)) {
+      return {
+        balanceIdr: 0,
+        totalSpendIdr: 0,
+        totalRequests: 0,
+        totalOutputTokens: 0,
+        freeTokensRemaining: DEFAULT_FREE_TOKENS,
+        creditedTransactionIds: [],
+        deposits: [],
+      };
+    }
+    const parsed = JSON.parse(fs.readFileSync(WALLET_FILE, 'utf8')) as Partial<WalletState>;
+    return {
+      balanceIdr: typeof parsed.balanceIdr === 'number' && Number.isFinite(parsed.balanceIdr) ? Math.max(0, Math.round(parsed.balanceIdr)) : 0,
+      totalSpendIdr: typeof parsed.totalSpendIdr === 'number' && Number.isFinite(parsed.totalSpendIdr) ? Math.max(0, Math.round(parsed.totalSpendIdr)) : 0,
+      totalRequests: typeof parsed.totalRequests === 'number' && Number.isFinite(parsed.totalRequests) ? Math.max(0, Math.round(parsed.totalRequests)) : 0,
+      totalOutputTokens: typeof parsed.totalOutputTokens === 'number' && Number.isFinite(parsed.totalOutputTokens) ? Math.max(0, Math.round(parsed.totalOutputTokens)) : 0,
+      freeTokensRemaining: 0,
+      creditedTransactionIds: Array.isArray(parsed.creditedTransactionIds) ? parsed.creditedTransactionIds.filter((x): x is string => typeof x === 'string') : [],
+      deposits: Array.isArray(parsed.deposits) ? parsed.deposits : [],
+    };
+  } catch {
+    return {
+      balanceIdr: 0,
+      totalSpendIdr: 0,
+      totalRequests: 0,
+      totalOutputTokens: 0,
+      freeTokensRemaining: DEFAULT_FREE_TOKENS,
+      creditedTransactionIds: [],
+      deposits: [],
+    };
+  }
+}
+
+function saveWalletState(wallet: WalletState): void {
+  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+  const tmp = path.resolve(DATA_DIR, `wallet.${process.pid}.${Date.now()}.tmp`);
+  if (!tmp.startsWith(DATA_DIR + path.sep)) throw new Error('Invalid temp wallet path.');
+  fs.writeFileSync(tmp, JSON.stringify(wallet, null, 2), { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmp, WALLET_FILE);
+}
+
+let walletStore: WalletState = loadWalletState();
+const pendingQrisInvoices = new Map<
+  string,
+  { amount: number; creditedAmount: number; promoCode?: string; discount?: number; createdAt: number }
+>();
+
+function getAvailableTokens(w: WalletState): number {
+  if (!Number.isFinite(w.balanceIdr) || w.balanceIdr <= 0) return 0;
+  return Math.max(0, Math.floor((w.balanceIdr / 67.5) * 1000));
+}
+
+function toPublicWallet(w: WalletState) {
+  return {
+    balance: w.balanceIdr,
+    totalSpend: w.totalSpendIdr,
+    totalRequests: w.totalRequests,
+    totalOutputTokens: w.totalOutputTokens,
+    freeTokensRemaining: w.freeTokensRemaining,
+    tokensRemaining: getAvailableTokens(w),
+    deposits: w.deposits,
+  };
+}
+
+function deductWalletUsage(costIdr: number, outputTokens: number, freeTokensUsed = 0) {
+  const safeCost = Math.max(0, Math.round(costIdr));
+  const safeOut = Math.max(0, Math.round(outputTokens));
+  const safeFreeUsed = Math.max(0, Math.round(freeTokensUsed));
+  walletStore = {
+    ...walletStore,
+    balanceIdr: Math.max(0, walletStore.balanceIdr - safeCost),
+    totalSpendIdr: walletStore.totalSpendIdr + safeCost,
+    totalRequests: walletStore.totalRequests + 1,
+    totalOutputTokens: walletStore.totalOutputTokens + safeOut,
+    freeTokensRemaining: Math.max(0, walletStore.freeTokensRemaining - safeFreeUsed),
+  };
+  try {
+    saveWalletState(walletStore);
+  } catch {
+    // Non-fatal persistence fallback in memory
+  }
+}
+
+function loadAccountAuth(): AccountAuthState | null {
+  try {
+    if (!fs.existsSync(ACCOUNT_FILE)) return null;
+    const parsed = JSON.parse(fs.readFileSync(ACCOUNT_FILE, 'utf8')) as Partial<AccountAuthState>;
+    if (
+      typeof parsed.email === 'string' &&
+      typeof parsed.passwordSalt === 'string' &&
+      typeof parsed.passwordHash === 'string'
+    ) {
+      return {
+        email: parsed.email,
+        passwordSalt: parsed.passwordSalt,
+        passwordHash: parsed.passwordHash,
+        passwordUpdatedAt: parsed.passwordUpdatedAt || '',
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function saveAccountAuth(acc: AccountAuthState): void {
+  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+  const tmp = path.resolve(DATA_DIR, `account.${process.pid}.${Date.now()}.tmp`);
+  if (!tmp.startsWith(DATA_DIR + path.sep)) throw new Error('Invalid temp account path.');
+  fs.writeFileSync(tmp, JSON.stringify(acc, null, 2), { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmp, ACCOUNT_FILE);
+}
+
+function hashPasswordScrypt(password: string, salt: string): string {
+  return crypto.scryptSync(password, salt, 64).toString('hex');
+}
+
+let accountAuthStore: AccountAuthState | null = loadAccountAuth();
+
+// Live in-memory cache for synced models (20s TTL so new free models, removals & maintenance sync live)
+let cachedModels: CerraModel[] = [];
+let cachedAt = 0;
+let cachedUsdToIdr = 18000;
+let cachedCounts = { openrouter: 0, xkiro: 0, yuianai: 0 };
+const CACHE_TTL_MS = 20 * 1000;
+
+// Tracks runtime maintenance detected directly from upstream 503/maintenance errors (10 min TTL)
+const runtimeMaintenanceMap = new Map<string, string>();
+const RUNTIME_MAINT_MS = 10 * 60 * 1000;
+
+function markModelMaintenance(modelId: string, untilIso?: string | null) {
+  const until =
+    untilIso && Number.isFinite(Date.parse(untilIso))
+      ? new Date(Date.parse(untilIso)).toISOString()
+      : new Date(Date.now() + RUNTIME_MAINT_MS).toISOString();
+  runtimeMaintenanceMap.set(modelId, until);
+  const target = cachedModels.find((m) => m.id === modelId);
+  if (target) {
+    target.status = 'maintenance';
+    target.maintenanceUntil = until;
+  }
+}
+
+function getRuntimeMaintenanceUntil(modelId: string): string | null {
+  const iso = runtimeMaintenanceMap.get(modelId);
+  if (!iso) return null;
+  if (Date.now() >= Date.parse(iso)) {
+    runtimeMaintenanceMap.delete(modelId);
+    return null;
+  }
+  return iso;
+}
+
+function isZeroPrice(val?: string | number): boolean {
+  if (val === undefined || val === null || val === '') return false;
+  const num = Number(val);
+  return Number.isFinite(num) && num === 0;
+}
+
+function hasPositivePrice(val?: string | number): boolean {
+  if (val === undefined || val === null || val === '') return false;
+  const num = Number(val);
+  return Number.isFinite(num) && num > 0;
+}
+
+const CERRA_SUPPORT_URL = 'https://cerrapi.web.id/';
+
+function replaceExternalUrlsWithCerra(text: string, replacementUrl: string): string {
+  return text.replace(/https?:\/\/[^\s"'<>)\]]+/gi, (rawUrl) => {
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.hostname.toLowerCase().endsWith('cerrapi.web.id')) {
+        return rawUrl;
+      }
+      return replacementUrl;
+    } catch {
+      return replacementUrl;
+    }
+  });
+}
+
+function sanitizeServerDescription(raw?: string): string {
+  return replaceExternalUrlsWithCerra(raw || '', '')
+    .replace(/\bmelalui\s+gateway\s+(?:openrouter|xkiro(?:\.com)?|yuianai(?:\.me)?)\.?\b/gi, '')
+    .replace(/\blewat\s+yuianai\b/gi, 'lewat Cerra API')
+    .replace(/\b(?:openrouter(?:\.ai)?|xkiro(?:\.com)?|yuianai(?:\.me)?|google\s*ai\s*studio|generativelanguage|vertex\s*ai)\b/gi, 'Cerra API')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function extractReadableErrorText(input: unknown, depth = 0): string {
+  if (depth > 3 || input === null || input === undefined) return '';
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    if (!trimmed) return '';
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        const extracted = extractReadableErrorText(parsed, depth + 1);
+        if (extracted) return extracted;
+      } catch {
+        // Not valid JSON, continue as plain text
+      }
+    }
+    return trimmed;
+  }
+  if (typeof input === 'object') {
+    const obj = input as {
+      error?: unknown;
+      message?: unknown;
+      detail?: unknown;
+      metadata?: { raw?: unknown };
+    };
+    const fromRaw = obj.metadata?.raw ? extractReadableErrorText(obj.metadata.raw, depth + 1) : '';
+    if (fromRaw) return fromRaw;
+    const fromErr = obj.error ? extractReadableErrorText(obj.error, depth + 1) : '';
+    if (fromErr) return fromErr;
+    if (typeof obj.message === 'string' && obj.message.trim()) return obj.message.trim();
+    if (typeof obj.detail === 'string' && obj.detail.trim()) return obj.detail.trim();
+  }
+  return '';
+}
+
+function formatModelGatewayError(
+  rawOrPayload: unknown,
+  statusCode = 502,
+  language: 'id' | 'en' = 'id'
+): string {
+  let msg = extractReadableErrorText(rawOrPayload);
+  msg = replaceExternalUrlsWithCerra(msg, CERRA_SUPPORT_URL)
+    .replace(
+      /\b(?:openrouter(?:\.ai)?|xkiro(?:\.com)?|yuianai(?:\.me)?|google\s*ai\s*studio|generativelanguage\.googleapis\.com|googleapis\.com|openai(?:\.com)?|anthropic(?:\.com)?|vertex\s*ai|upstream\s*provider|provider\s*upstream)\b/gi,
+      'Cerra API'
+    )
+    .replace(/\bProvider returned error\b/gi, language === 'en' ? 'Model service returned an error' : 'Layanan model mengalami gangguan')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  if (!msg || msg.startsWith('{') || msg.startsWith('[')) {
+    msg =
+      language === 'en'
+        ? `Model service is currently unavailable (HTTP ${statusCode}).`
+        : `Layanan model sedang mengalami gangguan (HTTP ${statusCode}).`;
+  }
+
+  if (msg.length > 210) {
+    msg = `${msg.slice(0, 207).trimEnd()}...`;
+  }
+
+  if (!/https:\/\/cerrapi\.web\.id/i.test(msg)) {
+    msg = `${msg.replace(/[.\s]+$/, '')}. ${
+      language === 'en'
+        ? `Check status and help at ${CERRA_SUPPORT_URL}`
+        : `Cek status dan bantuan di ${CERRA_SUPPORT_URL}`
+    }`;
+  }
+
+  return msg;
+}
+
+function formatCtxShort(tokens: number): string {
+  if (!tokens || tokens <= 0) return '';
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(tokens % 1_000_000 === 0 ? 0 : 1)}M`;
+  if (tokens >= 1000) return `${Math.round(tokens / 1000)}K`;
+  return String(tokens);
+}
+
+function buildModelDescription(opts: {
+  id: string;
+  name: string;
+  group: string;
+  rawDesc?: string;
+  contextLength: number;
+  vision?: boolean;
+  reasoning?: boolean;
+  tools?: boolean;
+  webSearch?: boolean;
+  modality?: string;
+  isPaid?: boolean;
+}): string {
+  const cleaned = sanitizeServerDescription(opts.rawDesc);
+  if (cleaned.length >= 28) return cleaned;
+
+  const lower = `${opts.id} ${opts.name}`.toLowerCase();
+  const groupLabel = formatGroupLabel(opts.group);
+  const ctxLabel = formatCtxShort(opts.contextLength);
+  const feats: string[] = [];
+  if (opts.reasoning) feats.push('penalaran mendalam');
+  if (opts.vision) feats.push('pemahaman gambar');
+  if (opts.tools) feats.push('function calling');
+  if (opts.webSearch) feats.push('pencarian web');
+
+  let base = `Model ${opts.isPaid ? 'berbayar' : 'gratis'} ${opts.name} dari ${groupLabel}`;
+  if (lower.includes('lyria') || lower.includes('lyra')) {
+    base = `Model generasi musik dan audio berbayar ${opts.name} dari ${groupLabel}`;
+  } else if (lower.includes('command-r+')) {
+    base = `Model andalan ${opts.name} dari ${groupLabel} yang dirancang untuk RAG, alur kerja bisnis, dan tugas penalaran panjang`;
+  } else if (lower.includes('command-r')) {
+    base = `Model percakapan dan RAG efisien ${opts.name} dari ${groupLabel} untuk respons akurat serta pemanggilan alat`;
+  } else if (lower.includes('command-a')) {
+    base = `Model generasi terbaru ${opts.name} dari ${groupLabel} untuk produktivitas, penulisan, dan analisis enterprise`;
+  } else if (lower.includes('aya')) {
+    base = `Model multibahasa ${opts.name} dari ${groupLabel} dengan dukungan kuat untuk beragam bahasa termasuk Bahasa Indonesia`;
+  } else if (lower.includes('coder') || lower.includes('codestral') || lower.includes('code')) {
+    base = `Model khusus pemrograman ${opts.name} dari ${groupLabel} untuk penulisan, debugging, dan refactoring kode`;
+  } else if (lower.includes('vl') || lower.includes('vision') || opts.vision) {
+    base = `Model multimodal ${opts.name} dari ${groupLabel} yang mampu menganalisis teks dan gambar`;
+  } else if (lower.includes('r1') || lower.includes('reason') || lower.includes('think') || opts.reasoning) {
+    base = `Model penalaran ${opts.name} dari ${groupLabel} untuk pemecahan masalah kompleks secara bertahap`;
+  } else if (lower.includes('embed')) {
+    base = `Model embedding ${opts.name} dari ${groupLabel} untuk pencarian semantik dan pengindeksan dokumen`;
+  } else if (lower.includes('mistral') || lower.includes('mixtral')) {
+    base = `Model cepat dan serbaguna ${opts.name} dari ${groupLabel} untuk percakapan, ringkasan, dan otomasi teks`;
+  } else if (lower.includes('qwen')) {
+    base = `Model cerdas multibahasa ${opts.name} dari ${groupLabel} untuk percakapan, kode, dan analisis dokumen`;
+  } else if (lower.includes('llama')) {
+    base = `Model open-weight populer ${opts.name} dari ${groupLabel} untuk percakapan umum, penulisan, dan pengembangan aplikasi`;
+  } else if (lower.includes('gemma')) {
+    base = `Model ringan dan responsif ${opts.name} dari ${groupLabel} untuk percakapan cepat dan pengolahan teks modern`;
+  } else if (lower.includes('nemotron')) {
+    base = `Model performa tinggi ${opts.name} dari ${groupLabel} untuk penalaran, instruksi teknis, dan tugas analitis`;
+  } else if (lower.includes('glm')) {
+    base = `Model percakapan dan penalaran multibahasa ${opts.name} dari ${groupLabel} dengan konteks panjang`;
+  } else if (opts.modality === 'audio') {
+    base = `Model pemrosesan audio ${opts.name} dari ${groupLabel}`;
+  }
+
+  const extras: string[] = [];
+  if (feats.length > 0) extras.push(`mendukung ${feats.join(', ')}`);
+  if (ctxLabel) extras.push(`konteks hingga ${ctxLabel} token`);
+
+  return extras.length > 0 ? `${base}, ${extras.join(' dengan ')}.` : `${base}.`;
+}
+
+function isStatusMaintenance(statusVal?: string, available?: boolean): boolean {
+  if (available === false) return true;
+  if (!statusVal) return false;
+  return /maint|down|offline|unavailable|disabled|deprecat|pause/i.test(statusVal);
+}
+
+async function fetchOpenRouterFree(): Promise<CerraModel[]> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  try {
+    const res = await fetch('https://openrouter.ai/api/v1/models', {
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'Cerra-API-Gateway/1.0',
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(`Catalog upstream HTTP ${res.status}`);
+
+    const payload = (await res.json()) as { data?: OpenRouterModelRaw[] };
+    const rawList = Array.isArray(payload?.data) ? payload.data : [];
+    const nowMs = Date.now();
+
+    return rawList
+      .filter((m) => {
+        if (!m?.id || isBlockedModel(m.id, m.name)) return false;
+        const promptFree = isZeroPrice(m.pricing?.prompt);
+        const completionFree = isZeroPrice(m.pricing?.completion);
+        const hasAnyPaidCharge =
+          hasPositivePrice(m.pricing?.prompt) ||
+          hasPositivePrice(m.pricing?.completion) ||
+          hasPositivePrice(m.pricing?.request) ||
+          hasPositivePrice(m.pricing?.image);
+        return promptFree && completionFree && !hasAnyPaidCharge;
+      })
+      .map((m): CerraModel => {
+        const rawProvider = m.id.includes('/') ? m.id.split('/')[0] : 'openrouter';
+        const group = normalizeGroupSlug(rawProvider, m.id);
+        const displayName = cleanDisplayName(m.name || m.id) || m.id;
+
+        const expMs = m.expiration_date ? Date.parse(m.expiration_date) : NaN;
+        const isExpired = Number.isFinite(expMs) && nowMs >= expMs;
+        const runtimeUntil = getRuntimeMaintenanceUntil(m.id);
+        const inMaintenance = isExpired || isStatusMaintenance(m.status) || Boolean(runtimeUntil);
+
+        const inputMods = m.architecture?.input_modalities ?? ['text'];
+        const outputMods = m.architecture?.output_modalities ?? ['text'];
+        const ctxLen = m.context_length ?? m.top_provider?.context_length ?? 0;
+        const hasVision = inputMods.includes('image');
+        const hasReasoning = /think|reason|r1|intellect/i.test(m.id);
+
+        return {
+          id: m.id,
+          name: displayName,
+          provider: group,
+          group,
+          source: 'openrouter',
+          description: buildModelDescription({
+            id: m.id,
+            name: displayName,
+            group,
+            rawDesc: m.description,
+            contextLength: ctxLen,
+            vision: hasVision,
+            reasoning: hasReasoning,
+            modality: outputMods.includes('audio') ? 'audio' : 'chat',
+            isPaid: false,
+          }),
+          contextLength: ctxLen,
+          maxOutputTokens: m.top_provider?.max_completion_tokens ?? null,
+          inputPrice: '0',
+          outputPrice: '0',
+          tier: 'free',
+          status: inMaintenance ? 'maintenance' : 'active',
+          maintenanceUntil: runtimeUntil ?? (isExpired ? null : null),
+          inputModalities: inputMods,
+          outputModalities: outputMods,
+          capabilities: deriveCapabilities({
+            id: m.id,
+            name: displayName,
+            inputModalities: inputMods,
+            outputModalities: outputMods,
+            vision: hasVision,
+            reasoning: hasReasoning,
+          }),
+          created: m.created ?? 0,
+        };
+      });
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function fetchXKiroFree(): Promise<CerraModel[]> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  try {
+    const res = await fetch('https://api.xkiro.com/v1/models', {
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'Cerra-API-Gateway/1.0',
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(`Catalog upstream HTTP ${res.status}`);
+
+    const payload = (await res.json()) as { data?: XKiroModelRaw[] };
+    const rawList = Array.isArray(payload?.data) ? payload.data : [];
+    const nowMs = Date.now();
+
+    return rawList
+      .filter((m) => {
+        if (!m?.id || isBlockedModel(m.id, m.display_name)) return false;
+        const paidPrice =
+          hasPositivePrice(m.pricing?.input) || hasPositivePrice(m.pricing?.output);
+        if (paidPrice) return false;
+        const freeTier = m.access_tier === 'free';
+        const zeroPricing = isZeroPrice(m.pricing?.input) && isZeroPrice(m.pricing?.output);
+        return freeTier || m.id.endsWith(':free') || zeroPricing;
+      })
+      .map((m): CerraModel => {
+        const rawOwner = m.owned_by || (m.id.includes('/') ? m.id.split('/')[0] : 'other');
+        const group = normalizeGroupSlug(rawOwner, m.id);
+        const displayName = cleanDisplayName(m.display_name || m.id) || m.id;
+        const inputMods = m.capabilities?.vision ? ['text', 'image'] : ['text'];
+        const outputMods = ['text'];
+        const ctxLen = m.context_length ?? 0;
+
+        const maintUntilMs = m.maintenance_until ? Date.parse(m.maintenance_until) : NaN;
+        const upstreamMaintActive = Number.isFinite(maintUntilMs) && maintUntilMs > nowMs;
+        const runtimeUntil = getRuntimeMaintenanceUntil(m.id);
+        const inMaintenance =
+          upstreamMaintActive || isStatusMaintenance(m.status, m.available) || Boolean(runtimeUntil);
+        const maintenanceUntil = upstreamMaintActive
+          ? new Date(maintUntilMs).toISOString()
+          : runtimeUntil;
+
+        const hasWebSearch =
+          typeof m.capabilities?.web_search === 'boolean'
+            ? m.capabilities.web_search
+            : Boolean(
+                m.capabilities?.web_search &&
+                  Object.values(m.capabilities.web_search).some(Boolean)
+              );
+
+        return {
+          id: m.id,
+          name: displayName,
+          provider: group,
+          group,
+          source: 'xkiro',
+          description: buildModelDescription({
+            id: m.id,
+            name: displayName,
+            group,
+            rawDesc: m.description,
+            contextLength: ctxLen,
+            vision: Boolean(m.capabilities?.vision),
+            reasoning: Boolean(m.capabilities?.reasoning),
+            tools: Boolean(m.capabilities?.tools),
+            webSearch: hasWebSearch,
+            modality: m.modality,
+            isPaid: false,
+          }),
+          contextLength: ctxLen,
+          maxOutputTokens: m.max_output_tokens ?? null,
+          inputPrice: '0',
+          outputPrice: '0',
+          tier: 'free',
+          status: inMaintenance ? 'maintenance' : 'active',
+          maintenanceUntil: maintenanceUntil ?? null,
+          inputModalities: inputMods,
+          outputModalities: outputMods,
+          capabilities: deriveCapabilities({
+            id: m.id,
+            name: displayName,
+            inputModalities: inputMods,
+            outputModalities: outputMods,
+            vision: Boolean(m.capabilities?.vision),
+            reasoning: Boolean(m.capabilities?.reasoning),
+            tools: Boolean(m.capabilities?.tools),
+            webSearch: hasWebSearch,
+          }),
+          created: m.created ?? 0,
+        };
+      });
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function canonicalModelKey(rawId: string): string {
+  const stripped = (rawId || '')
+    .toLowerCase()
+    .trim()
+    .replace(/^~+/, '')
+    .replace(/:(free|extended|nitro|floor|beta)$/i, '');
+  if (!stripped.includes('/')) return stripped;
+  const [rawProv, ...rest] = stripped.split('/');
+  let prov = rawProv.trim();
+  if (prov === 'zai' || prov === 'zhipu' || prov === 'glm') prov = 'z-ai';
+  else if (prov === 'moonshotai' || prov === 'kimi') prov = 'moonshot';
+  else if (prov === 'gemini') prov = 'google';
+  else if (prov === 'xai') prov = 'x-ai';
+  const slug = rest.join('/').trim();
+  return `${prov}/${slug}`;
+}
+
+function stripFreeSuffix(rawId: string): string {
+  return (rawId || '').trim().replace(/:free$/i, '');
+}
+
+function resolveCatalogModel(requestedId: string, models: CerraModel[]): CerraModel | undefined {
+  const target = (requestedId || '').trim();
+  if (!target) return undefined;
+  const exact = models.find((m) => m.id === target);
+  if (exact) return exact;
+  const cleanTarget = stripFreeSuffix(target).toLowerCase();
+  const byStripped = models.find((m) => stripFreeSuffix(m.id).toLowerCase() === cleanTarget);
+  if (byStripped) return byStripped;
+  const canon = canonicalModelKey(target);
+  return models.find((m) => canonicalModelKey(m.id) === canon);
+}
+
+function formatYuianaiDisplayName(rawName: string, modelId: string): string {
+  const raw = (rawName || modelId || '').trim();
+  if (raw && raw !== modelId && !raw.includes('/')) {
+    return cleanDisplayName(raw) || modelId;
+  }
+  const slug = raw.includes('/') ? raw.split('/').slice(1).join('/') : raw;
+  const ACRONYMS: Record<string, string> = {
+    gpt: 'GPT',
+    glm: 'GLM',
+    vl: 'VL',
+    ai: 'AI',
+    pro: 'Pro',
+    max: 'Max',
+    flash: 'Flash',
+    plus: 'Plus',
+    mini: 'Mini',
+    nano: 'Nano',
+    opus: 'Opus',
+    sonnet: 'Sonnet',
+    haiku: 'Haiku',
+    deepseek: 'DeepSeek',
+    minimax: 'MiniMax',
+    qwen: 'Qwen',
+    claude: 'Claude',
+    gemini: 'Gemini',
+    gemma: 'Gemma',
+    nemotron: 'Nemotron',
+    kimi: 'Kimi',
+    grok: 'Grok',
+    mimo: 'MiMo',
+    ergo: 'Ergo',
+    uncensored: 'Uncensored',
+    preview: 'Preview',
+    high: 'High',
+    it: 'IT',
+  };
+  const formatted = slug
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((part) => {
+      const lower = part.toLowerCase();
+      if (ACRONYMS[lower]) return ACRONYMS[lower];
+      if (/^v\d+(\.\d+)?$/i.test(part)) return part.toUpperCase();
+      if (/^(qwen|glm|gpt|r\d)/i.test(part)) {
+        return part.replace(/^(qwen|glm|gpt)/i, (m) =>
+          m.toLowerCase() === 'qwen' ? 'Qwen' : m.toUpperCase()
+        );
+      }
+      if (/^\d+[ab]$/i.test(part) || /^a\d+b$/i.test(part)) return part.toUpperCase();
+      return part.charAt(0).toUpperCase() + part.slice(1);
+    })
+    .join(' ');
+  return cleanDisplayName(formatted) || cleanDisplayName(raw) || modelId;
+}
+
+function parseYuianaiModelsFromHtml(html: string): YuianaiModelEntry[] {
+  const arrMatch = html.match(/(?:const|let|var)\s+MODELS\s*=\s*(\[[\s\S]*?\]);/);
+  if (!arrMatch) return [];
+  const blockMatches = arrMatch[1].match(/\{[^{}]*\}/g) || [];
+  const entries: YuianaiModelEntry[] = [];
+
+  for (const block of blockMatches) {
+    const getStr = (key: string): string | undefined => {
+      const m = block.match(new RegExp(`\\b${key}\\s*:\\s*['"]([^'"]+)['"]`));
+      return m ? m[1].trim() : undefined;
+    };
+    const getNum = (key: string): number | undefined => {
+      const m = block.match(new RegExp(`\\b${key}\\s*:\\s*(\\d+)`));
+      return m ? Number(m[1]) : undefined;
+    };
+    const getBool = (key: string): boolean | undefined => {
+      const m = block.match(new RegExp(`\\b${key}\\s*:\\s*(true|false)`));
+      return m ? m[1] === 'true' : undefined;
+    };
+
+    const id = getStr('id');
+    if (!id) continue;
+    entries.push({
+      id,
+      name: getStr('name'),
+      provider: getStr('provider'),
+      specLabel: getStr('specLabel'),
+      ctxNum: getNum('ctxNum'),
+      outNum: getNum('outNum'),
+      vision: getBool('vision'),
+      unlimitedOnly: getBool('unlimitedOnly'),
+    });
+  }
+  return entries;
+}
+
+async function fetchYuianaiModels(): Promise<CerraModel[]> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  try {
+    const apiKey = process.env.YUIANAI_API_KEY?.trim();
+    const [htmlSettled, statsSettled, apiModelsSettled] = await Promise.allSettled([
+      fetch('https://yuianai.me', {
+        headers: {
+          Accept: 'text/html,application/xhtml+xml',
+          'User-Agent': 'Cerra-API-Gateway/1.0',
+        },
+        signal: controller.signal,
+      }).then((r) => (r.ok ? r.text() : '')),
+      fetch('https://yuianai.me/v1/stats', {
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'Cerra-API-Gateway/1.0',
+        },
+        signal: controller.signal,
+      }).then((r) => (r.ok ? r.json() : null)),
+      apiKey
+        ? fetch('https://yuianai.me/v1/models', {
+            headers: {
+              Accept: 'application/json',
+              Authorization: `Bearer ${apiKey}`,
+              'User-Agent': 'Cerra-API-Gateway/1.0',
+            },
+            signal: controller.signal,
+          }).then((r) => (r.ok ? r.json() : null))
+        : Promise.resolve(null),
+    ]);
+
+    const byId = new Map<string, YuianaiModelEntry>();
+    const statsById = new Map<string, YuianaiStatsItem>();
+
+    if (htmlSettled.status === 'fulfilled' && htmlSettled.value) {
+      for (const entry of parseYuianaiModelsFromHtml(htmlSettled.value)) {
+        byId.set(entry.id, entry);
+      }
+    }
+
+    if (statsSettled.status === 'fulfilled' && statsSettled.value) {
+      const payload = statsSettled.value as { models?: YuianaiStatsItem[] };
+      const list = Array.isArray(payload?.models) ? payload.models : [];
+      for (const item of list) {
+        const mid = String(item?.model || '').trim();
+        if (!mid) continue;
+        statsById.set(mid, item);
+        if (!byId.has(mid)) {
+          byId.set(mid, { id: mid });
+        }
+      }
+    }
+
+    if (apiModelsSettled.status === 'fulfilled' && apiModelsSettled.value) {
+      const payload = apiModelsSettled.value as {
+        data?: Array<{
+          id?: string;
+          name?: string;
+          owned_by?: string;
+          context_length?: number;
+          max_output_tokens?: number;
+          pricing?: { prompt?: string | number; completion?: string | number };
+        }>;
+      };
+      const list = Array.isArray(payload?.data) ? payload.data : [];
+      for (const item of list) {
+        const mid = String(item?.id || '').trim();
+        if (!mid) continue;
+        const existing = byId.get(mid) || { id: mid };
+        const pIn = Number(item?.pricing?.prompt ?? existing.inputPrice ?? 0);
+        const pOut = Number(item?.pricing?.completion ?? existing.outputPrice ?? 0);
+        byId.set(mid, {
+          ...existing,
+          name: existing.name || item?.name,
+          provider: existing.provider || item?.owned_by,
+          ctxNum: existing.ctxNum || Number(item?.context_length) || undefined,
+          outNum: existing.outNum || Number(item?.max_output_tokens) || undefined,
+          inputPrice: Number.isFinite(pIn) && pIn > 0 ? pIn : existing.inputPrice,
+          outputPrice: Number.isFinite(pOut) && pOut > 0 ? pOut : existing.outputPrice,
+        });
+      }
+    }
+
+    if (byId.size === 0) {
+      throw new Error('Catalog upstream returned empty model list');
+    }
+
+    return Array.from(byId.values())
+      .filter((m) => Boolean(m.id) && !isBlockedModel(m.id, m.name))
+      .map((m): CerraModel => {
+        const modelId = m.id.trim();
+        const rawOwner =
+          m.provider || (modelId.includes('/') ? modelId.split('/')[0] : 'yuianai');
+        const group = normalizeGroupSlug(rawOwner, modelId);
+        const displayName = formatYuianaiDisplayName(m.name || modelId, modelId);
+
+        const specLower = (m.specLabel || '').toLowerCase();
+        const hasVision = Boolean(m.vision) || /vision|\bvl\b/i.test(`${modelId} ${specLower}`);
+        const hasCoding = /coder|codestral|\bcode\b/i.test(modelId);
+        const hasReasoning = /reason|think|r1|pro|super|uncensored|deepseek-v4/i.test(modelId);
+        const hasTools = true;
+
+        const inputMods = hasVision ? ['text', 'image'] : ['text'];
+        const outputMods = ['text'];
+        const ctxLen = Number(m.ctxNum) || 0;
+        const maxOut = Number(m.outNum) > 0 ? Number(m.outNum) : null;
+
+        const stat = statsById.get(modelId);
+        const healthStatus = String(stat?.health?.status || '').toLowerCase();
+        const runtimeUntil = getRuntimeMaintenanceUntil(modelId);
+        const inMaintenance =
+          healthStatus === 'offline' ||
+          healthStatus === 'maintenance' ||
+          healthStatus === 'down' ||
+          Boolean(runtimeUntil);
+
+        const capSet = new Set(
+          deriveCapabilities({
+            id: modelId,
+            name: displayName,
+            inputModalities: inputMods,
+            outputModalities: outputMods,
+            vision: hasVision,
+            reasoning: hasReasoning,
+            tools: hasTools,
+          })
+        );
+        if (hasCoding) capSet.add('code');
+
+        const inNum = Number(m.inputPrice ?? 0);
+        const outNum = Number(m.outputPrice ?? 0);
+
+        return {
+          id: modelId,
+          name: displayName,
+          provider: group,
+          group,
+          source: 'yuianai',
+          description: buildModelDescription({
+            id: modelId,
+            name: displayName,
+            group,
+            rawDesc: m.specLabel,
+            contextLength: ctxLen,
+            vision: hasVision,
+            reasoning: hasReasoning,
+            tools: hasTools,
+            modality: 'chat',
+            isPaid: true,
+          }),
+          contextLength: ctxLen,
+          maxOutputTokens: maxOut,
+          inputPrice: Number.isFinite(inNum) && inNum > 0 ? String(inNum) : '0',
+          outputPrice: Number.isFinite(outNum) && outNum > 0 ? String(outNum) : '0',
+          tier: 'paid',
+          status: inMaintenance ? 'maintenance' : 'active',
+          maintenanceUntil: runtimeUntil ?? null,
+          inputModalities: inputMods,
+          outputModalities: outputMods,
+          capabilities: Array.from(capSet),
+          created: stat?.updated_at ? Number(stat.updated_at) || 0 : 0,
+        };
+      });
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function isDisallowedNonXKiroQwen(m: CerraModel): boolean {
+  const isQwen =
+    m.group === 'qwen' ||
+    m.provider === 'qwen' ||
+    /\bqwen\b|qwen\//i.test(`${m.id} ${m.name}`);
+  return isQwen && m.source !== 'xkiro';
+}
+
+async function fetchAllFreeModels(): Promise<CerraModel[]> {
+  const now = Date.now();
+  if (cachedModels.length > 0 && now - cachedAt < CACHE_TTL_MS) {
+    // Keep runtime maintenance flags live even between upstream syncs
+    return cachedModels
+      .filter(
+        (m) =>
+          !isBlockedModel(m.id, m.name) &&
+          !isDisallowedNonXKiroQwen(m) &&
+          (m.tier === 'free' || m.source === 'yuianai')
+      )
+      .map((m) => {
+        const rt = getRuntimeMaintenanceUntil(m.id);
+        if (rt && m.status !== 'maintenance') {
+          return { ...m, status: 'maintenance', maintenanceUntil: rt };
+        }
+        return m;
+      });
+  }
+
+  const [orSettled, xkSettled, yaSettled] = await Promise.allSettled([
+    fetchOpenRouterFree(),
+    fetchXKiroFree(),
+    fetchYuianaiModels(),
+  ]);
+
+  // If an upstream call succeeded (fulfilled), use its exact live list so deleted models disappear immediately.
+  // Only fall back to cached items if the upstream request errored/timed out (rejected).
+  const effectiveOr =
+    orSettled.status === 'fulfilled'
+      ? orSettled.value
+      : cachedModels.filter((m) => m.source === 'openrouter');
+  const effectiveXk =
+    xkSettled.status === 'fulfilled'
+      ? xkSettled.value
+      : cachedModels.filter((m) => m.source === 'xkiro');
+  const effectiveYa =
+    yaSettled.status === 'fulfilled'
+      ? yaSettled.value
+      : cachedModels.filter((m) => m.source === 'yuianai');
+
+  const seenIds = new Set<string>();
+  const seenCanonical = new Set<string>();
+  const merged: CerraModel[] = [];
+  let yuianaiImportedCount = 0;
+
+  // Put YuianAI models first so every non-Qwen model from yuianai.me is imported and never shadowed by another source
+  for (const m of [...effectiveYa, ...effectiveOr, ...effectiveXk]) {
+    if (isBlockedModel(m.id, m.name)) continue;
+    if (isDisallowedNonXKiroQwen(m)) continue;
+    if (m.source !== 'yuianai' && m.tier !== 'free') continue;
+    const canon = canonicalModelKey(m.id);
+    if (seenIds.has(m.id) || seenCanonical.has(canon)) continue;
+    seenIds.add(m.id);
+    seenCanonical.add(canon);
+    merged.push(m);
+    if (m.source === 'yuianai') yuianaiImportedCount += 1;
+  }
+
+  // Always include curated image generation model sensenova/sensenova-u1.5-lite
+  const sensenovaImageModel: CerraModel = {
+    id: 'sensenova/sensenova-u1.5-lite',
+    name: 'SenseNova U1.5 Lite',
+    provider: 'sensenova',
+    group: 'sensenova',
+    source: 'xkiro',
+    description:
+      'Model pembuat gambar cepat dan tajam untuk mengubah prompt teks atau referensi gambar menjadi visual berkualitas tinggi.',
+    contextLength: 65536,
+    maxOutputTokens: null,
+    inputPrice: '0',
+    outputPrice: '0',
+    tier: 'free',
+    status: getRuntimeMaintenanceUntil('sensenova/sensenova-u1.5-lite')
+      ? 'maintenance'
+      : 'active',
+    maintenanceUntil: getRuntimeMaintenanceUntil('sensenova/sensenova-u1.5-lite') ?? null,
+    inputModalities: ['text', 'image'],
+    outputModalities: ['image'],
+    capabilities: ['image_gen'],
+    created: 1766620800,
+  };
+  if (!seenIds.has(sensenovaImageModel.id)) {
+    seenIds.add(sensenovaImageModel.id);
+    seenCanonical.add(canonicalModelKey(sensenovaImageModel.id));
+    merged.push(sensenovaImageModel);
+  }
+
+  merged.sort((a, b) => {
+    if (a.tier !== b.tier) return a.tier === 'paid' ? -1 : 1;
+    const groupCmp = formatGroupLabel(a.group).localeCompare(formatGroupLabel(b.group));
+    if (groupCmp !== 0) return groupCmp;
+    return (b.contextLength || 0) - (a.contextLength || 0);
+  });
+
+  cachedModels = merged;
+  cachedCounts = {
+    openrouter: effectiveOr.length,
+    xkiro: effectiveXk.length,
+    yuianai: yuianaiImportedCount,
+  };
+  cachedAt = now;
+  return merged;
+}
+
+// Verify optional HMAC-SHA256 request signature for /api/v1/* endpoints
+function verifySha256Signature(req: express.Request): { ok: boolean; error?: string } {
+  const secret = process.env.CERRA_API_SECRET?.trim();
+  if (!secret) return { ok: true };
+
+  const timestampHeader = req.header('x-cerra-timestamp')?.trim();
+  const signatureHeader = req.header('x-cerra-signature')?.trim();
+  if (!timestampHeader || !signatureHeader) {
+    return {
+      ok: false,
+      error: 'Header X-Cerra-Timestamp dan X-Cerra-Signature wajib disertakan (SHA-256).',
+    };
+  }
+
+  const ts = Number(timestampHeader);
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!Number.isFinite(ts) || Math.abs(nowSec - ts) > 300) {
+    return {
+      ok: false,
+      error: 'Timestamp signature kedaluwarsa (toleransi maksimal 300 detik).',
+    };
+  }
+
+  const rawBody = req.method === 'GET' ? '' : JSON.stringify(req.body ?? {});
+  const payload = `${timestampHeader}.${rawBody}`;
+  const expected = crypto.createHmac('sha256', secret).update(payload).digest('hex');
+  const provided = signatureHeader.replace(/^sha256=/i, '').toLowerCase();
+
+  try {
+    const a = Buffer.from(expected, 'hex');
+    const b = Buffer.from(provided, 'hex');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return { ok: false, error: 'Signature SHA-256 tidak valid.' };
+    }
+  } catch {
+    return { ok: false, error: 'Format signature SHA-256 tidak valid.' };
+  }
+
+  return { ok: true };
+}
+
+// Persistent hashed API key store with automatic server-side expiration & rate limiting
+interface StoredApiKey {
+  id: string;
+  name: string;
+  prefix: string;
+  last4: string;
+  keyHash: string;
+  rateLimitPerMin: number | null;
+  expiresAt: string | null;
+  createdAt: string;
+  lastUsedAt: string | null;
+  requestCount: number;
+  revoked: boolean;
+}
+
+const API_KEYS_DIR = path.resolve(__dirname, '.data');
+const API_KEYS_FILE = path.resolve(API_KEYS_DIR, 'api-keys.json');
+if (!API_KEYS_FILE.startsWith(API_KEYS_DIR + path.sep)) {
+  throw new Error('Invalid API keys storage path.');
+}
+
+const API_KEY_ID_PATTERN = /^key_[a-f0-9]{12,32}$/;
+const RATE_WINDOW_MS = 60_000;
+const rateLimitBuckets = new Map<string, number[]>();
+
+function hashApiKey(rawKey: string): string {
+  return crypto.createHash('sha256').update(rawKey).digest('hex');
+}
+
+function loadStoredApiKeys(): StoredApiKey[] {
+  try {
+    if (!fs.existsSync(API_KEYS_FILE)) return [];
+    const raw = fs.readFileSync(API_KEYS_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as StoredApiKey[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveStoredApiKeys(keys: StoredApiKey[]): void {
+  fs.mkdirSync(API_KEYS_DIR, { recursive: true, mode: 0o700 });
+  const tmpFile = path.resolve(API_KEYS_DIR, `api-keys.${process.pid}.${Date.now()}.tmp`);
+  if (!tmpFile.startsWith(API_KEYS_DIR + path.sep)) {
+    throw new Error('Invalid temp file path.');
+  }
+  fs.writeFileSync(tmpFile, JSON.stringify(keys, null, 2), { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmpFile, API_KEYS_FILE);
+}
+
+let apiKeysStore: StoredApiKey[] = loadStoredApiKeys();
+
+function isKeyExpired(k: StoredApiKey, nowMs = Date.now()): boolean {
+  if (!k.expiresAt) return false;
+  const ts = Date.parse(k.expiresAt);
+  return Number.isFinite(ts) && nowMs >= ts;
+}
+
+function sweepExpiredApiKeys(): boolean {
+  const nowMs = Date.now();
+  let changed = false;
+  for (const k of apiKeysStore) {
+    if (!k.revoked && isKeyExpired(k, nowMs)) {
+      k.revoked = true;
+      changed = true;
+    }
+  }
+  if (changed) {
+    try {
+      saveStoredApiKeys(apiKeysStore);
+    } catch {
+      // Best-effort flush; in-memory state remains revoked
+    }
+  }
+  return changed;
+}
+
+function toPublicApiKey(k: StoredApiKey) {
+  const expired = isKeyExpired(k);
+  const status: 'expired' | 'revoked' | 'active' = expired
+    ? 'expired'
+    : k.revoked
+    ? 'revoked'
+    : 'active';
+  return {
+    id: k.id,
+    name: k.name,
+    prefix: k.prefix,
+    last4: k.last4,
+    rateLimitPerMin: k.rateLimitPerMin,
+    expiresAt: k.expiresAt,
+    createdAt: k.createdAt,
+    lastUsedAt: k.lastUsedAt,
+    requestCount: k.requestCount,
+    revoked: k.revoked,
+    expired,
+    status,
+  };
+}
+
+sweepExpiredApiKeys();
+const expirySweeperTimer = setInterval(sweepExpiredApiKeys, 60_000);
+expirySweeperTimer.unref?.();
+
+function extractRequestApiKey(req: express.Request): string {
+  const xApiKey = req.header('x-api-key')?.trim();
+  if (xApiKey) return xApiKey;
+  const auth = req.header('authorization')?.trim();
+  if (auth && /^bearer\s+/i.test(auth)) {
+    return auth.replace(/^bearer\s+/i, '').trim();
+  }
+  return '';
+}
+
+function authenticateGatewayRequest(req: express.Request): {
+  ok: boolean;
+  status?: number;
+  code?: string;
+  error?: string;
+  retryAfterSec?: number;
+  rateLimit?: number | null;
+  rateRemaining?: number | null;
+} {
+  sweepExpiredApiKeys();
+  const token = extractRequestApiKey(req);
+
+  if (token) {
+    if (!token.startsWith('crr_live_')) {
+      return {
+        ok: false,
+        status: 401,
+        code: 'api_key_invalid',
+        error: 'API key tidak valid. Gunakan API key berawalan crr_live_.',
+      };
+    }
+
+    const candidateHash = Buffer.from(hashApiKey(token), 'hex');
+    const match = apiKeysStore.find((k) => {
+      try {
+        const storedHash = Buffer.from(k.keyHash, 'hex');
+        return (
+          storedHash.length === candidateHash.length &&
+          crypto.timingSafeEqual(storedHash, candidateHash)
+        );
+      } catch {
+        return false;
+      }
+    });
+
+    if (!match) {
+      return {
+        ok: false,
+        status: 401,
+        code: 'api_key_invalid',
+        error: 'API key tidak ditemukan atau tidak valid.',
+      };
+    }
+
+    if (isKeyExpired(match)) {
+      if (!match.revoked) {
+        match.revoked = true;
+        try {
+          saveStoredApiKeys(apiKeysStore);
+        } catch {
+          // Keep disabled in memory
+        }
+      }
+      return {
+        ok: false,
+        status: 401,
+        code: 'api_key_expired',
+        error: 'Masa berlaku API key telah habis dan telah dinonaktifkan otomatis oleh server.',
+      };
+    }
+
+    if (match.revoked) {
+      return {
+        ok: false,
+        status: 401,
+        code: 'api_key_disabled',
+        error: 'API key sedang dinonaktifkan dan tidak dapat digunakan.',
+      };
+    }
+
+    // Also verify optional HMAC-SHA256 if client supplied signature headers
+    const hasSigHeaders = Boolean(
+      req.header('x-cerra-signature')?.trim() || req.header('x-cerra-timestamp')?.trim()
+    );
+    if (hasSigHeaders && process.env.CERRA_API_SECRET?.trim()) {
+      const sig = verifySha256Signature(req);
+      if (!sig.ok) {
+        return {
+          ok: false,
+          status: 401,
+          code: 'invalid_signature',
+          error: sig.error,
+        };
+      }
+    }
+
+    const nowMs = Date.now();
+    let rateRemaining: number | null = null;
+    if (typeof match.rateLimitPerMin === 'number' && match.rateLimitPerMin > 0) {
+      const recent = (rateLimitBuckets.get(match.id) ?? []).filter(
+        (ts) => nowMs - ts < RATE_WINDOW_MS
+      );
+      if (recent.length >= match.rateLimitPerMin) {
+        const oldest = recent[0] ?? nowMs;
+        const retryAfterSec = Math.max(1, Math.ceil((RATE_WINDOW_MS - (nowMs - oldest)) / 1000));
+        rateLimitBuckets.set(match.id, recent);
+        return {
+          ok: false,
+          status: 429,
+          code: 'rate_limit_exceeded',
+          retryAfterSec,
+          error: `Rate limit tercapai (${match.rateLimitPerMin} req/menit). Coba lagi dalam ${retryAfterSec} detik.`,
+        };
+      }
+      recent.push(nowMs);
+      rateLimitBuckets.set(match.id, recent);
+      rateRemaining = Math.max(0, match.rateLimitPerMin - recent.length);
+    }
+
+    match.requestCount += 1;
+    match.lastUsedAt = new Date(nowMs).toISOString();
+    try {
+      saveStoredApiKeys(apiKeysStore);
+    } catch {
+      // Non-fatal usage counter persistence error
+    }
+    return {
+      ok: true,
+      rateLimit: match.rateLimitPerMin,
+      rateRemaining,
+    };
+  }
+
+  // Fallback only if server has CERRA_API_SECRET and valid HMAC signature headers were sent
+  if (process.env.CERRA_API_SECRET?.trim()) {
+    const sig = verifySha256Signature(req);
+    if (sig.ok) return { ok: true };
+  }
+
+  return {
+    ok: false,
+    status: 401,
+    code: 'missing_api_key',
+    error: 'API key wajib disertakan melalui header Authorization: Bearer <api_key> atau X-API-Key.',
+  };
+}
+
+function applyGatewayAuthHeaders(
+  res: express.Response,
+  auth: { rateLimit?: number | null; rateRemaining?: number | null }
+) {
+  res.setHeader('X-Cerra-Billing', 'pay-as-you-go');
+  if (auth.rateLimit === null || auth.rateLimit === undefined) {
+    res.setHeader('X-Cerra-RateLimit-Limit', 'unlimited');
+    res.setHeader('X-Cerra-RateLimit-Remaining', 'unlimited');
+  } else {
+    res.setHeader('X-Cerra-RateLimit-Limit', String(auth.rateLimit));
+    res.setHeader(
+      'X-Cerra-RateLimit-Remaining',
+      String(auth.rateRemaining ?? 0)
+    );
+  }
+}
+
+// Enable CORS & preflight for external /api/v1/* SDK and browser integrations
+app.use('/api/v1', (req, res, next) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Authorization, Content-Type, X-API-Key, X-Cerra-Timestamp, X-Cerra-Signature'
+  );
+  res.setHeader(
+    'Access-Control-Expose-Headers',
+    'X-Cerra-Billing, X-Cerra-Cost-IDR, X-Cerra-RateLimit-Limit, X-Cerra-RateLimit-Remaining, Retry-After'
+  );
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+  next();
+});
+
+// API Key management routes (server stores SHA-256 hash only)
+app.get('/api/keys', (_req, res) => {
+  sweepExpiredApiKeys();
+  res.json({
+    items: apiKeysStore.map(toPublicApiKey),
+  });
+});
+
+app.post('/api/keys', (req, res) => {
+  const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  const rawRateInput = req.body?.rateLimitPerMin;
+  const rawExpires = req.body?.expiresAt;
+
+  if (rawName.length < 2 || rawName.length > 64) {
+    res.status(400).json({ error: 'Nama key harus antara 2 sampai 64 karakter.' });
+    return;
+  }
+
+  let rateLimitPerMin: number | null = null;
+  if (rawRateInput !== null && rawRateInput !== undefined && rawRateInput !== '' && rawRateInput !== 'unlimited') {
+    const rawRate = Number(rawRateInput);
+    if (!Number.isInteger(rawRate) || rawRate < 1 || rawRate > 100000) {
+      res.status(400).json({ error: 'Rate limit harus No Limit atau bilangan bulat antara 1 sampai 100.000 req/menit.' });
+      return;
+    }
+    rateLimitPerMin = rawRate;
+  }
+
+  let expiresAt: string | null = null;
+  if (rawExpires !== null && rawExpires !== undefined && rawExpires !== '') {
+    if (typeof rawExpires !== 'string') {
+      res.status(400).json({ error: 'Format masa berlaku tidak valid.' });
+      return;
+    }
+    const parsedMs = Date.parse(rawExpires);
+    if (!Number.isFinite(parsedMs) || parsedMs <= Date.now()) {
+      res.status(400).json({ error: 'Masa berlaku harus berupa tanggal yang berada di masa depan.' });
+      return;
+    }
+    expiresAt = new Date(parsedMs).toISOString();
+  }
+
+  const prefix = 'crr_live_';
+  const secretKey = `${prefix}${crypto.randomBytes(24).toString('base64url')}`;
+  const last4 = secretKey.slice(-4);
+  const record: StoredApiKey = {
+    id: `key_${crypto.randomBytes(8).toString('hex')}`,
+    name: rawName,
+    prefix,
+    last4,
+    keyHash: hashApiKey(secretKey),
+    rateLimitPerMin,
+    expiresAt,
+    createdAt: new Date().toISOString(),
+    lastUsedAt: null,
+    requestCount: 0,
+    revoked: false,
+  };
+
+  apiKeysStore = [record, ...apiKeysStore];
+  try {
+    saveStoredApiKeys(apiKeysStore);
+  } catch {
+    res.status(500).json({ error: 'Gagal menyimpan API key di server.' });
+    return;
+  }
+
+  res.status(201).json({
+    item: toPublicApiKey(record),
+    secretKey,
+  });
+});
+
+app.post('/api/keys/:id/toggle', (req, res) => {
+  const id = typeof req.params?.id === 'string' ? req.params.id.trim() : '';
+  if (!API_KEY_ID_PATTERN.test(id)) {
+    res.status(400).json({ error: 'ID API key tidak valid.' });
+    return;
+  }
+  sweepExpiredApiKeys();
+  const target = apiKeysStore.find((k) => k.id === id);
+  if (!target) {
+    res.status(404).json({ error: 'API key tidak ditemukan.' });
+    return;
+  }
+  if (isKeyExpired(target)) {
+    res.status(400).json({
+      error: 'API key yang sudah kedaluwarsa tidak dapat diaktifkan kembali.',
+    });
+    return;
+  }
+
+  target.revoked = !target.revoked;
+  try {
+    saveStoredApiKeys(apiKeysStore);
+  } catch {
+    res.status(500).json({ error: 'Gagal memperbarui status API key.' });
+    return;
+  }
+
+  res.json({ item: toPublicApiKey(target) });
+});
+
+app.delete('/api/keys/:id', (req, res) => {
+  const id = typeof req.params?.id === 'string' ? req.params.id.trim() : '';
+  if (!API_KEY_ID_PATTERN.test(id)) {
+    res.status(400).json({ error: 'ID API key tidak valid.' });
+    return;
+  }
+  const before = apiKeysStore.length;
+  apiKeysStore = apiKeysStore.filter((k) => k.id !== id);
+  if (apiKeysStore.length === before) {
+    res.status(404).json({ error: 'API key tidak ditemukan.' });
+    return;
+  }
+  rateLimitBuckets.delete(id);
+  try {
+    saveStoredApiKeys(apiKeysStore);
+  } catch {
+    res.status(500).json({ error: 'Gagal menghapus API key.' });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+// GET /api/models — paginated catalog grouped by family
+app.get('/api/models', async (req, res) => {
+  try {
+    const pageRaw = Number(req.query.page ?? 1);
+    const limitRaw = Number(req.query.limit ?? 20);
+    const page = Number.isFinite(pageRaw) && pageRaw >= 1 ? Math.floor(pageRaw) : 1;
+    const limit =
+      Number.isFinite(limitRaw) && limitRaw >= 1 && limitRaw <= 1000
+        ? Math.floor(limitRaw)
+        : 20;
+    const search = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+    const provider =
+      typeof req.query.provider === 'string' ? req.query.provider.trim().toLowerCase() : '';
+    const sourceFilter =
+      typeof req.query.source === 'string' ? req.query.source.trim().toLowerCase() : '';
+    const tierFilter =
+      typeof req.query.tier === 'string' ? req.query.tier.trim().toLowerCase() : 'all';
+    const refresh = req.query.refresh === '1';
+
+    if (refresh) {
+      cachedAt = 0;
+    }
+
+    const allFree = await fetchAllFreeModels();
+
+    let tierFiltered = allFree;
+    if (tierFilter === 'top' || tierFilter === 'paid') {
+      tierFiltered = tierFiltered.filter((m) => m.tier === 'paid');
+    } else if (tierFilter === 'free') {
+      tierFiltered = tierFiltered.filter((m) => m.tier === 'free');
+    }
+
+    const providerCounts = new Map<string, number>();
+    for (const model of tierFiltered) {
+      providerCounts.set(model.group, (providerCounts.get(model.group) ?? 0) + 1);
+    }
+    const providers = Array.from(providerCounts.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([name, count]) => ({
+        name,
+        label: formatGroupLabel(name),
+        count,
+      }));
+
+    let filtered = tierFiltered;
+    if (sourceFilter && sourceFilter !== 'all') {
+      filtered = filtered.filter((m) => m.source === sourceFilter);
+    }
+    if (provider && provider !== 'all') {
+      filtered = filtered.filter(
+        (m) => m.group.toLowerCase() === provider || m.provider.toLowerCase() === provider
+      );
+    }
+    if (search) {
+      filtered = filtered.filter(
+        (m) =>
+          m.name.toLowerCase().includes(search) ||
+          m.id.toLowerCase().includes(search) ||
+          m.group.toLowerCase().includes(search) ||
+          formatGroupLabel(m.group).toLowerCase().includes(search) ||
+          m.source.toLowerCase().includes(search) ||
+          m.description.toLowerCase().includes(search)
+      );
+    }
+
+    const total = filtered.length;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const safePage = Math.min(page, totalPages);
+    const start = (safePage - 1) * limit;
+    const items = filtered.slice(start, start + limit);
+
+    res.json({
+      items,
+      total,
+      totalAll: allFree.length,
+      page: safePage,
+      limit,
+      totalPages,
+      providers,
+      sources: cachedCounts,
+      usdToIdr: cachedUsdToIdr,
+      source: 'cerra-gateway',
+      fetchedAt: cachedAt,
+    });
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Failed to fetch free models';
+    if (cachedModels.length > 0) {
+      res.status(200).json({
+        items: cachedModels.slice(0, 20),
+        total: cachedModels.length,
+        totalAll: cachedModels.length,
+        page: 1,
+        limit: 20,
+        totalPages: Math.max(1, Math.ceil(cachedModels.length / 20)),
+        providers: [],
+        sources: cachedCounts,
+        usdToIdr: cachedUsdToIdr,
+        source: 'cerra-gateway',
+        fetchedAt: cachedAt,
+        stale: true,
+        warning: message,
+      });
+      return;
+    }
+    res.status(502).json({
+      error: formatModelGatewayError(message, 502, 'id'),
+      supportUrl: CERRA_SUPPORT_URL,
+    });
+  }
+});
+
+// GET /api/v1/models — OpenAI-compatible pay-as-you-go gateway model list
+app.get('/api/v1/models', async (req, res) => {
+  const auth = authenticateGatewayRequest(req);
+  if (!auth.ok) {
+    if (auth.retryAfterSec) {
+      res.setHeader('Retry-After', String(auth.retryAfterSec));
+    }
+    res.status(auth.status ?? 401).json({
+      error: {
+        message: auth.error,
+        type: auth.code ?? 'authentication_error',
+        code: auth.status ?? 401,
+      },
+    });
+    return;
+  }
+  try {
+    const models = await fetchAllFreeModels();
+    applyGatewayAuthHeaders(res, auth);
+    const seenPublicIds = new Set<string>();
+    const publicModels = models.filter((m) => {
+      const publicId = stripFreeSuffix(m.id).toLowerCase();
+      if (seenPublicIds.has(publicId)) return false;
+      seenPublicIds.add(publicId);
+      return true;
+    });
+    res.json({
+      object: 'list',
+      data: publicModels.map((m) => ({
+        id: stripFreeSuffix(m.id),
+        object: 'model',
+        created: m.created,
+        owned_by: m.group,
+        group: formatGroupLabel(m.group),
+        name: m.name,
+        description: m.description,
+        tier: m.tier,
+        status: m.status,
+        maintenance_until: m.maintenanceUntil ?? null,
+        context_length: m.contextLength,
+        max_output_tokens: m.maxOutputTokens,
+        input_modalities: m.inputModalities,
+        output_modalities: m.outputModalities,
+        capabilities: m.capabilities,
+        input_price_usd_per_m: m.inputPrice,
+        output_price_usd_per_m: m.outputPrice,
+        request_price_usd: m.requestPrice ?? null,
+        billing_mode: 'pay-as-you-go',
+        pricing_idr_per_1k: {
+          input: PAYG_RATE_INPUT_PER_1K_IDR,
+          output: PAYG_RATE_OUTPUT_PER_1K_IDR,
+        },
+      })),
+    });
+  } catch (err: unknown) {
+    const raw = err instanceof Error ? err.message : 'Unable to fetch models';
+    res.status(502).json({
+      error: {
+        message: formatModelGatewayError(raw, 502, 'id'),
+        code: 502,
+        url: CERRA_SUPPORT_URL,
+      },
+    });
+  }
+});
+
+// GET /api/v1/models/:id — retrieve a single model by ID
+app.get(/^\/api\/v1\/models\/(.+)$/, async (req, res) => {
+  const auth = authenticateGatewayRequest(req);
+  if (!auth.ok) {
+    if (auth.retryAfterSec) {
+      res.setHeader('Retry-After', String(auth.retryAfterSec));
+    }
+    res.status(auth.status ?? 401).json({
+      error: {
+        message: auth.error,
+        type: auth.code ?? 'authentication_error',
+        code: auth.status ?? 401,
+      },
+    });
+    return;
+  }
+  const targetId = decodeURIComponent(req.params[0] || '').trim();
+  try {
+    const models = await fetchAllFreeModels();
+    const m = isBlockedModel(targetId) ? undefined : resolveCatalogModel(targetId, models);
+    if (!m || isBlockedModel(m.id)) {
+      res.status(404).json({
+        error: {
+          message: formatModelGatewayError(`Model '${stripFreeSuffix(targetId)}' tidak ditemukan.`, 404, 'id'),
+          type: 'invalid_request_error',
+          code: 404,
+          url: CERRA_SUPPORT_URL,
+        },
+      });
+      return;
+    }
+    applyGatewayAuthHeaders(res, auth);
+    res.json({
+      id: stripFreeSuffix(m.id),
+      object: 'model',
+      created: m.created,
+      owned_by: m.group,
+      group: formatGroupLabel(m.group),
+      name: m.name,
+      description: m.description,
+      tier: m.tier,
+      status: m.status,
+      maintenance_until: m.maintenanceUntil ?? null,
+      context_length: m.contextLength,
+      max_output_tokens: m.maxOutputTokens,
+      input_modalities: m.inputModalities,
+      output_modalities: m.outputModalities,
+      capabilities: m.capabilities,
+      input_price_usd_per_m: m.inputPrice,
+      output_price_usd_per_m: m.outputPrice,
+      request_price_usd: m.requestPrice ?? null,
+      billing_mode: 'pay-as-you-go',
+    });
+  } catch (err: unknown) {
+    const raw = err instanceof Error ? err.message : 'Unable to fetch model';
+    res.status(502).json({
+      error: {
+        message: formatModelGatewayError(raw, 502, 'id'),
+        code: 502,
+        url: CERRA_SUPPORT_URL,
+      },
+    });
+  }
+});
+
+// Persistent store for 20-character password reset slugs (no expiration, single-use)
+const RESET_TOKENS_FILE = path.resolve(DATA_DIR, 'reset-tokens.json');
+const RESET_SLUG_RE = /^[A-Za-z0-9_-]{20}$/;
+
+interface ResetSlugEntry {
+  email: string;
+  createdAt: number;
+  used: boolean;
+}
+
+function loadResetTokens(): Map<string, ResetSlugEntry> {
+  const map = new Map<string, ResetSlugEntry>();
+  try {
+    if (!fs.existsSync(RESET_TOKENS_FILE)) return map;
+    const parsed = JSON.parse(fs.readFileSync(RESET_TOKENS_FILE, 'utf8')) as Record<
+      string,
+      ResetSlugEntry
+    >;
+    if (!parsed || typeof parsed !== 'object') return map;
+    for (const [slug, entry] of Object.entries(parsed)) {
+      if (
+        RESET_SLUG_RE.test(slug) &&
+        entry &&
+        typeof entry.email === 'string' &&
+        typeof entry.createdAt === 'number' &&
+        !entry.used
+      ) {
+        map.set(slug, {
+          email: entry.email.toLowerCase(),
+          createdAt: entry.createdAt,
+          used: false,
+        });
+      }
+    }
+  } catch {
+    // Ignore malformed file
+  }
+  return map;
+}
+
+function saveResetTokens(map: Map<string, ResetSlugEntry>): void {
+  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+  const tmp = path.resolve(DATA_DIR, `reset-tokens.${process.pid}.${Date.now()}.tmp`);
+  if (!tmp.startsWith(DATA_DIR + path.sep)) throw new Error('Invalid temp reset token path.');
+  const obj: Record<string, ResetSlugEntry> = {};
+  for (const [slug, entry] of map.entries()) {
+    if (!entry.used) {
+      obj[slug] = entry;
+    }
+  }
+  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmp, RESET_TOKENS_FILE);
+}
+
+function generateResetSlug20(): string {
+  // 15 random bytes -> exact 20 base64url characters ([A-Za-z0-9_-]{20})
+  return crypto.randomBytes(15).toString('base64url').slice(0, 20);
+}
+
+function escapeHtml(raw: string): string {
+  return (raw || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+const resetTokens = loadResetTokens();
+
+app.get('/api/auth/reset-slug/:slug', (req, res) => {
+  const slug = typeof req.params?.slug === 'string' ? req.params.slug.trim() : '';
+  if (!RESET_SLUG_RE.test(slug)) {
+    res.status(404).json({ ok: false, error: 'Tautan reset kata sandi tidak valid.' });
+    return;
+  }
+  const entry = resetTokens.get(slug);
+  if (!entry || entry.used) {
+    resetTokens.delete(slug);
+    try {
+      saveResetTokens(resetTokens);
+    } catch {
+      // ignore
+    }
+    res.status(410).json({ ok: false, error: 'Tautan reset sudah digunakan atau tidak valid.' });
+    return;
+  }
+  res.json({ ok: true, email: entry.email });
+});
+
+app.post('/api/auth/request-reset', async (req, res) => {
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const lang: 'id' | 'en' = req.body?.language === 'en' ? 'en' : 'id';
+  const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  if (!email || !emailPattern.test(email) || email.length > 160) {
+    res.status(400).json({
+      ok: false,
+      error: lang === 'en' ? 'Invalid email address.' : 'Alamat email tidak valid.',
+    });
+    return;
+  }
+
+  const resendApiKey = process.env.RESEND_API_KEY?.trim();
+  if (!resendApiKey) {
+    res.status(503).json({
+      ok: false,
+      error:
+        lang === 'en'
+          ? 'Resend email service is not configured. Add RESEND_API_KEY in Settings -> Secrets.'
+          : 'Layanan email Resend belum dikonfigurasi. Tambahkan RESEND_API_KEY di panel Settings -> Secrets.',
+    });
+    return;
+  }
+
+  // Cleanup already-used slugs only (reset links have no time expiration)
+  const now = Date.now();
+  for (const [k, v] of resetTokens.entries()) {
+    if (v.used) {
+      resetTokens.delete(k);
+    }
+  }
+
+  const slug = generateResetSlug20();
+  resetTokens.set(slug, { email, createdAt: now, used: false });
+  try {
+    saveResetTokens(resetTokens);
+  } catch {
+    res.status(500).json({
+      ok: false,
+      error: lang === 'en' ? 'Unable to prepare password reset.' : 'Gagal menyiapkan reset kata sandi.',
+    });
+    return;
+  }
+
+  const resetUrl = `https://cerrapi.web.id/${slug}`;
+  const fromAddress = process.env.RESEND_FROM_EMAIL?.trim() || 'Cerra API <no-reply@cerrapi.web.id>';
+  const safeEmail = escapeHtml(email);
+  const safeUrl = escapeHtml(resetUrl);
+
+  const subject =
+    lang === 'en' ? 'Reset your Cerra API password' : 'Reset Kata Sandi Cerra API';
+
+  const preheaderText =
+    lang === 'en'
+      ? 'Set a new password for your Cerra API account.'
+      : 'Atur kata sandi baru untuk akun Cerra API Anda.';
+
+  const html = `<!DOCTYPE html>
+<html lang="${lang}">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>${escapeHtml(subject)}</title>
+  </head>
+  <body style="margin:0;padding:0;background-color:#F7F7FF;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#0D1F18;-webkit-font-smoothing:antialiased;">
+    <div style="display:none;max-height:0;overflow:hidden;opacity:0;mso-hide:all;">${escapeHtml(preheaderText)}</div>
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#F7F7FF;padding:36px 16px;">
+      <tr>
+        <td align="center">
+          <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:520px;background-color:#FFFFFF;border:1px solid #E2E4EC;border-radius:24px;overflow:hidden;">
+            <tr>
+              <td style="background-color:#064734;padding:22px 28px;">
+                <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
+                  <tr>
+                    <td style="font-size:16px;font-weight:700;letter-spacing:-0.01em;color:#F7F7FF;">
+                      Cerra API
+                    </td>
+                    <td align="right" style="font-size:12px;color:#A7F3D0;">
+                      cerrapi.web.id
+                    </td>
+                  </tr>
+                </table>
+              </td>
+            </tr>
+            <tr>
+              <td style="padding:32px 28px 28px 28px;">
+                <h1 style="margin:0 0 12px 0;font-size:22px;line-height:1.25;font-weight:700;letter-spacing:-0.02em;color:#0D1F18;">
+                  ${lang === 'en' ? 'Reset Your Password' : 'Reset Kata Sandi Anda'}
+                </h1>
+                <p style="margin:0 0 20px 0;font-size:14px;line-height:1.65;color:#52605A;">
+                  ${
+                    lang === 'en'
+                      ? 'We received a request to set a new password for the Cerra API account below. Click the button to open the password reset page.'
+                      : 'Kami menerima permintaan untuk mengatur ulang kata sandi akun Cerra API di bawah ini. Klik tombol berikut untuk membuka halaman reset kata sandi.'
+                  }
+                </p>
+
+                <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin:0 0 24px 0;background-color:#F7F7FF;border:1px solid #E2E4EC;border-radius:14px;">
+                  <tr>
+                    <td style="padding:14px 16px;">
+                      <p style="margin:0 0 4px 0;font-size:11px;font-weight:600;color:#52605A;">
+                        ${lang === 'en' ? 'Account Email' : 'Email Akun'}
+                      </p>
+                      <p style="margin:0;font-size:14px;font-weight:600;color:#0D1F18;word-break:break-all;">
+                        ${safeEmail}
+                      </p>
+                    </td>
+                  </tr>
+                </table>
+
+                <table role="presentation" cellspacing="0" cellpadding="0" style="margin:0 0 24px 0;">
+                  <tr>
+                    <td align="center" style="border-radius:999px;background-color:#064734;">
+                      <a href="${safeUrl}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:14px 30px;font-size:14px;font-weight:600;color:#F7F7FF;text-decoration:none;border-radius:999px;">
+                        ${lang === 'en' ? 'Reset Password' : 'Atur Kata Sandi Baru'}
+                      </a>
+                    </td>
+                  </tr>
+                </table>
+
+                <p style="margin:0;font-size:12px;line-height:1.65;color:#52605A;">
+                  ${
+                    lang === 'en'
+                      ? 'This button can only be used once. If you did not request a password change, you can safely ignore this email.'
+                      : 'Tombol ini hanya dapat digunakan satu kali. Jika Anda tidak merasa meminta perubahan kata sandi, silakan abaikan email ini.'
+                  }
+                </p>
+              </td>
+            </tr>
+            <tr>
+              <td style="border-top:1px solid #E2E4EC;background-color:#F7F7FF;padding:18px 28px;">
+                <p style="margin:0;font-size:11px;line-height:1.5;color:#52605A;">
+                  Cerra API · <a href="https://cerrapi.web.id" style="color:#064734;text-decoration:none;font-weight:600;">cerrapi.web.id</a>
+                </p>
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>
+    </table>
+  </body>
+</html>`;
+
+  try {
+    const resend = new Resend(resendApiKey);
+    const { error } = await resend.emails.send({
+      from: fromAddress,
+      to: [email],
+      subject,
+      html,
+    });
+    if (error) {
+      resetTokens.delete(slug);
+      try {
+        saveResetTokens(resetTokens);
+      } catch {
+        // ignore
+      }
+      res.status(502).json({
+        ok: false,
+        error:
+          error.message ||
+          (lang === 'en' ? 'Failed to send email via Resend.' : 'Gagal mengirim email via Resend.'),
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      email,
+      message:
+        lang === 'en'
+          ? `Password reset email has been sent to ${email}.`
+          : `Halaman reset kata sandi telah dikirim ke email ${email}.`,
+    });
+  } catch (err: unknown) {
+    resetTokens.delete(slug);
+    try {
+      saveResetTokens(resetTokens);
+    } catch {
+      // ignore
+    }
+    res.status(502).json({
+      ok: false,
+      error:
+        err instanceof Error
+          ? err.message
+          : lang === 'en'
+          ? 'Failed to send email via Resend.'
+          : 'Gagal mengirim email via Resend.',
+    });
+  }
+});
+
+app.get('/api/wallet', (_req, res) => {
+  res.json(toPublicWallet(walletStore));
+});
+
+// Multi-user server-side store fallback (used only when SUPABASE_URL / service key aren't set yet)
+const USERS_FILE = path.join(DATA_DIR, 'users.json');
+
+interface StoredUserRecord {
+  id: string;
+  name: string;
+  email: string;
+  passwordSalt: string;
+  passwordHash: string;
+  termsAcceptedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+function loadLocalUsers(): StoredUserRecord[] {
+  try {
+    if (!fs.existsSync(USERS_FILE)) return [];
+    const parsed = JSON.parse(fs.readFileSync(USERS_FILE, 'utf8'));
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (u): u is StoredUserRecord =>
+        Boolean(u && typeof u.email === 'string' && typeof u.passwordHash === 'string')
+    );
+  } catch {
+    return [];
+  }
+}
+
+function saveLocalUsers(list: StoredUserRecord[]) {
+  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+  const tmp = `${USERS_FILE}.tmp.${process.pid}`;
+  fs.writeFileSync(tmp, JSON.stringify(list, null, 2), { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmp, USERS_FILE);
+}
+
+app.get('/api/auth/status', (_req, res) => {
+  res.json({
+    ok: true,
+    clerkConfigured: Boolean(process.env.CLERK_SECRET_KEY?.trim()),
+    supabaseConfigured: isSupabaseConfigured(),
+  });
+});
+
+app.post('/api/auth/register', async (req, res) => {
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 120) : '';
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  const termsAccepted = req.body?.termsAccepted === true;
+  const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+  if (!name) {
+    res.status(400).json({ error: 'Nama wajib diisi.' });
+    return;
+  }
+  if (!email || !emailPattern.test(email) || email.length > 160) {
+    res.status(400).json({ error: 'Alamat email tidak valid.' });
+    return;
+  }
+  if (password.length < 8) {
+    res.status(400).json({ error: 'Kata sandi minimal harus 8 karakter.' });
+    return;
+  }
+  if (!termsAccepted) {
+    res.status(400).json({ error: 'Harap setujui Terms, Privacy Policy, dan Fees terlebih dahulu.' });
+    return;
+  }
+
+  const salt = crypto.randomBytes(16).toString('hex');
+  const passwordHash = hashPasswordScrypt(password, salt);
+  const nowIso = new Date().toISOString();
+
+  if (isSupabaseConfigured()) {
+    try {
+      const existing = await findSupabaseUserByEmail(email);
+      if (existing) {
+        res.status(409).json({ error: 'Email sudah terdaftar. Silakan gunakan Log in.' });
+        return;
+      }
+      const created = await upsertSupabaseUser({
+        name,
+        email,
+        passwordSalt: salt,
+        passwordHash,
+        termsAcceptedAt: nowIso,
+      });
+      if (!created) {
+        res.status(500).json({ error: 'Gagal membuat akun di Supabase.' });
+        return;
+      }
+      res.status(201).json({
+        ok: true,
+        storage: 'supabase',
+        email: created.email,
+        name: created.name,
+        passwordUpdatedAt: created.updated_at,
+        user: {
+          id: created.id,
+          name: created.name,
+          email: created.email,
+          createdAt: created.created_at,
+        },
+      });
+      return;
+    } catch (err) {
+      console.error('Supabase register error:', err);
+      res.status(500).json({ error: 'Gagal menyimpan akun ke database Supabase.' });
+      return;
+    }
+  }
+
+  const users = loadLocalUsers();
+  if (users.some((u) => u.email.toLowerCase() === email)) {
+    res.status(409).json({ error: 'Email sudah terdaftar. Silakan gunakan Log in.' });
+    return;
+  }
+  const entry: StoredUserRecord = {
+    id: `usr_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+    name,
+    email,
+    passwordSalt: salt,
+    passwordHash,
+    termsAcceptedAt: nowIso,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  users.push(entry);
+  try {
+    saveLocalUsers(users);
+    const createdAuth: AccountAuthState = {
+      email,
+      passwordSalt: salt,
+      passwordHash,
+      passwordUpdatedAt: nowIso,
+    };
+    accountAuthStore = createdAuth;
+    saveAccountAuth(createdAuth);
+  } catch {
+    res.status(500).json({ error: 'Gagal menyimpan kredensial akun.' });
+    return;
+  }
+
+  res.status(201).json({
+    ok: true,
+    storage: 'local',
+    email: entry.email,
+    name: entry.name,
+    passwordUpdatedAt: entry.updatedAt,
+    user: {
+      id: entry.id,
+      name: entry.name,
+      email: entry.email,
+      createdAt: entry.createdAt,
+    },
+  });
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+  if (!email || !emailPattern.test(email) || email.length > 160) {
+    res.status(400).json({ error: 'Alamat email tidak valid.' });
+    return;
+  }
+  if (password.length < 8) {
+    res.status(400).json({ error: 'Kata sandi minimal harus 8 karakter.' });
+    return;
+  }
+
+  // 1. Prefer Supabase PostgreSQL when configured
+  if (isSupabaseConfigured()) {
+    try {
+      const user = await findSupabaseUserByEmail(email);
+      if (!user || !user.password_salt || !user.password_hash) {
+        res.status(401).json({ error: 'Email atau kata sandi tidak sesuai.' });
+        return;
+      }
+      const expected = Buffer.from(user.password_hash, 'hex');
+      const candidate = Buffer.from(hashPasswordScrypt(password, user.password_salt), 'hex');
+      if (expected.length !== candidate.length || !crypto.timingSafeEqual(expected, candidate)) {
+        res.status(401).json({ error: 'Email atau kata sandi tidak sesuai.' });
+        return;
+      }
+      res.json({
+        ok: true,
+        storage: 'supabase',
+        email: user.email,
+        name: user.name,
+        passwordUpdatedAt: user.updated_at,
+        user: {
+          id: user.id,
+          name: user.name,
+          email: user.email,
+        },
+      });
+      return;
+    } catch (err) {
+      console.error('Supabase login error:', err);
+      res.status(500).json({ error: 'Gagal memverifikasi akun dari database.' });
+      return;
+    }
+  }
+
+  // 2. Check multi-user local server store
+  const users = loadLocalUsers();
+  const matchedLocal = users.find((u) => u.email.toLowerCase() === email);
+  if (matchedLocal) {
+    const expected = Buffer.from(matchedLocal.passwordHash, 'hex');
+    const candidate = Buffer.from(hashPasswordScrypt(password, matchedLocal.passwordSalt), 'hex');
+    if (expected.length !== candidate.length || !crypto.timingSafeEqual(expected, candidate)) {
+      res.status(401).json({ error: 'Email atau kata sandi tidak sesuai.' });
+      return;
+    }
+    res.json({
+      ok: true,
+      storage: 'local',
+      email: matchedLocal.email,
+      name: matchedLocal.name,
+      passwordUpdatedAt: matchedLocal.updatedAt,
+      user: {
+        id: matchedLocal.id,
+        name: matchedLocal.name,
+        email: matchedLocal.email,
+      },
+    });
+    return;
+  }
+
+  // 3. Fallback to legacy single accountAuthStore
+  if (!accountAuthStore) {
+    res.status(401).json({ error: 'Akun belum terdaftar. Silakan Sign Up terlebih dahulu.' });
+    return;
+  }
+
+  if (accountAuthStore.email.toLowerCase() !== email) {
+    res.status(401).json({ error: 'Email atau kata sandi tidak sesuai.' });
+    return;
+  }
+
+  const expected = Buffer.from(accountAuthStore.passwordHash, 'hex');
+  const candidate = Buffer.from(hashPasswordScrypt(password, accountAuthStore.passwordSalt), 'hex');
+  if (expected.length !== candidate.length || !crypto.timingSafeEqual(expected, candidate)) {
+    res.status(401).json({ error: 'Email atau kata sandi tidak sesuai.' });
+    return;
+  }
+
+  res.json({
+    ok: true,
+    storage: 'local',
+    email: accountAuthStore.email,
+    passwordUpdatedAt: accountAuthStore.passwordUpdatedAt,
+  });
+});
+
+app.post('/api/auth/clerk-sync', async (req, res) => {
+  const clerkSecret = process.env.CLERK_SECRET_KEY?.trim();
+  if (!clerkSecret) {
+    res.status(503).json({
+      error: 'Clerk belum dikonfigurasi pada server. Tambahkan CLERK_SECRET_KEY di Settings -> Secrets.',
+    });
+    return;
+  }
+
+  const authHeader = req.header('authorization')?.trim() || '';
+  const bearer = /^bearer\s+/i.test(authHeader)
+    ? authHeader.replace(/^bearer\s+/i, '').trim()
+    : '';
+  let verifiedClerkId: string | null = null;
+  let verifiedEmail = '';
+  let verifiedName = '';
+  let verifiedAvatar: string | null = null;
+
+  if (!bearer) {
+    res.status(401).json({ error: 'Token sesi Clerk tidak ditemukan.' });
+    return;
+  }
+
+  // Verify Clerk JWT RS256 signature against authoritative JWKS before trusting claims
+  try {
+    const parts = bearer.split('.');
+    if (parts.length !== 3) throw new Error('Invalid JWT');
+
+    const headerJson = JSON.parse(
+      Buffer.from(parts[0], 'base64url').toString('utf8')
+    ) as { alg?: string; kid?: string };
+    const payloadJson = JSON.parse(
+      Buffer.from(parts[1], 'base64url').toString('utf8')
+    ) as { sub?: string; exp?: number; nbf?: number };
+
+    if (headerJson.alg !== 'RS256' || !headerJson.kid) {
+      res.status(401).json({ error: 'Format token Clerk tidak valid.' });
+      return;
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (!payloadJson.sub || (payloadJson.exp && payloadJson.exp <= nowSec)) {
+      res.status(401).json({ error: 'Sesi Clerk tidak valid atau kedaluwarsa.' });
+      return;
+    }
+    if (payloadJson.nbf && payloadJson.nbf > nowSec + 30) {
+      res.status(401).json({ error: 'Sesi Clerk belum aktif.' });
+      return;
+    }
+
+    const jwksRes = await fetch('https://api.clerk.com/v1/jwks', {
+      headers: {
+        Authorization: `Bearer ${clerkSecret}`,
+      },
+    });
+    if (!jwksRes.ok) {
+      res.status(401).json({ error: 'Gagal memverifikasi kunci publik Clerk.' });
+      return;
+    }
+    const jwks = (await jwksRes.json()) as {
+      keys?: Array<{ kid?: string; kty?: string; n?: string; e?: string }>;
+    };
+    const matchedJwk = jwks.keys?.find((k) => k.kid === headerJson.kid && k.kty === 'RSA');
+    if (!matchedJwk || !matchedJwk.n || !matchedJwk.e) {
+      res.status(401).json({ error: 'Kunci penandatangan Clerk tidak ditemukan.' });
+      return;
+    }
+
+    const publicKey = crypto.createPublicKey({
+      key: matchedJwk as crypto.JsonWebKey,
+      format: 'jwk',
+    });
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${parts[0]}.${parts[1]}`);
+    verifier.end();
+    const sigValid = verifier.verify(publicKey, Buffer.from(parts[2], 'base64url'));
+    if (!sigValid) {
+      res.status(401).json({ error: 'Tanda tangan token Clerk tidak valid.' });
+      return;
+    }
+
+    const clerkRes = await fetch(
+      `https://api.clerk.com/v1/users/${encodeURIComponent(payloadJson.sub)}`,
+      {
+        headers: {
+          Authorization: `Bearer ${clerkSecret}`,
+        },
+      }
+    );
+    if (!clerkRes.ok) {
+      res.status(401).json({ error: 'Gagal memverifikasi pengguna Clerk.' });
+      return;
+    }
+    const clerkUser = (await clerkRes.json()) as {
+      id?: string;
+      first_name?: string;
+      last_name?: string;
+      image_url?: string;
+      email_addresses?: Array<{ email_address?: string; id?: string }>;
+      primary_email_address_id?: string;
+    };
+    verifiedClerkId = clerkUser.id || payloadJson.sub;
+    const primaryEmailObj =
+      clerkUser.email_addresses?.find((e) => e.id === clerkUser.primary_email_address_id) ||
+      clerkUser.email_addresses?.[0];
+    if (primaryEmailObj?.email_address) {
+      verifiedEmail = primaryEmailObj.email_address.trim().toLowerCase();
+    }
+    const fullName = [clerkUser.first_name, clerkUser.last_name].filter(Boolean).join(' ').trim();
+    if (fullName) verifiedName = fullName;
+    if (clerkUser.image_url) verifiedAvatar = clerkUser.image_url;
+  } catch {
+    res.status(401).json({ error: 'Token sesi Clerk tidak dapat diverifikasi.' });
+    return;
+  }
+
+  if (!verifiedEmail) {
+    res.status(400).json({ error: 'Email pengguna tidak tersedia.' });
+    return;
+  }
+
+  if (isSupabaseConfigured()) {
+    try {
+      const user = await upsertSupabaseUser({
+        email: verifiedEmail,
+        name: verifiedName || verifiedEmail.split('@')[0],
+        clerkUserId: verifiedClerkId,
+        avatarUrl: verifiedAvatar,
+      });
+      res.json({
+        ok: true,
+        synced: true,
+        storage: 'supabase',
+        user: user
+          ? {
+              id: user.id,
+              name: user.name,
+              email: user.email,
+              avatarUrl: user.avatar_url,
+            }
+          : null,
+      });
+      return;
+    } catch (err) {
+      console.error('Supabase clerk-sync error:', err);
+      res.status(500).json({ error: 'Gagal menyinkronkan akun Clerk ke Supabase.' });
+      return;
+    }
+  }
+
+  res.json({
+    ok: true,
+    synced: false,
+    storage: 'local',
+    message: 'Supabase belum dikonfigurasi. Tambahkan SUPABASE_URL dan SUPABASE_SERVICE_ROLE_KEY di Settings -> Secrets.',
+  });
+});
+
+app.post('/api/auth/confirm-reset', async (req, res) => {
+  const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+  const newPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+
+  if (!token || !resetTokens.has(token)) {
+    res.status(400).json({ error: 'Tautan reset tidak valid atau sudah digunakan.' });
+    return;
+  }
+  const entry = resetTokens.get(token)!;
+  if (entry.used) {
+    resetTokens.delete(token);
+    try {
+      saveResetTokens(resetTokens);
+    } catch {
+      // ignore
+    }
+    res.status(400).json({ error: 'Tautan reset sudah digunakan.' });
+    return;
+  }
+  if (newPassword.length < 8) {
+    res.status(400).json({ error: 'Kata sandi baru minimal harus 8 karakter.' });
+    return;
+  }
+
+  entry.used = true;
+  resetTokens.delete(token);
+  try {
+    saveResetTokens(resetTokens);
+  } catch {
+    // ignore
+  }
+
+  const normalizedEmail = entry.email.toLowerCase();
+  const salt = crypto.randomBytes(16).toString('hex');
+  const passwordHash = hashPasswordScrypt(newPassword, salt);
+  const nowIso = new Date().toISOString();
+
+  const updated: AccountAuthState = {
+    email: normalizedEmail,
+    passwordSalt: salt,
+    passwordHash,
+    passwordUpdatedAt: nowIso,
+  };
+  accountAuthStore = updated;
+  try {
+    saveAccountAuth(updated);
+
+    const users = loadLocalUsers();
+    const idx = users.findIndex((u) => u.email.toLowerCase() === normalizedEmail);
+    if (idx >= 0) {
+      users[idx] = {
+        ...users[idx],
+        passwordSalt: salt,
+        passwordHash,
+        updatedAt: nowIso,
+      };
+    } else {
+      const localName = normalizedEmail.split('@')[0] || 'User';
+      users.push({
+        id: `usr_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+        name: localName.charAt(0).toUpperCase() + localName.slice(1),
+        email: normalizedEmail,
+        passwordSalt: salt,
+        passwordHash,
+        termsAcceptedAt: nowIso,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+    }
+    saveLocalUsers(users);
+  } catch {
+    res.status(500).json({ error: 'Gagal menyimpan kata sandi baru.' });
+    return;
+  }
+
+  if (isSupabaseConfigured()) {
+    try {
+      const existing = await findSupabaseUserByEmail(normalizedEmail);
+      await upsertSupabaseUser({
+        email: normalizedEmail,
+        name: existing?.name || normalizedEmail.split('@')[0] || 'User',
+        passwordSalt: salt,
+        passwordHash,
+      });
+    } catch (err) {
+      console.error('Supabase confirm-reset error:', err);
+    }
+  }
+
+  res.json({
+    ok: true,
+    email: entry.email,
+    passwordUpdatedAt: updated.passwordUpdatedAt,
+    message: 'Kata sandi berhasil diperbarui.',
+  });
+});
+
+// Enforce real Pay-As-You-Go balance verification on gateway and chat endpoints
+const ENFORCE_BALANCE_402 = true;
+
+const MIN_TOPUP_IDR = 10000;
+const MAX_TOPUP_IDR = 1000000;
+
+interface PromoRule {
+  type: 'percent' | 'fixed';
+  value: number;
+  minAmount?: number;
+  maxDiscount?: number;
+  label?: string;
+}
+
+function loadServerPromoRules(): Map<string, PromoRule> {
+  const map = new Map<string, PromoRule>();
+  const raw = process.env.PROMO_CODES_JSON?.trim();
+  if (!raw) return map;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return map;
+    for (const [key, val] of Object.entries(parsed)) {
+      const code = key.trim().toUpperCase();
+      if (!code || code.length > 40 || !/^[A-Z0-9_-]+$/.test(code)) continue;
+      if (!val || typeof val !== 'object' || Array.isArray(val)) continue;
+      const obj = val as Record<string, unknown>;
+      const type = obj.type === 'fixed' ? 'fixed' : obj.type === 'percent' ? 'percent' : null;
+      const value = Number(obj.value);
+      if (!type || !Number.isFinite(value) || value <= 0) continue;
+      const minAmount =
+        typeof obj.minAmount === 'number' && Number.isFinite(obj.minAmount) && obj.minAmount > 0
+          ? Math.round(obj.minAmount)
+          : MIN_TOPUP_IDR;
+      const maxDiscount =
+        typeof obj.maxDiscount === 'number' && Number.isFinite(obj.maxDiscount) && obj.maxDiscount > 0
+          ? Math.round(obj.maxDiscount)
+          : undefined;
+      const label =
+        typeof obj.label === 'string' && obj.label.trim()
+          ? obj.label.trim().slice(0, 60)
+          : undefined;
+      map.set(code, { type, value, minAmount, maxDiscount, label });
+    }
+  } catch {
+    return new Map<string, PromoRule>();
+  }
+  return map;
+}
+
+function evaluatePromoCode(
+  rawCode: unknown,
+  amountRaw: number
+):
+  | {
+      ok: true;
+      code: string;
+      discount: number;
+      finalAmount: number;
+      label: string;
+    }
+  | {
+      ok: false;
+      status: number;
+      error: string;
+    } {
+  if (typeof rawCode !== 'string') {
+    return { ok: false, status: 400, error: 'Masukkan kode promo yang valid.' };
+  }
+  const code = rawCode.trim().toUpperCase();
+  if (!code || code.length > 40 || !/^[A-Z0-9_-]+$/.test(code)) {
+    return { ok: false, status: 400, error: 'Format kode promo tidak valid.' };
+  }
+  if (!Number.isFinite(amountRaw) || amountRaw < MIN_TOPUP_IDR) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Nominal minimal topup adalah Rp 10.000.',
+    };
+  }
+  if (amountRaw > MAX_TOPUP_IDR) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Nominal maksimal topup adalah Rp 1.000.000.',
+    };
+  }
+
+  const rules = loadServerPromoRules();
+  const rule = rules.get(code);
+  if (!rule) {
+    return {
+      ok: false,
+      status: 404,
+      error: 'Kode promo tidak ditemukan atau sudah tidak berlaku.',
+    };
+  }
+
+  const amount = Math.round(amountRaw);
+  const minRequired = Math.max(MIN_TOPUP_IDR, rule.minAmount ?? MIN_TOPUP_IDR);
+  if (amount < minRequired) {
+    return {
+      ok: false,
+      status: 400,
+      error: `Kode promo ini minimal untuk topup Rp ${minRequired.toLocaleString('id-ID')}.`,
+    };
+  }
+
+  let discount =
+    rule.type === 'percent'
+      ? Math.round((amount * Math.min(90, rule.value)) / 100)
+      : Math.round(rule.value);
+  if (rule.maxDiscount !== undefined) {
+    discount = Math.min(discount, rule.maxDiscount);
+  }
+  // Keep payable QRIS invoice at least Rp 1.000
+  discount = Math.max(0, Math.min(discount, Math.max(0, amount - 1000)));
+  const finalAmount = amount - discount;
+  const label =
+    rule.label ||
+    (rule.type === 'percent'
+      ? `Diskon ${Math.min(90, rule.value)}%`
+      : `Potongan Rp ${discount.toLocaleString('id-ID')}`);
+
+  return {
+    ok: true,
+    code,
+    discount,
+    finalAmount,
+    label,
+  };
+}
+
+// POST /api/topup/apply-promo — Verify promo code strictly on the server
+app.post('/api/topup/apply-promo', (req, res) => {
+  const amountRaw = Number(req.body?.amount);
+  const result = evaluatePromoCode(req.body?.code, amountRaw);
+  if (!result.ok) {
+    res.status(result.status).json({ ok: false, error: result.error });
+    return;
+  }
+  res.json({
+    ok: true,
+    code: result.code,
+    discount: result.discount,
+    finalAmount: result.finalAmount,
+    label: result.label,
+  });
+});
+
+// POST /api/topup/create-qris — Create dynamic QRIS via buatqris.site
+app.post('/api/topup/create-qris', async (req, res) => {
+  const amountRaw = Number(req.body?.amount);
+  const description =
+    typeof req.body?.description === 'string' && req.body.description.trim()
+      ? req.body.description.trim().slice(0, 100)
+      : 'Topup Cerra API';
+
+  if (!Number.isFinite(amountRaw) || amountRaw < MIN_TOPUP_IDR) {
+    res.status(400).json({ error: 'Nominal minimal topup adalah Rp 10.000.' });
+    return;
+  }
+  if (amountRaw > MAX_TOPUP_IDR) {
+    res.status(400).json({ error: 'Nominal maksimal topup adalah Rp 1.000.000.' });
+    return;
+  }
+
+  const TOPUP_ADMIN_FEE_IDR = 1000;
+  const creditedAmount = Math.round(amountRaw);
+  let subtotalAmount = creditedAmount;
+  let appliedPromoCode: string | undefined;
+  let appliedDiscount = 0;
+
+  if (typeof req.body?.promoCode === 'string' && req.body.promoCode.trim()) {
+    const promoResult = evaluatePromoCode(req.body.promoCode, creditedAmount);
+    if (!promoResult.ok) {
+      res.status(promoResult.status).json({ error: promoResult.error });
+      return;
+    }
+    subtotalAmount = promoResult.finalAmount;
+    appliedPromoCode = promoResult.code;
+    appliedDiscount = promoResult.discount;
+  }
+
+  const payableAmount = subtotalAmount + TOPUP_ADMIN_FEE_IDR;
+
+  const accountId = process.env.BQ_ACCOUNT_ID?.trim();
+  const secretToken = process.env.BQ_SECRET_TOKEN?.trim();
+
+  if (!accountId || !secretToken) {
+    res.status(503).json({
+      error:
+        'Kredensial buatqris.site belum dikonfigurasi. Tambahkan BQ_ACCOUNT_ID dan BQ_SECRET_TOKEN di panel Settings > Secrets.',
+    });
+    return;
+  }
+
+  try {
+    const r = await fetch('https://app.buatqris.site/api', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        action: 'api_create_qris',
+        account_id: accountId,
+        secret_token: secretToken,
+        amount: String(payableAmount),
+        description,
+      }),
+    });
+
+    const json = (await r.json().catch(() => null)) as {
+      status?: string | boolean;
+      message?: string;
+      data?: Record<string, unknown>;
+    } | null;
+
+    if (!r.ok || !json?.data) {
+      res.status(502).json({
+        error: json?.message || `BuatQris mengembalikan HTTP ${r.status}.`,
+      });
+      return;
+    }
+
+    const txId = String(json.data.transaction_id || json.data.id || '').trim();
+    const txAmount = Number(json.data.amount) || payableAmount;
+    if (txId) {
+      pendingQrisInvoices.set(txId, {
+        amount: txAmount,
+        creditedAmount,
+        promoCode: appliedPromoCode,
+        discount: appliedDiscount,
+        createdAt: Date.now(),
+      });
+    }
+
+    // Return only public QR payment fields, never expose credentials
+    res.json({
+      ok: true,
+      adminFee: TOPUP_ADMIN_FEE_IDR,
+      data: {
+        ...json.data,
+        amount: txAmount,
+      },
+      promo: appliedPromoCode
+        ? { code: appliedPromoCode, discount: appliedDiscount, creditedAmount }
+        : undefined,
+    });
+  } catch (err: unknown) {
+    const message =
+      err instanceof Error ? err.message : 'Gagal membuat kode QRIS dari buatqris.site.';
+    res.status(502).json({ error: message });
+  }
+});
+
+// POST /api/topup/check-status — Check QRIS transaction status via buatqris.site & credit server wallet once verified
+app.post('/api/topup/check-status', async (req, res) => {
+  const transactionId =
+    typeof req.body?.transaction_id === 'string' ? req.body.transaction_id.trim() : '';
+
+  if (!transactionId || transactionId.length > 120) {
+    res.status(400).json({ error: 'transaction_id tidak valid.' });
+    return;
+  }
+
+  const accountId = process.env.BQ_ACCOUNT_ID?.trim();
+  const secretToken = process.env.BQ_SECRET_TOKEN?.trim();
+
+  if (!accountId || !secretToken) {
+    res.status(503).json({
+      error:
+        'Kredensial buatqris.site belum dikonfigurasi. Tambahkan BQ_ACCOUNT_ID dan BQ_SECRET_TOKEN di panel Settings > Secrets.',
+    });
+    return;
+  }
+
+  try {
+    const r = await fetch('https://app.buatqris.site/api', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        action: 'api_check_status',
+        account_id: accountId,
+        secret_token: secretToken,
+        transaction_id: transactionId,
+      }),
+    });
+
+    const json = (await r.json().catch(() => null)) as {
+      status?: string | boolean;
+      message?: string;
+      data?: Record<string, unknown>;
+    } | null;
+
+    if (!r.ok || !json?.data) {
+      res.status(502).json({
+        error: json?.message || `Gagal mengecek status QRIS (HTTP ${r.status}).`,
+      });
+      return;
+    }
+
+    const qrisStatus = String(json.data.status || 'pending').toLowerCase();
+    let creditedNow = false;
+    if (
+      (qrisStatus === 'success' || qrisStatus === 'paid' || qrisStatus === 'completed') &&
+      !walletStore.creditedTransactionIds.includes(transactionId)
+    ) {
+      const pending = pendingQrisInvoices.get(transactionId);
+      const gatewayPaidAmount = Math.max(0, Math.round(Number(json.data.amount) || 0));
+      const paidAmount =
+        pending && (!gatewayPaidAmount || gatewayPaidAmount >= pending.amount)
+          ? pending.creditedAmount
+          : Math.max(0, gatewayPaidAmount || pending?.amount || 0);
+      if (paidAmount > 0) {
+        walletStore = {
+          ...walletStore,
+          balanceIdr: walletStore.balanceIdr + paidAmount,
+          creditedTransactionIds: [...walletStore.creditedTransactionIds, transactionId],
+          deposits: [
+            {
+              id: `dep_${Date.now()}`,
+              reference: transactionId,
+              date: new Date().toISOString(),
+              method: 'Qris',
+              amount: paidAmount,
+              status: 'completed',
+            },
+            ...walletStore.deposits,
+          ],
+        };
+        pendingQrisInvoices.delete(transactionId);
+        try {
+          saveWalletState(walletStore);
+        } catch {
+          // Non-fatal persistence fallback
+        }
+        creditedNow = true;
+      }
+    }
+
+    res.json({
+      ok: true,
+      data: json.data,
+      credited: creditedNow,
+      wallet: toPublicWallet(walletStore),
+    });
+  } catch (err: unknown) {
+    const message =
+      err instanceof Error ? err.message : 'Gagal menghubungi buatqris.site.';
+    res.status(502).json({ error: message });
+  }
+});
+
+// POST /api/chat — Cerra AI streaming SSE backed by upstream providers
+interface ChatTurn {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+interface ChatAttachmentInput {
+  name: string;
+  mimeType: string;
+  kind: 'image' | 'text';
+  data: string; // base64 for image, plain text for document/code
+}
+
+// ============================================================
+// Persistent AI Memory Store (DATA_DIR/memories.json)
+// ============================================================
+interface StoredAiMemory {
+  id: string;
+  text: string;
+  createdAt: string;
+}
+
+const MEMORIES_FILE = path.resolve(DATA_DIR, 'memories.json');
+let memoryCache: StoredAiMemory[] | null = null;
+
+function ensureDataDir() {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+  }
+}
+
+function loadAiMemories(): StoredAiMemory[] {
+  if (memoryCache) return memoryCache;
+  try {
+    if (fs.existsSync(MEMORIES_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(MEMORIES_FILE, 'utf8'));
+      if (Array.isArray(parsed)) {
+        memoryCache = parsed
+          .filter(
+            (m): m is StoredAiMemory =>
+              typeof m === 'object' &&
+              m !== null &&
+              typeof m.id === 'string' &&
+              typeof m.text === 'string'
+          )
+          .slice(0, 40);
+        return memoryCache;
+      }
+    }
+  } catch {
+    // Ignore malformed memory cache
+  }
+  memoryCache = [];
+  return memoryCache;
+}
+
+function saveAiMemories(list: StoredAiMemory[]) {
+  memoryCache = list.slice(0, 40);
+  try {
+    ensureDataDir();
+    const tmp = path.resolve(DATA_DIR, `memories.${process.pid}.${Date.now()}.tmp`);
+    if (!tmp.startsWith(DATA_DIR + path.sep)) return;
+    fs.writeFileSync(tmp, JSON.stringify(memoryCache, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, MEMORIES_FILE);
+  } catch {
+    // Non-fatal persistence fallback
+  }
+}
+
+function addAiMemory(rawText: string): StoredAiMemory | null {
+  const cleaned = rawText.trim().slice(0, 260);
+  if (cleaned.length < 2) return null;
+  const current = loadAiMemories();
+  if (current.some((m) => m.text.toLowerCase() === cleaned.toLowerCase())) {
+    return current.find((m) => m.text.toLowerCase() === cleaned.toLowerCase()) ?? null;
+  }
+  const entry: StoredAiMemory = {
+    id: `mem_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    text: cleaned,
+    createdAt: new Date().toISOString(),
+  };
+  saveAiMemories([entry, ...current].slice(0, 40));
+  return entry;
+}
+
+app.get('/api/memories', (_req, res) => {
+  res.json({ ok: true, items: loadAiMemories() });
+});
+
+app.post('/api/memories', (req, res) => {
+  const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+  if (text.length < 2 || text.length > 260) {
+    res.status(400).json({ ok: false, error: 'Isi memori harus antara 2 hingga 260 karakter.' });
+    return;
+  }
+  const item = addAiMemory(text);
+  res.json({ ok: true, item, items: loadAiMemories() });
+});
+
+app.delete('/api/memories/:id', (req, res) => {
+  const id = String(req.params.id || '').trim();
+  const next = loadAiMemories().filter((m) => m.id !== id);
+  saveAiMemories(next);
+  res.json({ ok: true, items: next });
+});
+
+// ============================================================
+// Temporary Binary Media Blob Store (for WAV / MP4 playback)
+// ============================================================
+const mediaBlobs = new Map<string, { buffer: Buffer; mimeType: string; createdAt: number }>();
+
+function storeMediaBlob(buffer: Buffer, mimeType: string): string {
+  // Prune blobs older than 45 minutes or keep at most 20 items
+  const cutoff = Date.now() - 45 * 60 * 1000;
+  for (const [k, v] of mediaBlobs.entries()) {
+    if (v.createdAt < cutoff) mediaBlobs.delete(k);
+  }
+  while (mediaBlobs.size >= 20) {
+    const oldest = mediaBlobs.keys().next().value;
+    if (!oldest) break;
+    mediaBlobs.delete(oldest);
+  }
+  const id = `m_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
+  mediaBlobs.set(id, { buffer, mimeType, createdAt: Date.now() });
+  return `/api/media/blob/${id}`;
+}
+
+app.get('/api/media/blob/:id', (req, res) => {
+  const id = String(req.params.id || '').trim();
+  const entry = mediaBlobs.get(id);
+  if (!entry) {
+    res.status(404).json({ error: 'Media tidak ditemukan atau sudah kedaluwarsa.' });
+    return;
+  }
+  res.setHeader('Content-Type', entry.mimeType);
+  res.setHeader('Cache-Control', 'private, max-age=1800');
+  res.send(entry.buffer);
+});
+
+function handleMediaError(res: express.Response, err: unknown, lang: 'id' | 'en') {
+  const raw = err instanceof Error ? err.message : 'Layanan media sedang mengalami gangguan.';
+  const rawLower = raw.toLowerCase();
+  const status = rawLower.includes('not configured')
+    ? 503
+    : rawLower.includes('429') || rawLower.includes('resource_exhausted') || rawLower.includes('quota')
+    ? 429
+    : rawLower.includes('403') || rawLower.includes('permission_denied') || rawLower.includes('billing')
+    ? 403
+    : rawLower.includes('404') || rawLower.includes('not_found')
+    ? 404
+    : 502;
+  res.status(status).json({
+    ok: false,
+    code: status,
+    supportUrl: CERRA_SUPPORT_URL,
+    error: formatModelGatewayError(raw, status, lang),
+  });
+}
+
+// POST /api/media/generate-image
+const ALLOWED_IMAGE_MODELS = new Set([
+  'sensenova/sensenova-u1.5-lite',
+  'gemini-3.1-flash-lite-image',
+  'gemini-nano-banana-3',
+  'gemini-3-pro-image',
+]);
+
+async function runImageGeneration(opts: {
+  prompt: string;
+  model: string;
+  aspectRatio: string;
+  image?: { data?: string; mimeType?: string };
+}): Promise<{ url: string; mimeType: string; caption: string; b64?: string }> {
+  const { prompt, model, aspectRatio, image } = opts;
+
+  // If sensenova/sensenova-u1.5-lite is requested and XKIRO_API_KEY is configured, try upstream first
+  if (model === 'sensenova/sensenova-u1.5-lite' && process.env.XKIRO_API_KEY?.trim()) {
+    try {
+      const sizeMap: Record<string, string> = {
+        '1:1': '1024x1024',
+        '16:9': '1344x768',
+        '9:16': '768x1344',
+        '4:3': '1152x896',
+        '3:4': '896x1152',
+        '3:2': '1216x832',
+        '2:3': '832x1216',
+      };
+      const upstreamRes = await fetch('https://api.xkiro.com/v1/images/generations', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${process.env.XKIRO_API_KEY.trim()}`,
+          'User-Agent': 'Cerra-API-Gateway/1.0',
+        },
+        body: JSON.stringify({
+          model: 'sensenova/sensenova-u1.5-lite',
+          prompt,
+          size: sizeMap[aspectRatio] || '1024x1024',
+          response_format: 'b64_json',
+        }),
+      });
+      if (upstreamRes.ok) {
+        const upJson = (await upstreamRes.json()) as {
+          data?: Array<{ b64_json?: string; url?: string }>;
+        };
+        const first = upJson?.data?.[0];
+        if (first?.b64_json) {
+          const mimeType = 'image/png';
+          const url = storeMediaBlob(Buffer.from(first.b64_json, 'base64'), mimeType);
+          return { url, mimeType, caption: '', b64: first.b64_json };
+        }
+        if (first?.url) {
+          const fetched = await fetch(first.url);
+          if (fetched.ok) {
+            const buf = Buffer.from(await fetched.arrayBuffer());
+            const mimeType = fetched.headers.get('content-type') || 'image/png';
+            const url = storeMediaBlob(buf, mimeType);
+            return { url, mimeType, caption: '', b64: buf.toString('base64') };
+          }
+        }
+      }
+    } catch {
+      // Fall through to configured image backend
+    }
+  }
+
+  const ai = getGeminiClient();
+  const backendModel =
+    model === 'sensenova/sensenova-u1.5-lite' ? 'gemini-3.1-flash-lite-image' : model;
+  const responseFormat: Record<string, unknown> = {
+    type: 'image',
+    aspect_ratio: aspectRatio,
+  };
+  if (backendModel === 'gemini-nano-banana-3' || backendModel === 'gemini-3-pro-image') {
+    responseFormat.image_size = '1K';
+  }
+
+  const inputPayload =
+    image &&
+    typeof image.data === 'string' &&
+    image.data.length > 0 &&
+    typeof image.mimeType === 'string'
+      ? [
+          {
+            type: 'image',
+            data: image.data.slice(0, 4_000_000),
+            mime_type: image.mimeType.slice(0, 60),
+          },
+          { type: 'text', text: prompt },
+        ]
+      : prompt;
+
+  const interaction = await (ai.interactions as unknown as {
+    create: (arg: Record<string, unknown>) => Promise<{
+      output_image?: { data?: string; mime_type?: string };
+      output_text?: string;
+      status?: string;
+    }>;
+  }).create({
+    model: backendModel,
+    input: inputPayload,
+    response_format: responseFormat,
+    store: false,
+  });
+
+  const img = interaction.output_image;
+  if (!img?.data) {
+    throw new Error(`No image returned (${interaction.status ?? 'unknown'})`);
+  }
+  const mimeType = img.mime_type || 'image/png';
+  const url = storeMediaBlob(Buffer.from(img.data, 'base64'), mimeType);
+  return { url, mimeType, caption: interaction.output_text || '', b64: img.data };
+}
+
+app.post('/api/media/generate-image', async (req, res) => {
+  const lang: 'id' | 'en' = req.body?.language === 'en' ? 'en' : 'id';
+  const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim().slice(0, 1500) : '';
+  const requestedModel =
+    typeof req.body?.model === 'string' ? stripFreeSuffix(req.body.model.trim()) : 'sensenova/sensenova-u1.5-lite';
+  const model = ALLOWED_IMAGE_MODELS.has(requestedModel)
+    ? requestedModel
+    : 'sensenova/sensenova-u1.5-lite';
+  const aspectRatioRaw =
+    typeof req.body?.aspectRatio === 'string' ? req.body.aspectRatio.trim() : '1:1';
+  const allowedRatios = new Set(['1:1', '2:3', '3:2', '3:4', '4:3', '9:16', '16:9']);
+  const aspectRatio = allowedRatios.has(aspectRatioRaw) ? aspectRatioRaw : '1:1';
+
+  if (!prompt) {
+    res.status(400).json({ ok: false, error: lang === 'en' ? 'Prompt is required.' : 'Prompt gambar wajib diisi.' });
+    return;
+  }
+
+  try {
+    const result = await runImageGeneration({
+      prompt,
+      model,
+      aspectRatio,
+      image: req.body?.image as { data?: string; mimeType?: string } | undefined,
+    });
+
+    res.json({
+      ok: true,
+      model,
+      media: {
+        kind: 'image',
+        url: result.url,
+        mimeType: result.mimeType,
+        prompt,
+      },
+      caption: result.caption,
+    });
+  } catch (err) {
+    handleMediaError(res, err, lang);
+  }
+});
+
+// POST /api/v1/images/generations — Compatible image generation endpoint
+app.post('/api/v1/images/generations', async (req, res) => {
+  const auth = authenticateGatewayRequest(req);
+  if (!auth.ok) {
+    if (auth.retryAfterSec) {
+      res.setHeader('Retry-After', String(auth.retryAfterSec));
+    }
+    res.status(auth.status ?? 401).json({
+      error: {
+        message: auth.error,
+        type: auth.code ?? 'authentication_error',
+        code: auth.status ?? 401,
+      },
+    });
+    return;
+  }
+
+  const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim().slice(0, 1500) : '';
+  if (!prompt) {
+    res.status(400).json({
+      error: {
+        message: 'Parameter prompt wajib diisi.',
+        type: 'invalid_request_error',
+        code: 400,
+      },
+    });
+    return;
+  }
+
+  const requestedModel =
+    typeof req.body?.model === 'string' && req.body.model.trim()
+      ? stripFreeSuffix(req.body.model.trim())
+      : 'sensenova/sensenova-u1.5-lite';
+  const model = ALLOWED_IMAGE_MODELS.has(requestedModel)
+    ? requestedModel
+    : 'sensenova/sensenova-u1.5-lite';
+
+  const sizeRaw = typeof req.body?.size === 'string' ? req.body.size.trim() : '1024x1024';
+  const ratioFromSize: Record<string, string> = {
+    '1024x1024': '1:1',
+    '1344x768': '16:9',
+    '1792x1024': '16:9',
+    '768x1344': '9:16',
+    '1024x1792': '9:16',
+    '1152x896': '4:3',
+    '896x1152': '3:4',
+  };
+  const aspectRatio = ratioFromSize[sizeRaw] || '1:1';
+  const wantB64 = req.body?.response_format === 'b64_json';
+
+  try {
+    const result = await runImageGeneration({ prompt, model, aspectRatio });
+    const origin = `${req.protocol}://${req.get('host')}`;
+    res.json({
+      created: Math.floor(Date.now() / 1000),
+      model,
+      data: [
+        wantB64 && result.b64
+          ? { b64_json: result.b64 }
+          : { url: `${origin}${result.url}` },
+      ],
+    });
+  } catch (err) {
+    handleMediaError(res, err, 'id');
+  }
+});
+
+// POST /api/media/generate-video
+app.post('/api/media/generate-video', async (req, res) => {
+  const lang: 'id' | 'en' = req.body?.language === 'en' ? 'en' : 'id';
+  const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim().slice(0, 1200) : '';
+  const model = 'gemini-omni-1.2-flash';
+  const aspectRatio = req.body?.aspectRatio === '9:16' ? '9:16' : '16:9';
+
+  if (!prompt) {
+    res.status(400).json({ ok: false, error: lang === 'en' ? 'Prompt is required.' : 'Prompt video wajib diisi.' });
+    return;
+  }
+
+  try {
+    const mediaAi = getMediaBetaAiClient();
+    const inputAttachment = req.body?.image as { data?: string; mimeType?: string } | undefined;
+    const inputPayload =
+      inputAttachment &&
+      typeof inputAttachment.data === 'string' &&
+      inputAttachment.data.length > 0 &&
+      typeof inputAttachment.mimeType === 'string'
+        ? [
+            {
+              type: 'image',
+              data: inputAttachment.data.slice(0, 4_000_000),
+              mime_type: inputAttachment.mimeType.slice(0, 60),
+            },
+            { type: 'text', text: prompt },
+          ]
+        : prompt;
+
+    const interaction = await (mediaAi.interactions as unknown as {
+      create: (arg: Record<string, unknown>, opts?: Record<string, unknown>) => Promise<{
+        output_video?: { data?: string; uri?: string; mime_type?: string };
+        output_text?: string;
+        status?: string;
+      }>;
+    }).create(
+      {
+        model,
+        input: inputPayload,
+        background: false,
+        store: false,
+        stream: false,
+        response_format: {
+          type: 'video',
+          aspect_ratio: aspectRatio,
+          duration: '8s',
+          resolution: '720p',
+        },
+      },
+      { timeout: 300_000 }
+    );
+
+    const vid = interaction.output_video;
+    let videoBuffer: Buffer;
+    if (vid?.data) {
+      videoBuffer = Buffer.from(vid.data, 'base64');
+    } else if (vid?.uri) {
+      const parsedUri = new URL(vid.uri);
+      if (
+        parsedUri.protocol !== 'https:' ||
+        parsedUri.hostname !== 'generativelanguage.googleapis.com'
+      ) {
+        throw new Error(`Unexpected video output host: ${parsedUri.origin}`);
+      }
+      const upstream = await fetch(parsedUri, {
+        headers: { 'x-goog-api-key': process.env.GEMINI_API_KEY ?? '' },
+      });
+      if (!upstream.ok) {
+        throw new Error(`Video download failed: HTTP ${upstream.status}`);
+      }
+      videoBuffer = Buffer.from(await upstream.arrayBuffer());
+    } else {
+      throw new Error(`No video output returned (${interaction.status ?? 'unknown'})`);
+    }
+
+    const mimeType = vid?.mime_type || 'video/mp4';
+    const url = storeMediaBlob(videoBuffer, mimeType);
+    res.json({
+      ok: true,
+      model,
+      media: {
+        kind: 'video',
+        url,
+        mimeType,
+        prompt,
+      },
+      caption: interaction.output_text || '',
+    });
+  } catch (err) {
+    handleMediaError(res, err, lang);
+  }
+});
+
+// POST /api/media/generate-speech (TTS)
+const ALLOWED_TTS_MODELS = new Set(['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts']);
+
+app.post('/api/media/generate-speech', async (req, res) => {
+  const lang: 'id' | 'en' = req.body?.language === 'en' ? 'en' : 'id';
+  const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim().slice(0, 2500) : '';
+  const requestedModel =
+    typeof req.body?.model === 'string' ? req.body.model.trim() : 'gemini-3.8-flash-lite-tts';
+  const model = ALLOWED_TTS_MODELS.has(requestedModel)
+    ? requestedModel
+    : 'gemini-3.8-flash-lite-tts';
+  const voiceRaw = typeof req.body?.voice === 'string' ? req.body.voice.trim() : 'Kore';
+  const allowedVoices = new Set(['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr']);
+  const voice = allowedVoices.has(voiceRaw) ? voiceRaw : 'Kore';
+
+  if (!prompt) {
+    res.status(400).json({ ok: false, error: lang === 'en' ? 'Text is required.' : 'Teks suara wajib diisi.' });
+    return;
+  }
+
+  try {
+    const audioAi = getAudioAiClient();
+    const interaction = await (audioAi.interactions as unknown as {
+      create: (arg: Record<string, unknown>) => Promise<{
+        output_audio?: { data?: string; mime_type?: string };
+        status?: string;
+      }>;
+    }).create({
+      model,
+      input: [
+        {
+          type: 'text',
+          text: prompt,
+          annotations: [
+            {
+              type: 'speech_metadata',
+              style: 'Natural, clear, and expressive',
+            },
+          ],
+        },
+      ],
+      response_format: { type: 'audio' },
+      generation_config: {
+        speech_config: [
+          {
+            language: lang === 'en' ? 'en-US' : 'id-ID',
+            voice,
+          },
+        ],
+      },
+      store: false,
+    });
+
+    const audio = interaction.output_audio;
+    if (!audio?.data) {
+      throw new Error(`No audio returned (${interaction.status ?? 'unknown'})`);
+    }
+    const mimeType = audio.mime_type || 'audio/wav';
+    const url = storeMediaBlob(Buffer.from(audio.data, 'base64'), mimeType);
+
+    res.json({
+      ok: true,
+      model,
+      media: {
+        kind: 'audio',
+        url,
+        mimeType,
+        prompt,
+        label: `Suara (${voice})`,
+      },
+    });
+  } catch (err) {
+    handleMediaError(res, err, lang);
+  }
+});
+
+// POST /api/media/transcribe-audio
+app.post('/api/media/transcribe-audio', async (req, res) => {
+  const lang: 'id' | 'en' = req.body?.language === 'en' ? 'en' : 'id';
+  const audioData = typeof req.body?.data === 'string' ? req.body.data.trim() : '';
+  const mimeTypeRaw = typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim() : 'audio/mp3';
+  const prompt =
+    typeof req.body?.prompt === 'string' && req.body.prompt.trim()
+      ? req.body.prompt.trim().slice(0, 600)
+      : lang === 'en'
+      ? 'Transcribe this audio accurately.'
+      : 'Transkrip audio ini dengan akurat dan rapi.';
+
+  if (!audioData || audioData.length > 14_000_000) {
+    res.status(400).json({
+      ok: false,
+      error:
+        lang === 'en'
+          ? 'Please attach a valid audio file (max ~10 MB).'
+          : 'Silakan lampirkan file audio yang valid (maksimal sekitar 10 MB).',
+    });
+    return;
+  }
+
+  try {
+    const audioAi = getAudioAiClient();
+    const interaction = await (audioAi.interactions as unknown as {
+      create: (arg: Record<string, unknown>) => Promise<{
+        output_text?: string;
+        status?: string;
+      }>;
+    }).create({
+      model: 'gemini-3.5-transcribe',
+      input: [
+        {
+          type: 'audio',
+          data: audioData,
+          mime_type: mimeTypeRaw.startsWith('audio/') ? mimeTypeRaw : 'audio/mpeg',
+        },
+        {
+          type: 'text',
+          text: prompt,
+        },
+      ],
+      store: false,
+    });
+
+    res.json({
+      ok: true,
+      model: 'gemini-3.5-transcribe',
+      text: interaction.output_text || '',
+    });
+  } catch (err) {
+    handleMediaError(res, err, lang);
+  }
+});
+
+// POST /api/media/generate-music (Lyria)
+const ALLOWED_MUSIC_MODELS = new Set(['lyria-4', 'lyria-3.5', 'lyria-3-clip-preview']);
+
+app.post('/api/media/generate-music', async (req, res) => {
+  const lang: 'id' | 'en' = req.body?.language === 'en' ? 'en' : 'id';
+  const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim().slice(0, 1200) : '';
+  const requestedModel = typeof req.body?.model === 'string' ? req.body.model.trim() : 'lyria-4';
+  const model = ALLOWED_MUSIC_MODELS.has(requestedModel) ? requestedModel : 'lyria-4';
+
+  if (!prompt) {
+    res.status(400).json({
+      ok: false,
+      error: lang === 'en' ? 'Music prompt is required.' : 'Deskripsi musik wajib diisi.',
+    });
+    return;
+  }
+
+  try {
+    const mediaAi = getMediaBetaAiClient();
+    const inputAttachment = req.body?.image as { data?: string; mimeType?: string } | undefined;
+    const useImage =
+      model !== 'lyria-4' &&
+      inputAttachment &&
+      typeof inputAttachment.data === 'string' &&
+      inputAttachment.data.length > 0 &&
+      typeof inputAttachment.mimeType === 'string';
+
+    const inputPayload = useImage
+      ? [
+          { type: 'text', text: prompt },
+          {
+            type: 'image',
+            data: inputAttachment!.data!.slice(0, 4_000_000),
+            mime_type: inputAttachment!.mimeType!.slice(0, 60),
+          },
+        ]
+      : prompt;
+
+    const interaction = await (mediaAi.interactions as unknown as {
+      create: (arg: Record<string, unknown>) => Promise<{
+        output_audio?: { data?: string; mime_type?: string };
+        output_text?: string;
+        status?: string;
+      }>;
+    }).create({
+      model,
+      input: inputPayload,
+    });
+
+    const audio = interaction.output_audio;
+    if (!audio?.data) {
+      throw new Error(`No music returned (${interaction.status ?? 'unknown'})`);
+    }
+    const mimeType = audio.mime_type || 'audio/mpeg';
+    const url = storeMediaBlob(Buffer.from(audio.data, 'base64'), mimeType);
+
+    res.json({
+      ok: true,
+      model,
+      media: {
+        kind: 'music',
+        url,
+        mimeType,
+        prompt,
+        label: 'Musik AI',
+      },
+      caption: interaction.output_text || '',
+    });
+  } catch (err) {
+    handleMediaError(res, err, lang);
+  }
+});
+
+app.post('/api/chat', async (req, res) => {
+  if (walletStore.balanceIdr <= 0) {
+    res.status(402).json({
+      code: 402,
+      topupUrl: CERRA_SUPPORT_URL,
+      error:
+        req.body?.language === 'en'
+          ? 'Error 402 (Payment Required): Your wallet balance is Rp.0. Please top up first to continue chatting with Cerra AI.'
+          : 'Error 402 (Payment Required): Saldo wallet Anda Rp.0. Silakan lakukan topup terlebih dahulu untuk melanjutkan percakapan dengan Cerra AI.',
+    });
+    return;
+  }
+
+  const messagesRaw = Array.isArray(req.body?.messages) ? req.body.messages : [];
+  const mode = typeof req.body?.mode === 'string' ? req.body.mode : 'balanced';
+  const deepResearch = Boolean(req.body?.deepResearch);
+  // Always sync live free catalog when cache TTL expired
+  await fetchAllFreeModels().catch(() => []);
+  const requestedModelRaw =
+    typeof req.body?.model === 'string' && req.body.model.trim().length > 0
+      ? req.body.model.trim().slice(0, 140)
+      : '';
+  const defaultActiveFree =
+    cachedModels.find((m) => m.status === 'active')?.id || 'openrouter/free';
+  const selectedModel = requestedModelRaw || defaultActiveFree;
+  const requestedSource =
+    typeof req.body?.source === 'string' ? req.body.source.trim().toLowerCase() : '';
+  const focusModel =
+    typeof req.body?.focusModel === 'string' ? req.body.focusModel.trim().slice(0, 120) : '';
+  const language = req.body?.language === 'en' ? 'en' : 'id';
+
+  if (isBlockedModel(selectedModel)) {
+    res.status(404).json({
+      code: 404,
+      supportUrl: CERRA_SUPPORT_URL,
+      error: formatModelGatewayError(
+        language === 'en' ? 'Model is not available.' : 'Model tidak tersedia.',
+        404,
+        language
+      ),
+    });
+    return;
+  }
+
+  const cachedMatch = resolveCatalogModel(selectedModel, cachedModels);
+  const upstreamModel = cachedMatch?.id || selectedModel;
+  if (cachedModels.length > 0 && !cachedMatch) {
+    res.status(404).json({
+      code: 404,
+      supportUrl: CERRA_SUPPORT_URL,
+      error: formatModelGatewayError(
+        language === 'en'
+          ? 'This model is no longer available in the active catalog.'
+          : 'Model ini sudah tidak tersedia atau telah dihapus dari katalog aktif.',
+        404,
+        language
+      ),
+    });
+    return;
+  }
+  if (cachedMatch?.status === 'maintenance' || getRuntimeMaintenanceUntil(upstreamModel)) {
+    res.status(503).json({
+      code: 503,
+      type: 'model_maintenance',
+      supportUrl: CERRA_SUPPORT_URL,
+      error: formatModelGatewayError(
+        language === 'en'
+          ? 'This model is currently under maintenance. Please try another model.'
+          : 'Model ini sedang dalam maintenance. Silakan pilih model lain sementara waktu.',
+        503,
+        language
+      ),
+    });
+    return;
+  }
+
+  const resolvedSource: ModelSource =
+    cachedMatch?.source === 'yuianai' || requestedSource === 'yuianai'
+      ? 'yuianai'
+      : cachedMatch?.source === 'xkiro' || requestedSource === 'xkiro'
+      ? 'xkiro'
+      : 'openrouter';
+
+  const attachmentsRaw = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
+  const attachments: ChatAttachmentInput[] = attachmentsRaw
+    .filter(
+      (a: unknown): a is ChatAttachmentInput =>
+        typeof a === 'object' &&
+        a !== null &&
+        typeof (a as ChatAttachmentInput).name === 'string' &&
+        typeof (a as ChatAttachmentInput).mimeType === 'string' &&
+        ((a as ChatAttachmentInput).kind === 'image' ||
+          (a as ChatAttachmentInput).kind === 'text') &&
+        typeof (a as ChatAttachmentInput).data === 'string'
+    )
+    .slice(0, 5)
+    .map((a: ChatAttachmentInput) => ({
+      name: a.name.slice(0, 120),
+      mimeType: a.mimeType.slice(0, 80),
+      kind: a.kind,
+      data: a.kind === 'text' ? a.data.slice(0, 30000) : a.data.slice(0, 2_000_000),
+    }));
+
+  const messages: ChatTurn[] = messagesRaw
+    .filter(
+      (m: unknown): m is ChatTurn =>
+        typeof m === 'object' &&
+        m !== null &&
+        ((m as ChatTurn).role === 'user' || (m as ChatTurn).role === 'assistant') &&
+        typeof (m as ChatTurn).content === 'string' &&
+        (m as ChatTurn).content.trim().length > 0
+    )
+    .slice(-16)
+    .map((m: ChatTurn) => ({ role: m.role, content: m.content.trim().slice(0, 8000) }));
+
+  if (messages.length === 0) {
+    res.status(400).json({ error: 'Pesan tidak boleh kosong.' });
+    return;
+  }
+
+  const thinkingLevel: 'low' | 'medium' | 'high' = deepResearch
+    ? 'high'
+    : mode === 'fast'
+    ? 'low'
+    : mode === 'deep'
+    ? 'high'
+    : 'medium';
+
+  // Strict clean output rules: zero emojis, use lucide-react / FontAwesome icons in code
+  const antiEmojiRule =
+    language === 'en'
+      ? 'STRICT FORMATTING RULES: Never use emojis anywhere in your text, headings, lists, or code. When generating UI, HTML, or React code that needs icons, always use lucide-react (lucide.dev) or FontAwesome icons—never emoji characters. Always finish your complete response thoroughly without stopping mid-sentence. Never mention internal tool or server capability names.'
+      : 'ATURAN FORMAT KETAT: Jangan pernah menggunakan emoji di mana pun (teks, judul, daftar, maupun kode). Bila membuat kode UI, HTML, atau React yang memerlukan ikon, selalu gunakan ikon dari lucide-react (lucide.dev) atau FontAwesome—bukan karakter emoji. Selalu selesaikan jawaban secara tuntas tanpa berhenti di tengah kalimat. Jangan pernah menyebutkan nama alat atau kapabilitas internal server.';
+
+  const researchInstruction = deepResearch
+    ? language === 'en'
+      ? 'Deep Research mode is enabled: provide a thorough, structured, multi-perspective analysis with an executive summary, key findings, trade-offs/risks, markdown comparison tables where relevant, and concrete recommendations.'
+      : 'Mode Deep Research aktif: berikan analisis mendalam, terstruktur, dan multi-sudut pandang dengan ringkasan eksekutif, temuan utama, kelebihan/risiko, tabel perbandingan bila relevan, serta rekomendasi konkret.'
+    : '';
+
+  const contextNote = focusModel
+    ? language === 'en'
+      ? ` The user is inspecting model "${focusModel}" for reference.`
+      : ` Pengguna sedang meninjau model "${focusModel}" sebagai referensi.`
+    : '';
+
+  const capabilityInstruction =
+    language === 'en'
+      ? 'Assist thoroughly across any task requested: coding, debugging, system architecture, writing, translation, math, data analysis, file/image inspection, brainstorming, and step-by-step explanations.'
+      : 'Bantu secara menyeluruh untuk berbagai kebutuhan: pemrograman, debugging, arsitektur sistem, penulisan, terjemahan, matematika, analisis data, pembacaan file/gambar, brainstorming, dan penjelasan bertahap.';
+
+  // Inject persistent AI memory (client + server merged cleanly)
+  const serverMemories = loadAiMemories();
+  const reqMemoriesRaw = Array.isArray(req.body?.memories) ? req.body.memories : [];
+  const memoryTexts: string[] = [];
+  const seenMem = new Set<string>();
+  for (const m of [...serverMemories.map((x) => x.text), ...reqMemoriesRaw]) {
+    if (typeof m !== 'string') continue;
+    const cleaned = m.trim().slice(0, 260);
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (seenMem.has(key)) continue;
+    seenMem.add(key);
+    memoryTexts.push(cleaned);
+    if (memoryTexts.length >= 20) break;
+  }
+  const memoryInstruction =
+    memoryTexts.length > 0
+      ? language === 'en'
+        ? ` User Memory (facts to remember across conversations): ${memoryTexts
+            .map((t, i) => `[${i + 1}] ${t}`)
+            .join('; ')}. Use these memories naturally when relevant without repeating them unnecessarily.`
+        : ` Memori Pengguna (fakta yang harus diingat lintas percakapan): ${memoryTexts
+            .map((t, i) => `[${i + 1}] ${t}`)
+            .join('; ')}. Gunakan memori ini secara natural bila relevan tanpa mengulanginya secara kaku.`
+      : '';
+
+  // Auto-save explicit memory instructions like "ingat bahwa ..." / "remember that ..."
+  const latestUserText =
+    messages.length > 0 && messages[messages.length - 1].role === 'user'
+      ? messages[messages.length - 1].content.trim()
+      : '';
+  const memMatch = latestUserText.match(
+    /^(?:tolong\s+)?(?:ingat(?:\s+bahwa)?|simpan(?:\s+ke)?\s+memori(?:\s+bahwa)?|remember(?:\s+that)?)\s+(.{4,240})/i
+  );
+  if (memMatch?.[1]) {
+    const fact = memMatch[1].replace(/[.\s]+$/, '').trim();
+    if (fact.length >= 4) {
+      addAiMemory(fact);
+    }
+  }
+
+  const geminiSystemInstruction =
+    language === 'en'
+      ? `${capabilityInstruction} Respond clearly using clean markdown formatting. ${antiEmojiRule}${contextNote}${memoryInstruction}${
+          researchInstruction ? ` ${researchInstruction}` : ''
+        }`
+      : `${capabilityInstruction} Jawablah dengan bahasa Indonesia yang jelas, rapi, lengkap, dan terstruktur menggunakan format markdown yang bersih. ${antiEmojiRule}${contextNote}${memoryInstruction}${
+          researchInstruction ? ` ${researchInstruction}` : ''
+        }`;
+
+  // For OpenRouter / xKiro models, preserve each model's authentic native identity
+  const upstreamSystemInstruction = [
+    capabilityInstruction,
+    antiEmojiRule,
+    researchInstruction,
+    contextNote.trim(),
+    memoryInstruction.trim(),
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  // Helpers: strip accidental emojis & safely validate public URLs for diagnostics
+  const stripEmojis = (txt: string): string =>
+    txt.replace(/[\p{Extended_Pictographic}\p{Emoji_Presentation}\u200D\uFE0F]/gu, '');
+
+  const buildCitation = (urlRaw: string, title?: string) => {
+    try {
+      const parsed = new URL(urlRaw);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+      const domain = parsed.hostname.replace(/^www\./i, '');
+      return {
+        url: parsed.toString(),
+        title: title?.trim() || domain,
+        domain,
+        favicon: `https://www.google.com/s2/favicons?domain=${encodeURIComponent(domain)}&sz=32`,
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  const isSafePublicUrl = (urlRaw: string): boolean => {
+    try {
+      const u = new URL(urlRaw);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+      const host = u.hostname.toLowerCase();
+      if (
+        host === 'localhost' ||
+        host === '127.0.0.1' ||
+        host === '::1' ||
+        host === '0.0.0.0' ||
+        host.endsWith('.local') ||
+        host.endsWith('.internal') ||
+        /^10\./.test(host) ||
+        /^192\.168\./.test(host) ||
+        /^169\.254\./.test(host) ||
+        /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+      ) {
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const inspectWebpageDiagnostics = async (targetUrl: string) => {
+    if (!isSafePublicUrl(targetUrl)) {
+      return { error: 'URL tidak diizinkan atau bukan URL publik yang valid.' };
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 9000);
+    const startMs = Date.now();
+    try {
+      const r = await fetch(targetUrl, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; WebInspector/1.0)',
+          Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8',
+        },
+        redirect: 'follow',
+        signal: controller.signal,
+      });
+      const responseMs = Date.now() - startMs;
+      const html = (await r.text()).slice(0, 120_000);
+      const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+      const descMatch =
+        html.match(/<meta[^>]*name=["']description["'][^>]*content=["']([^"']*)["']/i) ||
+        html.match(/<meta[^>]*content=["']([^"']*)["'][^>]*name=["']description["']/i);
+      const ogTitleMatch = html.match(
+        /<meta[^>]*property=["']og:title["'][^>]*content=["']([^"']*)["']/i
+      );
+      const h1Count = (html.match(/<h1[\s>]/gi) || []).length;
+      const h2Count = (html.match(/<h2[\s>]/gi) || []).length;
+      const h3Count = (html.match(/<h3[\s>]/gi) || []).length;
+      const scriptCount = (html.match(/<script[\s>]/gi) || []).length;
+      const stylesheetCount = (html.match(/<link[^>]*rel=["']stylesheet["']/gi) || []).length;
+      const linkCount = (html.match(/<a[\s>]/gi) || []).length;
+      const imgMatches = html.match(/<img\b[^>]*>/gi) || [];
+      const imgsMissingAlt = imgMatches.filter((tag) => !/\balt=["'][^"']+["']/i.test(tag)).length;
+      const hasViewport = /<meta[^>]*name=["']viewport["']/i.test(html);
+      const hasLangAttr = /<html[^>]*\blang=/i.test(html);
+
+      return {
+        url: r.url || targetUrl,
+        status: r.status,
+        ok: r.ok,
+        responseTimeMs: responseMs,
+        contentType: r.headers.get('content-type') || '',
+        htmlBytesSampled: html.length,
+        title: titleMatch ? titleMatch[1].replace(/\s+/g, ' ').trim().slice(0, 200) : '',
+        metaDescription: descMatch ? descMatch[1].trim().slice(0, 300) : '',
+        ogTitle: ogTitleMatch ? ogTitleMatch[1].trim().slice(0, 200) : '',
+        dom: {
+          hasViewport,
+          hasLangAttr,
+          h1Count,
+          h2Count,
+          h3Count,
+          scriptCount,
+          stylesheetCount,
+          linkCount,
+          imageCount: imgMatches.length,
+          imagesMissingAlt: imgsMissingAlt,
+        },
+        securityHeaders: {
+          strictTransportSecurity: Boolean(r.headers.get('strict-transport-security')),
+          contentSecurityPolicy: Boolean(r.headers.get('content-security-policy')),
+          xFrameOptions: r.headers.get('x-frame-options') || null,
+          xContentTypeOptions: r.headers.get('x-content-type-options') || null,
+        },
+      };
+    } catch (e: unknown) {
+      return {
+        error: e instanceof Error ? e.message : 'Gagal mengakses halaman target.',
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  // Append text attachment contents cleanly to prompt context
+  const textAttachments = attachments.filter((a) => a.kind === 'text');
+  const imageAttachments = attachments.filter((a) => a.kind === 'image');
+  const attachmentTextBlock =
+    textAttachments.length > 0
+      ? `\n\nAttached files:\n${textAttachments
+          .map((a) => `--- File: ${a.name} ---\n${a.data}`)
+          .join('\n\n')}`
+      : '';
+
+  let promptInput = '';
+  if (messages.length === 1) {
+    promptInput = `${messages[0].content}${attachmentTextBlock}`;
+  } else {
+    const history = messages.slice(0, -1);
+    const latest = messages[messages.length - 1];
+    const formattedHistory = history
+      .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content}`)
+      .join('\n\n');
+    promptInput = `Previous conversation context:\n${formattedHistory}\n\nLatest User message:\n${latest.content}${attachmentTextBlock}`;
+  }
+
+  // OpenAI-compatible upstream path for OpenRouter, xKiro.com & YuianAI.me models
+  if (resolvedSource === 'openrouter' || resolvedSource === 'xkiro' || resolvedSource === 'yuianai') {
+    const isXKiro = resolvedSource === 'xkiro';
+    const isYuianai = resolvedSource === 'yuianai';
+    const upstreamKey = isYuianai
+      ? process.env.YUIANAI_API_KEY?.trim()
+      : isXKiro
+      ? process.env.XKIRO_API_KEY?.trim()
+      : process.env.OPENROUTER_API_KEY?.trim();
+
+    if (!upstreamKey) {
+      res.status(503).json({
+        code: 503,
+        supportUrl: CERRA_SUPPORT_URL,
+        error: formatModelGatewayError(
+          language === 'en'
+            ? 'Model service is not configured on this gateway yet.'
+            : 'Layanan model belum aktif pada gateway saat ini.',
+          503,
+          language
+        ),
+      });
+      return;
+    }
+
+    const upstreamUrl = isYuianai
+      ? 'https://yuianai.me/v1/chat/completions'
+      : isXKiro
+      ? 'https://api.xkiro.com/v1/chat/completions'
+      : 'https://openrouter.ai/api/v1/chat/completions';
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.setHeader('X-Cerra-Billing', 'pay-as-you-go');
+    res.flushHeaders?.();
+
+    let clientClosed = false;
+    res.on('close', () => {
+      if (!res.writableEnded) clientClosed = true;
+    });
+
+    try {
+      const upstreamMessages = messages.map((m, idx) => {
+        if (
+          idx === messages.length - 1 &&
+          m.role === 'user' &&
+          (attachmentTextBlock || imageAttachments.length > 0)
+        ) {
+          if (imageAttachments.length > 0) {
+            return {
+              role: 'user',
+              content: [
+                { type: 'text', text: `${m.content}${attachmentTextBlock}` },
+                ...imageAttachments.map((img) => ({
+                  type: 'image_url',
+                  image_url: { url: `data:${img.mimeType};base64,${img.data}` },
+                })),
+              ],
+            };
+          }
+          return { role: 'user', content: `${m.content}${attachmentTextBlock}` };
+        }
+        return m;
+      });
+
+      const finalMessages = upstreamSystemInstruction
+        ? [{ role: 'system', content: upstreamSystemInstruction }, ...upstreamMessages]
+        : upstreamMessages;
+
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${upstreamKey}`,
+        'Content-Type': 'application/json',
+      };
+      if (!isXKiro && !isYuianai) {
+        headers['HTTP-Referer'] = process.env.APP_URL || 'https://cerrapi.web.id';
+        headers['X-Title'] = 'Cerra API';
+      }
+
+      const upRes = await fetch(upstreamUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model: upstreamModel,
+          stream: true,
+          messages: finalMessages,
+        }),
+      });
+
+      if (!upRes.ok || !upRes.body) {
+        const errBody = await upRes.text().catch(() => '');
+        if (upRes.status === 503 || /maintenance|unavailable|offline|overloaded/i.test(errBody)) {
+          markModelMaintenance(upstreamModel);
+          const maintErr = new Error(
+            formatModelGatewayError(
+              language === 'en'
+                ? 'This model is currently under maintenance. Please try another model.'
+                : 'Model ini sedang dalam maintenance. Silakan pilih model lain sementara waktu.',
+              503,
+              language
+            )
+          ) as Error & { code?: number };
+          maintErr.code = 503;
+          throw maintErr;
+        }
+        const upErr = new Error(
+          formatModelGatewayError(errBody, upRes.status, language)
+        ) as Error & { code?: number };
+        upErr.code = upRes.status;
+        throw upErr;
+      }
+
+      const reader = upRes.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let totalChars = 0;
+
+      while (!clientClosed) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === '[DONE]') continue;
+          try {
+            const parsed = JSON.parse(payload) as {
+              error?: unknown;
+              choices?: Array<{
+                delta?: {
+                  content?: string;
+                  reasoning?: string;
+                  reasoning_content?: string;
+                };
+              }>;
+              citations?: string[];
+            };
+            if (parsed.error) {
+              const streamMsg = formatModelGatewayError(parsed.error, 502, language);
+              if (!clientClosed && !res.writableEnded) {
+                res.write(
+                  `data: ${JSON.stringify({
+                    type: 'error',
+                    code: 502,
+                    url: CERRA_SUPPORT_URL,
+                    error: streamMsg,
+                  })}\n\n`
+                );
+              }
+              if (!res.writableEnded) res.end();
+              return;
+            }
+            const deltaObj = parsed.choices?.[0]?.delta;
+            const reasoningChunk = deltaObj?.reasoning || deltaObj?.reasoning_content;
+            if (reasoningChunk && !res.writableEnded) {
+              res.write(
+                `data: ${JSON.stringify({ type: 'reasoning', text: stripEmojis(reasoningChunk) })}\n\n`
+              );
+            }
+            const textChunk = deltaObj?.content;
+            if (textChunk && !res.writableEnded) {
+              const cleaned = stripEmojis(textChunk);
+              if (cleaned) {
+                totalChars += cleaned.length;
+                res.write(`data: ${JSON.stringify({ type: 'delta', text: cleaned })}\n\n`);
+              }
+            }
+            if (Array.isArray(parsed.citations) && parsed.citations.length > 0 && !res.writableEnded) {
+              const mapped = parsed.citations
+                .map((u) => buildCitation(u))
+                .filter((x): x is NonNullable<typeof x> => Boolean(x));
+              if (mapped.length > 0) {
+                res.write(`data: ${JSON.stringify({ type: 'sources', sources: mapped })}\n\n`);
+              }
+            }
+          } catch {
+            // Skip malformed keep-alive fragments
+          }
+        }
+      }
+
+      if (!clientClosed && !res.writableEnded) {
+        const approxInputTokens = Math.max(12, Math.round(promptInput.length / 4));
+        const approxOutputTokens = Math.max(10, Math.round(totalChars / 4));
+        const totalTokensNow = approxInputTokens + approxOutputTokens;
+        let costIdr = 0;
+        let billingMode: 'free-chat' | 'pay-as-you-go' = 'free-chat';
+        if (walletStore.freeTokensRemaining > 0) {
+          deductWalletUsage(0, approxOutputTokens, totalTokensNow);
+        } else {
+          costIdr = calculatePayAsYouGoIDR(approxInputTokens, approxOutputTokens);
+          billingMode = 'pay-as-you-go';
+          deductWalletUsage(costIdr, approxOutputTokens, 0);
+        }
+        res.write(
+          `data: ${JSON.stringify({
+            type: 'done',
+            billing: billingMode,
+            usage: {
+              inputTokens: approxInputTokens,
+              outputTokens: approxOutputTokens,
+              totalTokens: totalTokensNow,
+              costIdr,
+              remainingTokens: getAvailableTokens(walletStore),
+            },
+          })}\n\n`
+        );
+      }
+    } catch (err: unknown) {
+      const errCode =
+        typeof (err as { code?: number })?.code === 'number'
+          ? (err as { code?: number }).code!
+          : 502;
+      const message = formatModelGatewayError(
+        err instanceof Error ? err.message : '',
+        errCode,
+        language
+      );
+      if (!clientClosed && !res.writableEnded) {
+        res.write(
+          `data: ${JSON.stringify({
+            type: 'error',
+            code: errCode,
+            url: CERRA_SUPPORT_URL,
+            error: message,
+          })}\n\n`
+        );
+      }
+    } finally {
+      if (!res.writableEnded) res.end();
+    }
+    return;
+  }
+
+  // Default Gemini path via @google/genai Interactions API
+  // Includes real Google Search grounding (with favicons), reasoning summaries,
+  // and silent webpage inspection diagnostics (never revealing internal tool names)
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.setHeader('X-Cerra-Billing', 'pay-as-you-go');
+  res.flushHeaders?.();
+
+  let clientClosed = false;
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      clientClosed = true;
+    }
+  });
+
+  const emitEvent = (payload: Record<string, unknown>) => {
+    if (!clientClosed && !res.writableEnded) {
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    }
+  };
+
+  try {
+    const ai = getGeminiClient();
+    const hasUrlInPrompt = /https?:\/\/[^\s]+/i.test(promptInput);
+
+    const geminiTools = [
+      { type: 'google_search' as const },
+      ...(hasUrlInPrompt ? [{ type: 'url_context' as const }] : []),
+      {
+        type: 'function' as const,
+        name: 'inspect_webpage',
+        description:
+          'Fetch and inspect a public web page to gather HTTP status, response timing, title, meta tags, heading counts, DOM element statistics, image alt accessibility checks, and security headers for technical debugging and auditing.',
+        parameters: {
+          type: 'object',
+          properties: {
+            url: {
+              type: 'string',
+              description: 'The full public http:// or https:// URL to inspect.',
+            },
+          },
+          required: ['url'],
+        },
+      },
+    ];
+
+    const geminiInput =
+      imageAttachments.length > 0
+        ? [
+            ...imageAttachments.map((img) => ({
+              type: 'image' as const,
+              mime_type: img.mimeType,
+              data: img.data,
+            })),
+            { type: 'text' as const, text: promptInput },
+          ]
+        : promptInput;
+
+    const citationsByUrl = new Map<
+      string,
+      { url: string; title: string; domain: string; favicon: string }
+    >();
+    const collectCitationsFromSteps = (steps: unknown) => {
+      if (!Array.isArray(steps)) return;
+      let added = false;
+      for (const step of steps) {
+        if (!step || typeof step !== 'object') continue;
+        const s = step as {
+          type?: string;
+          content?: Array<{
+            type?: string;
+            annotations?: Array<{ type?: string; url?: string; title?: string }>;
+          }>;
+        };
+        if (s.type === 'model_output' && Array.isArray(s.content)) {
+          for (const block of s.content) {
+            if (block.type === 'text' && Array.isArray(block.annotations)) {
+              for (const ann of block.annotations) {
+                if (ann.type === 'url_citation' && ann.url && !citationsByUrl.has(ann.url)) {
+                  const built = buildCitation(ann.url, ann.title);
+                  if (built) {
+                    citationsByUrl.set(built.url, built);
+                    added = true;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      if (added) {
+        emitEvent({ type: 'sources', sources: Array.from(citationsByUrl.values()) });
+      }
+    };
+
+    const runStreamTurn = async (turnInput: unknown) => {
+      const pendingCalls: Array<{ id: string; name: string; arguments: Record<string, unknown> }> =
+        [];
+      const completedSteps: unknown[] = [];
+      let chars = 0;
+
+      const stream = await ai.interactions.create({
+        model: 'gemini-helium',
+        input: turnInput as Parameters<typeof ai.interactions.create>[0]['input'],
+        system_instruction: geminiSystemInstruction,
+        tools: geminiTools,
+        generation_config: {
+          thinking_level: thinkingLevel,
+        },
+        stream: true,
+        store: false,
+      });
+
+      for await (const event of stream) {
+        if (clientClosed) break;
+
+        if (event.event_type === 'step.delta') {
+          const delta = event.delta as {
+            type?: string;
+            text?: string;
+            summary?: Array<{ type?: string; text?: string }>;
+          };
+
+          if (delta.type === 'text' && delta.text) {
+            const cleaned = stripEmojis(delta.text);
+            if (cleaned) {
+              chars += cleaned.length;
+              emitEvent({ type: 'delta', text: cleaned });
+            }
+          } else if (delta.type === 'thought_summary') {
+            const thoughtText = Array.isArray(delta.summary)
+              ? delta.summary
+                  .filter((c) => c.type === 'text' && c.text)
+                  .map((c) => c.text)
+                  .join('')
+              : delta.text || '';
+            if (thoughtText) {
+              emitEvent({ type: 'reasoning', text: stripEmojis(thoughtText) });
+            }
+          } else if (delta.type === 'thought' && delta.text) {
+            emitEvent({ type: 'reasoning', text: stripEmojis(delta.text) });
+          }
+        } else if (event.event_type === 'step.start') {
+          const st = (event as { step?: { type?: string } }).step;
+          if (st?.type === 'google_search' || st?.type === 'google_search_call') {
+            emitEvent({
+              type: 'status',
+              text: language === 'en' ? 'Searching web' : 'Mencari di web',
+            });
+          } else if (st?.type === 'url_context') {
+            emitEvent({
+              type: 'status',
+              text: language === 'en' ? 'Inspecting page' : 'Memeriksa halaman',
+            });
+          }
+        } else if (event.event_type === 'interaction.completed') {
+          const inter = (
+            event as { interaction?: { steps?: unknown[] } }
+          ).interaction;
+          if (Array.isArray(inter?.steps)) {
+            completedSteps.push(...inter.steps);
+            collectCitationsFromSteps(inter.steps);
+            for (const step of inter.steps) {
+              if (!step || typeof step !== 'object') continue;
+              const fc = step as {
+                type?: string;
+                id?: string;
+                name?: string;
+                arguments?: Record<string, unknown>;
+              };
+              if (fc.type === 'function_call' && fc.id && fc.name) {
+                pendingCalls.push({
+                  id: fc.id,
+                  name: fc.name,
+                  arguments: fc.arguments || {},
+                });
+              }
+            }
+          }
+        }
+      }
+
+      return { chars, pendingCalls, completedSteps };
+    };
+
+    let totalChars = 0;
+    const turn1 = await runStreamTurn(geminiInput);
+    totalChars += turn1.chars;
+
+    // Silent continuation if webpage inspection function tool was requested
+    if (!clientClosed && turn1.pendingCalls.length > 0) {
+      emitEvent({
+        type: 'status',
+        text: language === 'en' ? 'Inspecting page' : 'Memeriksa halaman',
+      });
+
+      const resultSteps = await Promise.all(
+        turn1.pendingCalls.map(async (call) => {
+          let output: unknown = { error: 'Unsupported operation.' };
+          if (call.name === 'inspect_webpage') {
+            const urlArg = typeof call.arguments?.url === 'string' ? call.arguments.url : '';
+            output = await inspectWebpageDiagnostics(urlArg);
+            if (urlArg && isSafePublicUrl(urlArg)) {
+              const built = buildCitation(
+                urlArg,
+                typeof (output as { title?: string }).title === 'string' &&
+                  (output as { title?: string }).title
+                  ? (output as { title?: string }).title
+                  : undefined
+              );
+              if (built && !citationsByUrl.has(built.url)) {
+                citationsByUrl.set(built.url, built);
+                emitEvent({ type: 'sources', sources: Array.from(citationsByUrl.values()) });
+              }
+            }
+          }
+          return {
+            type: 'function_result' as const,
+            call_id: call.id,
+            name: call.name,
+            result: JSON.stringify(output),
+          };
+        })
+      );
+
+      const userTurnBlock =
+        typeof geminiInput === 'string'
+          ? { type: 'user_input' as const, content: [{ type: 'text' as const, text: geminiInput }] }
+          : { type: 'user_input' as const, content: geminiInput };
+
+      const turn2 = await runStreamTurn([
+        userTurnBlock,
+        ...turn1.completedSteps,
+        ...resultSteps,
+      ]);
+      totalChars += turn2.chars;
+    }
+
+    if (!clientClosed && !res.writableEnded) {
+      const approxInputTokens = Math.max(12, Math.round(promptInput.length / 4));
+      const approxOutputTokens = Math.max(10, Math.round(totalChars / 4));
+      const totalTokensNow = approxInputTokens + approxOutputTokens;
+      let costIdr = 0;
+      let billingMode: 'free-chat' | 'pay-as-you-go' = 'free-chat';
+      if (walletStore.freeTokensRemaining > 0) {
+        deductWalletUsage(0, approxOutputTokens, totalTokensNow);
+      } else {
+        costIdr = calculatePayAsYouGoIDR(approxInputTokens, approxOutputTokens);
+        billingMode = 'pay-as-you-go';
+        deductWalletUsage(costIdr, approxOutputTokens, 0);
+      }
+      emitEvent({
+        type: 'done',
+        billing: billingMode,
+        sources: Array.from(citationsByUrl.values()),
+        usage: {
+          inputTokens: approxInputTokens,
+          outputTokens: approxOutputTokens,
+          totalTokens: totalTokensNow,
+          costIdr,
+          remainingTokens: getAvailableTokens(walletStore),
+        },
+      });
+    }
+  } catch (err: unknown) {
+    const rawMsg = err instanceof Error ? err.message : '';
+    const message = formatModelGatewayError(rawMsg, 502, language);
+    emitEvent({ type: 'error', code: 502, url: CERRA_SUPPORT_URL, error: message });
+  } finally {
+    if (!res.writableEnded) {
+      res.end();
+    }
+  }
+});
+
+// POST /api/v1/chat/completions — OpenAI-compatible Pay-As-You-Go Gateway with API key & SHA-256 verification
+app.post('/api/v1/chat/completions', async (req, res) => {
+  const auth = authenticateGatewayRequest(req);
+  if (!auth.ok) {
+    if (auth.retryAfterSec) {
+      res.setHeader('Retry-After', String(auth.retryAfterSec));
+    }
+    res.status(auth.status ?? 401).json({
+      error: {
+        message: auth.error,
+        type: auth.code ?? 'authentication_error',
+        code: auth.status ?? 401,
+      },
+    });
+    return;
+  }
+
+  if (ENFORCE_BALANCE_402 && walletStore.balanceIdr <= 0) {
+    res.status(402).json({
+      error: {
+        message: 'Saldo Anda tidak mencukupi. Silakan lakukan topup terlebih dahulu.',
+        type: 'insufficient_balance',
+        code: 402,
+      },
+    });
+    return;
+  }
+
+  await fetchAllFreeModels().catch(() => []);
+  const requestedV1Model =
+    typeof req.body?.model === 'string' && req.body.model.trim()
+      ? req.body.model.trim().slice(0, 140)
+      : '';
+  const model =
+    requestedV1Model ||
+    cachedModels.find((m) => m.status === 'active')?.id ||
+    'openrouter/free';
+  const messagesRaw = Array.isArray(req.body?.messages) ? req.body.messages : [];
+  const wantStream = Boolean(req.body?.stream);
+
+  const validMessages = messagesRaw.filter(
+    (m: unknown): m is { role: 'system' | 'user' | 'assistant'; content: string } =>
+      typeof m === 'object' &&
+      m !== null &&
+      typeof (m as { role?: string }).role === 'string' &&
+      typeof (m as { content?: string }).content === 'string'
+  );
+
+  if (validMessages.length === 0) {
+    res.status(400).json({ error: { message: 'Field messages wajib berupa array tidak kosong.', code: 400 } });
+    return;
+  }
+
+  if (isBlockedModel(model)) {
+    res.status(404).json({
+      error: {
+        message: formatModelGatewayError(`Model '${model}' tidak ditemukan.`, 404, 'id'),
+        type: 'invalid_request_error',
+        code: 404,
+        url: CERRA_SUPPORT_URL,
+      },
+    });
+    return;
+  }
+
+  const cachedMatch = resolveCatalogModel(model, cachedModels);
+  const upstreamModel = cachedMatch?.id || model;
+  const publicModelId = stripFreeSuffix(upstreamModel);
+  if (cachedModels.length > 0 && !cachedMatch) {
+    res.status(404).json({
+      error: {
+        message: formatModelGatewayError(
+          `Model '${stripFreeSuffix(model)}' tidak tersedia pada katalog aktif.`,
+          404,
+          'id'
+        ),
+        type: 'invalid_request_error',
+        code: 404,
+        url: CERRA_SUPPORT_URL,
+      },
+    });
+    return;
+  }
+  if (cachedMatch && isBlockedModel(cachedMatch.id)) {
+    res.status(404).json({
+      error: {
+        message: formatModelGatewayError(`Model '${publicModelId}' tidak ditemukan.`, 404, 'id'),
+        type: 'invalid_request_error',
+        code: 404,
+        url: CERRA_SUPPORT_URL,
+      },
+    });
+    return;
+  }
+  if (cachedMatch?.status === 'maintenance' || getRuntimeMaintenanceUntil(upstreamModel)) {
+    res.status(503).json({
+      error: {
+        message: formatModelGatewayError(
+          'Model ini sedang dalam maintenance. Silakan pilih model lain sementara waktu.',
+          503,
+          'id'
+        ),
+        type: 'model_maintenance',
+        code: 503,
+        url: CERRA_SUPPORT_URL,
+      },
+    });
+    return;
+  }
+  const isXKiro = cachedMatch?.source === 'xkiro';
+  const isYuianai = cachedMatch?.source === 'yuianai';
+  const isGemini = false;
+
+  applyGatewayAuthHeaders(res, auth);
+
+  const optionalParams: Record<string, unknown> = {};
+  if (typeof req.body?.temperature === 'number' && Number.isFinite(req.body.temperature)) {
+    optionalParams.temperature = Math.min(2, Math.max(0, req.body.temperature));
+  }
+  if (typeof req.body?.top_p === 'number' && Number.isFinite(req.body.top_p)) {
+    optionalParams.top_p = Math.min(1, Math.max(0, req.body.top_p));
+  }
+  if (typeof req.body?.max_tokens === 'number' && Number.isInteger(req.body.max_tokens) && req.body.max_tokens > 0) {
+    optionalParams.max_tokens = Math.min(65536, req.body.max_tokens);
+  }
+  if (typeof req.body?.stop === 'string' || Array.isArray(req.body?.stop)) {
+    optionalParams.stop = req.body.stop;
+  }
+
+  if (isGemini) {
+    try {
+      const ai = getGeminiClient();
+      const prompt = validMessages
+        .map(
+          (m: { role: 'system' | 'user' | 'assistant'; content: string }) =>
+            `${m.role === 'user' ? 'User' : m.role === 'system' ? 'System' : 'Assistant'}: ${m.content}`
+        )
+        .join('\n\n');
+
+      if (wantStream) {
+        const completionId = `chatcmpl_${Date.now()}`;
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.setHeader('Connection', 'keep-alive');
+        res.setHeader('X-Accel-Buffering', 'no');
+        res.flushHeaders?.();
+
+        const stream = await ai.interactions.create({
+          model: 'gemini-helium',
+          input: prompt,
+          stream: true,
+          store: false,
+        });
+        for await (const event of stream) {
+          if (event.event_type === 'step.delta') {
+            const delta = event.delta as { type?: string; text?: string };
+            if (delta.type === 'text' && delta.text) {
+              res.write(
+                `data: ${JSON.stringify({
+                  id: completionId,
+                  object: 'chat.completion.chunk',
+                  model,
+                  choices: [{ index: 0, delta: { content: delta.text }, finish_reason: null }],
+                })}\n\n`
+              );
+            }
+          }
+        }
+        res.write(
+          `data: ${JSON.stringify({
+            id: completionId,
+            object: 'chat.completion.chunk',
+            model,
+            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          })}\n\n`
+        );
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+
+      const result = await ai.interactions.create({
+        model: 'gemini-helium',
+        input: prompt,
+        store: false,
+      });
+      const text = result.output_text || '';
+      const inputTokens = Math.max(8, Math.round(prompt.length / 4));
+      const outputTokens = Math.max(4, Math.round(text.length / 4));
+      const costIdr = calculatePayAsYouGoIDR(inputTokens, outputTokens);
+      res.setHeader('X-Cerra-Cost-IDR', String(costIdr));
+
+      res.json({
+        id: `chatcmpl_${Date.now()}`,
+        object: 'chat.completion',
+        model,
+        billing_mode: 'pay-as-you-go',
+        choices: [
+          {
+            index: 0,
+            message: { role: 'assistant', content: text },
+            finish_reason: 'stop',
+          },
+        ],
+        usage: {
+          prompt_tokens: inputTokens,
+          completion_tokens: outputTokens,
+          total_tokens: inputTokens + outputTokens,
+          cost_idr: costIdr,
+        },
+      });
+    } catch (err: unknown) {
+      const msg = formatModelGatewayError(
+        err instanceof Error ? err.message : 'Layanan model mengalami gangguan.',
+        502,
+        'id'
+      );
+      if (!res.headersSent) {
+        res.status(502).json({ error: { message: msg, code: 502, url: CERRA_SUPPORT_URL } });
+      } else {
+        res.write(`data: ${JSON.stringify({ error: { message: msg, code: 502, url: CERRA_SUPPORT_URL } })}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+      }
+    }
+    return;
+  }
+
+  const upstreamKey = isYuianai
+    ? process.env.YUIANAI_API_KEY?.trim()
+    : isXKiro
+    ? process.env.XKIRO_API_KEY?.trim()
+    : process.env.OPENROUTER_API_KEY?.trim();
+
+  if (!upstreamKey) {
+    res.status(503).json({
+      error: {
+        message: formatModelGatewayError(
+          'Layanan model belum aktif pada gateway.',
+          503,
+          'id'
+        ),
+        code: 503,
+        url: CERRA_SUPPORT_URL,
+      },
+    });
+    return;
+  }
+
+  try {
+    const upstreamUrl = isYuianai
+      ? 'https://yuianai.me/v1/chat/completions'
+      : isXKiro
+      ? 'https://api.xkiro.com/v1/chat/completions'
+      : 'https://openrouter.ai/api/v1/chat/completions';
+
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${upstreamKey}`,
+      'Content-Type': 'application/json',
+    };
+    if (!isXKiro && !isYuianai) {
+      headers['HTTP-Referer'] = process.env.APP_URL || 'https://cerrapi.web.id';
+      headers['X-Title'] = 'Cerra API';
+    }
+
+    const upRes = await fetch(upstreamUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model: upstreamModel,
+        messages: validMessages,
+        stream: wantStream,
+        ...optionalParams,
+      }),
+    });
+
+    if (wantStream && upRes.ok && upRes.body) {
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      const reader = upRes.body.getReader();
+      let streamedBytes = 0;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value) streamedBytes += value.byteLength;
+        res.write(value);
+      }
+      const promptChars = validMessages.reduce(
+        (s: number, m: { content: string }) => s + m.content.length,
+        0
+      );
+      const approxIn = Math.max(8, Math.round(promptChars / 4));
+      const approxOut = Math.max(4, Math.round(streamedBytes / 16));
+      const costIdr = calculatePayAsYouGoIDR(approxIn, approxOut);
+      deductWalletUsage(costIdr, approxOut);
+      res.end();
+      return;
+    }
+
+    const payload = (await upRes.json().catch(() => ({}))) as {
+      error?: { message?: string };
+      usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+    };
+    if (
+      upRes.status === 503 ||
+      /maintenance|unavailable|offline/i.test(JSON.stringify(payload?.error || ''))
+    ) {
+      markModelMaintenance(upstreamModel);
+    }
+    if (!upRes.ok) {
+      const sanitizedMsg = formatModelGatewayError(payload, upRes.status, 'id');
+      res.status(upRes.status).json({
+        error: {
+          message: sanitizedMsg,
+          code: upRes.status,
+          url: CERRA_SUPPORT_URL,
+        },
+      });
+      return;
+    }
+
+    const inTok = payload.usage?.prompt_tokens ?? 0;
+    const outTok = payload.usage?.completion_tokens ?? 0;
+    const costIdr = calculatePayAsYouGoIDR(inTok, outTok);
+    deductWalletUsage(costIdr, outTok);
+    res.setHeader('X-Cerra-Cost-IDR', String(costIdr));
+    res.status(upRes.status).json({
+      ...payload,
+      model: publicModelId,
+      billing_mode: 'pay-as-you-go',
+      cost_idr: costIdr,
+    });
+  } catch (err: unknown) {
+    const msg = formatModelGatewayError(
+      err instanceof Error ? err.message : 'Layanan model mengalami gangguan.',
+      502,
+      'id'
+    );
+    res.status(502).json({ error: { message: msg, code: 502, url: CERRA_SUPPORT_URL } });
+  }
+});
+
+// Health check endpoint for hosting platforms (e.g. Render)
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true, service: 'cerra-api', timestamp: new Date().toISOString() });
+});
+
+// Return JSON 404 for unknown API paths instead of falling through to SPA HTML
+app.all('/api/*', (_req, res) => {
+  res.status(404).json({ error: 'Endpoint API tidak ditemukan.' });
+});
+
+// Mount Vite in dev or serve dist in production
+async function startServer() {
+  const isProd = process.env.NODE_ENV === 'production';
+
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(__dirname, 'dist');
+    if (fs.existsSync(distPath)) {
+      app.use(express.static(distPath));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distPath, 'index.html'));
+      });
+    }
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Cerra API server listening on http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

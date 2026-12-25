@@ -1,0 +1,611 @@
+import { CERRA_LOGO_URL } from '../lib/assets';
+
+interface ProviderLogoProps {
+  provider: string;
+  modelId?: string;
+  size?: 'sm' | 'md' | 'lg';
+  onDark?: boolean;
+}
+
+const SIZE_CLASS = {
+  sm: 'h-6 w-6 rounded-lg',
+  md: 'h-7 w-7 rounded-lg',
+  lg: 'h-10 w-10 rounded-xl',
+} as const;
+
+const NVIDIA_LOGO_URL = '/assets/aistudio/nvidia_49834d46.jpg';
+const PRIME_INTELLECT_LOGO_URL = '/assets/aistudio/inttelect_ca70c506.png';
+const LIQUID_AI_LOGO_URL = '/assets/aistudio/liquidai_fcbfb498.png';
+const GLM_LOGO_URL = '/assets/aistudio/glm_06ac8818.jpg';
+const GEMINI_LOGO_URL = '/assets/aistudio/gemini_ee522449.jpg';
+const SUBQUADRATIC_LOGO_URL = '/assets/aistudio/Subquadratic_6618dc75.png';
+const COHERE_LOGO_URL = '/assets/aistudio/comment_87ae1470.jpg';
+const QWEN_LOGO_URL = '/assets/aistudio/qwen_140b7d8b.jpg';
+const RECURSIVE_LOGO_URL = '/assets/aistudio/recursive_ed6631c6.jpeg';
+const REFLECTION_LOGO_URL = '/assets/aistudio/reflection_e47cef07.png';
+const PARTICLE_LOGO_URL = '/assets/aistudio/particle_ec748970.jpeg';
+const SCALEDOWN_LOGO_URL = '/assets/aistudio/scaledown_a6833d9b.png';
+const SENSENOVA_LOGO_URL = '/assets/aistudio/sensenova_543bcf0d.png';
+
+const ANTHROPIC_LOGO_URL = '/assets/logos/anthropic.svg';
+const OPENAI_LOGO_URL = '/assets/logos/openai.svg';
+const DEEPSEEK_LOGO_URL = '/assets/logos/deepseek.svg';
+const META_LOGO_URL = '/assets/logos/meta.svg';
+const MISTRAL_LOGO_URL = '/assets/logos/mistral.svg';
+const MICROSOFT_LOGO_URL = '/assets/logos/microsoft.svg';
+const GEMMA_LOGO_URL = '/assets/logos/gemma.svg';
+const GOOGLE_LOGO_URL = '/assets/logos/google.svg';
+const LYRIA_LOGO_URL = '/assets/logos/lyria.svg';
+const MINIMAX_LOGO_URL = '/assets/logos/minimax.svg';
+const KIMI_LOGO_URL = '/assets/logos/kimi.svg';
+const HUNYUAN_LOGO_URL = '/assets/logos/hunyuan.svg';
+const XAI_LOGO_URL = '/assets/logos/xai.svg';
+const XIAOMI_LOGO_URL = '/assets/logos/xiaomi.svg';
+const AMAZON_LOGO_URL = '/assets/logos/amazon.svg';
+const OPENROUTER_LOGO_URL = '/assets/logos/openrouter.svg';
+const STEALTH_LOGO_URL = '/assets/logos/stealth.svg';
+
+function normalize(raw?: string): string {
+  return (raw || '').toLowerCase().replace(/^~+/, '').trim();
+}
+
+export function ProviderLogo({
+  provider,
+  modelId,
+  size = 'md',
+  onDark = false,
+}: ProviderLogoProps) {
+  const key = normalize(provider);
+  const id = normalize(modelId);
+  const boxCls = SIZE_CLASS[size];
+  const lightRing = onDark ? '' : 'ring-1 ring-black/8';
+
+  // Cerra AI platform mark
+  if (key === 'cerra' || key === 'cerra-ai') {
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-black shadow-sm`}
+      >
+        <img
+          src={CERRA_LOGO_URL}
+          alt="Cerra API"
+          draggable={false}
+          className="h-full w-full object-cover"
+        />
+      </span>
+    );
+  }
+
+  // Lyria / Lyra (Google DeepMind)
+  if (id.includes('lyria') || id.includes('lyra') || key.includes('lyria') || key.includes('lyra')) {
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-white p-1 shadow-sm ${lightRing}`}
+        title="Google DeepMind Lyria"
+      >
+        <img
+          src={LYRIA_LOGO_URL}
+          alt="Lyria"
+          draggable={false}
+          className="h-full w-full object-contain"
+        />
+      </span>
+    );
+  }
+
+  // Gemma (official Google Gemma prism mark)
+  if (id.includes('gemma') || key.includes('gemma')) {
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-white p-1 shadow-sm ${lightRing}`}
+        title="Gemma"
+      >
+        <img
+          src={GEMMA_LOGO_URL}
+          alt="Gemma"
+          draggable={false}
+          className="h-full w-full object-contain"
+        />
+      </span>
+    );
+  }
+
+  // Gemini & Google group mark
+  if (
+    id.includes('gemini') ||
+    key.includes('gemini') ||
+    key === 'google' ||
+    id.startsWith('google/') ||
+    id.startsWith('gemini/')
+  ) {
+    const useGoogleG = key === 'google' && !id;
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-white shadow-sm ${lightRing} ${
+          useGoogleG ? 'p-1' : ''
+        }`}
+        title="Google Gemini"
+      >
+        <img
+          src={useGoogleG ? GOOGLE_LOGO_URL : GEMINI_LOGO_URL}
+          alt="Gemini"
+          draggable={false}
+          className={useGoogleG ? 'h-full w-full object-contain' : 'h-full w-full scale-[1.08] object-cover'}
+        />
+      </span>
+    );
+  }
+
+  // NVIDIA
+  if (key.includes('nvidia') || id.startsWith('nvidia/')) {
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-[#76B900] shadow-sm`}
+        title="NVIDIA"
+      >
+        <img
+          src={NVIDIA_LOGO_URL}
+          alt="NVIDIA"
+          draggable={false}
+          className="h-full w-full scale-[1.06] object-cover"
+        />
+      </span>
+    );
+  }
+
+  // Prime Intellect
+  if (key.includes('prime-intellect') || key.includes('prime') || id.includes('intellect')) {
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-black shadow-sm`}
+        title="Prime Intellect"
+      >
+        <img
+          src={PRIME_INTELLECT_LOGO_URL}
+          alt="Prime Intellect"
+          draggable={false}
+          className="h-full w-full scale-[1.06] object-cover"
+        />
+      </span>
+    );
+  }
+
+  // Liquid AI
+  if (key.includes('liquid') || id.includes('lfm')) {
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-[#F5F5F5] shadow-sm ${lightRing}`}
+        title="Liquid AI"
+      >
+        <img
+          src={LIQUID_AI_LOGO_URL}
+          alt="Liquid AI"
+          draggable={false}
+          className="h-full w-full scale-[1.06] object-cover"
+        />
+      </span>
+    );
+  }
+
+  // Z.ai (Zhipu GLM)
+  if (key.includes('z-ai') || key === 'zai' || key.includes('zhipu') || id.includes('glm')) {
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-black shadow-sm`}
+        title="Z.ai"
+      >
+        <img
+          src={GLM_LOGO_URL}
+          alt="Z.ai GLM"
+          draggable={false}
+          className="h-full w-full scale-[1.2] object-cover"
+        />
+      </span>
+    );
+  }
+
+  // Subquadratic
+  if (key.includes('subquadratic') || id.includes('subq')) {
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-white shadow-sm ${lightRing}`}
+        title="Subquadratic"
+      >
+        <img
+          src={SUBQUADRATIC_LOGO_URL}
+          alt="Subquadratic"
+          draggable={false}
+          className="h-full w-full scale-[1.08] object-cover"
+        />
+      </span>
+    );
+  }
+
+  // Cohere / Command
+  if (key.includes('cohere') || id.startsWith('cohere/') || id.includes('command')) {
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-white shadow-sm ${lightRing}`}
+        title="Cohere"
+      >
+        <img
+          src={COHERE_LOGO_URL}
+          alt="Cohere"
+          draggable={false}
+          className="h-full w-full scale-[1.12] object-cover"
+        />
+      </span>
+    );
+  }
+
+  // Qwen / Alibaba
+  if (key.includes('qwen') || id.startsWith('qwen/')) {
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-[#184BFF] shadow-sm`}
+        title="Qwen"
+      >
+        <img
+          src={QWEN_LOGO_URL}
+          alt="Qwen"
+          draggable={false}
+          className="h-full w-full scale-[1.14] object-cover"
+        />
+      </span>
+    );
+  }
+
+  // DeepSeek
+  if (key.includes('deepseek') || id.includes('deepseek')) {
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-white p-1 shadow-sm ${lightRing}`}
+        title="DeepSeek"
+      >
+        <img
+          src={DEEPSEEK_LOGO_URL}
+          alt="DeepSeek"
+          draggable={false}
+          className="h-full w-full object-contain"
+        />
+      </span>
+    );
+  }
+
+  // Meta / Llama
+  if (key.includes('meta') || key.includes('llama') || id.includes('meta-llama/')) {
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-white p-1 shadow-sm ${lightRing}`}
+        title="Meta"
+      >
+        <img
+          src={META_LOGO_URL}
+          alt="Meta"
+          draggable={false}
+          className="h-full w-full object-contain"
+        />
+      </span>
+    );
+  }
+
+  // Mistral AI
+  if (key.includes('mistral') || id.includes('mistral')) {
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-white p-1 shadow-sm ${lightRing}`}
+        title="Mistral"
+      >
+        <img
+          src={MISTRAL_LOGO_URL}
+          alt="Mistral"
+          draggable={false}
+          className="h-full w-full object-contain"
+        />
+      </span>
+    );
+  }
+
+  // OpenAI
+  if (key.includes('openai') || id.startsWith('openai/')) {
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-white p-1 shadow-sm ${lightRing}`}
+        title="OpenAI"
+      >
+        <img
+          src={OPENAI_LOGO_URL}
+          alt="OpenAI"
+          draggable={false}
+          className="h-full w-full object-contain"
+        />
+      </span>
+    );
+  }
+
+  // Anthropic / Claude
+  if (key.includes('anthropic') || id.includes('claude') || id.includes('haiku')) {
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-white p-1 shadow-sm ${lightRing}`}
+        title="Anthropic Claude"
+      >
+        <img
+          src={ANTHROPIC_LOGO_URL}
+          alt="Anthropic"
+          draggable={false}
+          className="h-full w-full object-contain"
+        />
+      </span>
+    );
+  }
+
+  // Microsoft
+  if (key.includes('microsoft') || id.startsWith('microsoft/')) {
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-white p-1.5 shadow-sm ${lightRing}`}
+        title="Microsoft"
+      >
+        <img
+          src={MICROSOFT_LOGO_URL}
+          alt="Microsoft"
+          draggable={false}
+          className="h-full w-full object-contain"
+        />
+      </span>
+    );
+  }
+
+  // Amazon
+  if (key.includes('amazon') || id.startsWith('amazon/')) {
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-white p-1 shadow-sm ${lightRing}`}
+        title="Amazon"
+      >
+        <img
+          src={AMAZON_LOGO_URL}
+          alt="Amazon"
+          draggable={false}
+          className="h-full w-full object-contain"
+        />
+      </span>
+    );
+  }
+
+  // MiniMax
+  if (key.includes('minimax') || id.includes('minimax')) {
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-white p-1 shadow-sm ${lightRing}`}
+        title="MiniMax"
+      >
+        <img
+          src={MINIMAX_LOGO_URL}
+          alt="MiniMax"
+          draggable={false}
+          className="h-full w-full object-contain"
+        />
+      </span>
+    );
+  }
+
+  // Moonshot AI / Kimi
+  if (key.includes('moonshot') || key.includes('kimi') || id.includes('kimi')) {
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-white p-1 shadow-sm ${lightRing}`}
+        title="Moonshot AI Kimi"
+      >
+        <img
+          src={KIMI_LOGO_URL}
+          alt="Kimi"
+          draggable={false}
+          className="h-full w-full object-contain"
+        />
+      </span>
+    );
+  }
+
+  // Tencent / Hunyuan
+  if (key.includes('tencent') || id.startsWith('tencent/') || id.includes('hunyuan')) {
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-white p-0.5 shadow-sm ${lightRing}`}
+        title="Tencent Hunyuan"
+      >
+        <img
+          src={HUNYUAN_LOGO_URL}
+          alt="Tencent"
+          draggable={false}
+          className="h-full w-full object-contain"
+        />
+      </span>
+    );
+  }
+
+  // xAI / Grok
+  if (key === 'x-ai' || key === 'xai' || id.startsWith('x-ai/') || id.includes('grok')) {
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-black p-1 shadow-sm`}
+        title="xAI Grok"
+      >
+        <img
+          src={XAI_LOGO_URL}
+          alt="xAI Grok"
+          draggable={false}
+          className="h-full w-full object-contain"
+        />
+      </span>
+    );
+  }
+
+  // Xiaomi / MiMo
+  if (key.includes('xiaomi') || id.startsWith('xiaomi/') || id.includes('mimo')) {
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-white p-0.5 shadow-sm ${lightRing}`}
+        title="Xiaomi MiMo"
+      >
+        <img
+          src={XIAOMI_LOGO_URL}
+          alt="Xiaomi"
+          draggable={false}
+          className="h-full w-full object-contain"
+        />
+      </span>
+    );
+  }
+
+  // Particle AI
+  if (key.includes('particle') || id.includes('particle')) {
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-black shadow-sm`}
+        title="Particle AI"
+      >
+        <img
+          src={PARTICLE_LOGO_URL}
+          alt="Particle AI"
+          draggable={false}
+          className="h-full w-full scale-[1.06] object-cover"
+        />
+      </span>
+    );
+  }
+
+  // Recursive
+  if (key.includes('recursive') || id.includes('recursive') || id.includes('flint')) {
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-black shadow-sm`}
+        title="Recursive"
+      >
+        <img
+          src={RECURSIVE_LOGO_URL}
+          alt="Recursive"
+          draggable={false}
+          className="h-full w-full scale-[1.06] object-cover"
+        />
+      </span>
+    );
+  }
+
+  // ScaleDown
+  if (key.includes('scaledown') || id.includes('scaledown')) {
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-white shadow-sm ${lightRing}`}
+        title="ScaleDown"
+      >
+        <img
+          src={SCALEDOWN_LOGO_URL}
+          alt="ScaleDown"
+          draggable={false}
+          className="h-full w-full object-contain p-1"
+        />
+      </span>
+    );
+  }
+
+  // Auto Router
+  if (key.includes('openrouter') || key.includes('auto')) {
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-white p-1 shadow-sm ${lightRing}`}
+        title="Auto Router"
+      >
+        <img
+          src={OPENROUTER_LOGO_URL}
+          alt="Auto Router"
+          draggable={false}
+          className="h-full w-full object-contain"
+        />
+      </span>
+    );
+  }
+
+  // Stealth
+  if (key.includes('stealth')) {
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-[#18181B] p-1 shadow-sm`}
+        title="Stealth"
+      >
+        <img
+          src={STEALTH_LOGO_URL}
+          alt="Stealth"
+          draggable={false}
+          className="h-full w-full object-contain"
+        />
+      </span>
+    );
+  }
+
+  // Reflection
+  if (key.includes('reflection') || id.includes('reflection') || id.includes('beam')) {
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-[#F5F4EE] shadow-sm ${lightRing}`}
+        title="Reflection"
+      >
+        <img
+          src={REFLECTION_LOGO_URL}
+          alt="Reflection"
+          draggable={false}
+          className="h-full w-full scale-[1.08] object-cover"
+        />
+      </span>
+    );
+  }
+
+  // SenseNova
+  if (key.includes('sensenova') || key.includes('sense') || id.includes('sensenova')) {
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-white shadow-sm ${lightRing}`}
+        title="SenseNova"
+      >
+        <img
+          src={SENSENOVA_LOGO_URL}
+          alt="SenseNova"
+          draggable={false}
+          className="h-full w-full object-contain p-1"
+        />
+      </span>
+    );
+  }
+
+  // YuianAI special fallback
+  if (key.includes('yuianai') || id.startsWith('yuianai/')) {
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center font-mono text-[11px] font-bold tracking-tight ${
+          onDark
+            ? 'bg-emerald-500/25 text-emerald-100 ring-1 ring-emerald-300/35'
+            : 'bg-[#064734] text-[#F7F7FF]'
+        }`}
+        title="Cerra Special"
+      >
+        YA
+      </span>
+    );
+  }
+
+  // Fallback monogram
+  const letter = (key[0] || 'A').toUpperCase();
+  return (
+    <span
+      className={`inline-flex ${boxCls} shrink-0 items-center justify-center font-mono text-[11px] font-semibold ${
+        onDark
+          ? 'bg-white/18 text-white'
+          : 'bg-[#E6F0EC] text-[#064734]'
+      }`}
+      title={provider}
+    >
+      {letter}
+    </span>
+  );
+}
