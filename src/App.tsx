@@ -30,14 +30,24 @@ import { ApiKeysView } from './components/ApiKeysView';
 import { ResetPasswordPage } from './components/ResetPasswordPage';
 import { LegalPage, type LegalPageType } from './components/LegalPage';
 import { LandingPage } from './components/LandingPage';
-import { AuthPage, type AuthSuccessPayload } from './components/AuthPage';
+import {
+  AuthPage,
+  ClerkSignOutListener,
+  isClerkEnabled,
+  type AuthSuccessPayload,
+} from './components/AuthPage';
 import { NotFoundPage } from './components/NotFoundPage';
 
 const TAB_ORDER: TabKey[] = ['dashboard', 'models', 'chat', 'topup', 'profile'];
 const RESET_SLUG_PATH_RE = /^\/([A-Za-z0-9_-]{20})\/?$/;
 
 function isKnownPathname(pathname: string): boolean {
-  return pathname === '/' || pathname === '' || RESET_SLUG_PATH_RE.test(pathname);
+  return (
+    pathname === '/' ||
+    pathname === '' ||
+    pathname === '/sso-callback' ||
+    RESET_SLUG_PATH_RE.test(pathname)
+  );
 }
 
 interface ResetFlowState {
@@ -64,6 +74,9 @@ type AppView = 'landing' | 'auth' | 'app' | 'terms' | 'privacy';
 
 function readInitialView(isAuthenticated: boolean): { view: AppView; authMode: 'login' | 'signup' } {
   try {
+    if (isClerkEnabled && window.location.pathname === '/sso-callback') {
+      return { view: 'auth', authMode: 'login' };
+    }
     const hash = window.location.hash.replace('#', '').toLowerCase();
     if (hash === 'terms') return { view: 'terms', authMode: 'login' };
     if (hash === 'privacy') return { view: 'privacy', authMode: 'login' };
@@ -89,6 +102,7 @@ export default function App() {
   const [pageDir, setPageDir] = useState<'left' | 'right' | 'up'>('up');
   const [topupInitialTab, setTopupInitialTab] = useState<'summary' | 'add'>('summary');
   const [focusModel, setFocusModel] = useState<string | null>(null);
+  const [clerkSignOutPending, setClerkSignOutPending] = useState(false);
   const [notFoundPath, setNotFoundPath] = useState<string | null>(() => {
     try {
       const path = window.location.pathname;
@@ -437,6 +451,9 @@ export default function App() {
   }
 
   function handleLogout() {
+    if (isClerkEnabled) {
+      setClerkSignOutPending(true);
+    }
     setState((prev) => ({
       ...prev,
       authenticated: false,
@@ -684,12 +701,21 @@ export default function App() {
   // Login / Sign Up page
   if (!resetFlow && appView === 'auth') {
     return (
-      <AuthPage
-        initialMode={authMode}
-        onSuccess={handleAuthSuccess}
-        onOpenLegal={(type) => navigateView(type)}
-        onBackToLanding={() => navigateView('landing')}
-      />
+      <>
+        {isClerkEnabled && (
+          <ClerkSignOutListener
+            pending={clerkSignOutPending}
+            onHandled={() => setClerkSignOutPending(false)}
+          />
+        )}
+        <AuthPage
+          initialMode={authMode}
+          signingOut={clerkSignOutPending}
+          onSuccess={handleAuthSuccess}
+          onOpenLegal={(type) => navigateView(type)}
+          onBackToLanding={() => navigateView('landing')}
+        />
+      </>
     );
   }
 

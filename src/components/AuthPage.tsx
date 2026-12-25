@@ -1,7 +1,14 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { motion, type Variants } from 'motion/react';
 import { ArrowLeft } from 'lucide-react';
-import { useSignIn, useSignUp, useAuth } from '@clerk/clerk-react';
+import {
+  HandleSSOCallback,
+  useAuth,
+  useClerk,
+  useSignIn,
+  useSignUp,
+  useUser,
+} from '@clerk/react';
 import authCloudscape from '../assets/images/cerra_auth_cloudscape_1798232687850.jpg';
 
 const CLERK_PUBLISHABLE_KEY =
@@ -42,6 +49,7 @@ export interface AuthSuccessPayload {
 
 interface AuthPageProps {
   initialMode?: 'signup' | 'login';
+  signingOut?: boolean;
   onSuccess: (payload: AuthSuccessPayload) => void;
   onOpenLegal: (type: 'terms' | 'privacy') => void;
   onBackToLanding?: () => void;
@@ -378,16 +386,58 @@ function AuthShell({
   );
 }
 
-/** Clerk-backed Auth flow (active whenever VITE_CLERK_PUBLISHABLE_KEY is configured) */
+type ClerkErrorItem = { longMessage?: string; message?: string };
+
+function extractClerkError(err: unknown, fallback: string): string {
+  if (!err || typeof err !== 'object') return fallback;
+  const candidate = err as {
+    errors?: ClerkErrorItem[];
+    longMessage?: string;
+    message?: string;
+  };
+  if (Array.isArray(candidate.errors) && candidate.errors.length > 0) {
+    return candidate.errors[0]?.longMessage || candidate.errors[0]?.message || fallback;
+  }
+  return candidate.longMessage || candidate.message || (err instanceof Error ? err.message : fallback);
+}
+
+/** Optional bridge so App logout also signs out of active Clerk sessions without calling Clerk hooks when disabled */
+export function ClerkSignOutListener({
+  pending,
+  onHandled,
+}: {
+  pending: boolean;
+  onHandled: () => void;
+}) {
+  const { signOut } = useClerk();
+  const runningRef = useRef(false);
+
+  useEffect(() => {
+    if (!pending || runningRef.current) return;
+    runningRef.current = true;
+    void signOut()
+      .catch(() => {})
+      .finally(() => {
+        runningRef.current = false;
+        onHandled();
+      });
+  }, [pending, signOut, onHandled]);
+
+  return null;
+}
+
+/** Clerk Core 3 auth flow (active whenever VITE_CLERK_PUBLISHABLE_KEY is configured) */
 function ClerkAuthFlow({
   initialMode = 'signup',
+  signingOut = false,
   onSuccess,
   onOpenLegal,
   onBackToLanding,
 }: AuthPageProps) {
-  const { signUp, setActive: setSignUpActive, isLoaded: signUpLoaded } = useSignUp();
-  const { signIn, setActive: setSignInActive, isLoaded: signInLoaded } = useSignIn();
-  const { getToken } = useAuth();
+  const { signUp } = useSignUp();
+  const { signIn } = useSignIn();
+  const { getToken, isSignedIn } = useAuth();
+  const { user } = useUser();
 
   const [mode, setMode] = useState<'signup' | 'login'>(initialMode);
   const [name, setName] = useState('');
@@ -398,6 +448,14 @@ function ClerkAuthFlow({
   const [verificationCode, setVerificationCode] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [isSsoCallback, setIsSsoCallback] = useState<boolean>(() => {
+    try {
+      return window.location.pathname === '/sso-callback';
+    } catch {
+      return false;
+    }
+  });
+  const syncedUserRef = useRef<string | null>(null);
 
   async function syncWithBackend(userEmail: string, userName?: string) {
     try {
@@ -418,22 +476,44 @@ function ClerkAuthFlow({
     }
   }
 
+  // Complete session handoff automatically after Google SSO redirect or existing Clerk sign-in
+  useEffect(() => {
+    if (signingOut || !isSignedIn || !user) return;
+    const primaryEmail = user.primaryEmailAddress?.emailAddress?.trim().toLowerCase();
+    if (!primaryEmail || syncedUserRef.current === user.id) return;
+    syncedUserRef.current = user.id;
+
+    const fullName =
+      user.fullName?.trim() ||
+      [user.firstName, user.lastName].filter(Boolean).join(' ').trim() ||
+      undefined;
+
+    void (async () => {
+      await syncWithBackend(primaryEmail, fullName);
+      onSuccess({
+        email: primaryEmail,
+        name: fullName,
+        avatarUrl: user.imageUrl || undefined,
+      });
+    })();
+  }, [signingOut, isSignedIn, user]);
+
   async function handleGoogleLogin() {
     setError('');
-    if (!signInLoaded || !signIn) return;
+    if (!signIn) return;
     setLoading(true);
     try {
-      await signIn.authenticateWithRedirect({
+      const { error: ssoErr } = await signIn.sso({
         strategy: 'oauth_google',
-        redirectUrl: `${window.location.origin}/#auth`,
-        redirectUrlComplete: `${window.location.origin}/#dashboard`,
+        redirectUrl: `${window.location.origin}/#dashboard`,
+        redirectCallbackUrl: `${window.location.origin}/sso-callback`,
       });
+      if (ssoErr) {
+        setError(extractClerkError(ssoErr, 'Unable to start Google login with Clerk.'));
+        setLoading(false);
+      }
     } catch (err: unknown) {
-      const message =
-        (err as { errors?: Array<{ longMessage?: string; message?: string }> })?.errors?.[0]
-          ?.longMessage ||
-        (err instanceof Error ? err.message : 'Unable to start Google login with Clerk.');
-      setError(message);
+      setError(extractClerkError(err, 'Unable to start Google login with Clerk.'));
       setLoading(false);
     }
   }
@@ -442,26 +522,32 @@ function ClerkAuthFlow({
     e.preventDefault();
     setError('');
 
+    const cleanedEmail = email.trim().toLowerCase();
+
     if (verificationPending) {
-      if (!signUpLoaded || !signUp) return;
+      if (!signUp) return;
       setLoading(true);
       try {
-        const result = await signUp.attemptEmailAddressVerification({
+        const { error: verifyErr } = await signUp.verifications.verifyEmailCode({
           code: verificationCode.trim(),
         });
-        if (result.status === 'complete' && result.createdSessionId) {
-          await setSignUpActive({ session: result.createdSessionId });
-          await syncWithBackend(email.trim().toLowerCase(), name.trim());
-          onSuccess({ email: email.trim().toLowerCase(), name: name.trim() });
+        if (verifyErr) {
+          setError(extractClerkError(verifyErr, 'Invalid verification code.'));
+          return;
+        }
+        if (signUp.status === 'complete') {
+          const { error: finErr } = await signUp.finalize();
+          if (finErr) {
+            setError(extractClerkError(finErr, 'Unable to activate session.'));
+            return;
+          }
+          await syncWithBackend(cleanedEmail, name.trim());
+          onSuccess({ email: cleanedEmail, name: name.trim() });
         } else {
           setError('Verification could not be completed. Please check your code.');
         }
       } catch (err: unknown) {
-        const message =
-          (err as { errors?: Array<{ longMessage?: string; message?: string }> })?.errors?.[0]
-            ?.longMessage ||
-          (err instanceof Error ? err.message : 'Invalid verification code.');
-        setError(message);
+        setError(extractClerkError(err, 'Invalid verification code.'));
       } finally {
         setLoading(false);
       }
@@ -473,55 +559,110 @@ function ClerkAuthFlow({
         setError('Please agree to the Terms, Privacy Policy and Fees to continue.');
         return;
       }
-      if (!signUpLoaded || !signUp) return;
+      if (!signUp) return;
       setLoading(true);
       try {
         const [firstName, ...rest] = name.trim().split(/\s+/);
         const lastName = rest.join(' ') || undefined;
-        await signUp.create({
-          emailAddress: email.trim().toLowerCase(),
+        const { error: createErr } = await signUp.password({
+          emailAddress: cleanedEmail,
           password,
-          firstName,
+          firstName: firstName || undefined,
           lastName,
         });
-        await signUp.prepareEmailAddressVerification({ strategy: 'email_code' });
+        if (createErr) {
+          setError(extractClerkError(createErr, 'Unable to create account.'));
+          return;
+        }
+        if (signUp.status === 'complete') {
+          const { error: finErr } = await signUp.finalize();
+          if (finErr) {
+            setError(extractClerkError(finErr, 'Unable to activate session.'));
+            return;
+          }
+          await syncWithBackend(cleanedEmail, name.trim());
+          onSuccess({ email: cleanedEmail, name: name.trim() });
+          return;
+        }
+        const { error: sendErr } = await signUp.verifications.sendEmailCode();
+        if (sendErr) {
+          setError(extractClerkError(sendErr, 'Unable to send verification code.'));
+          return;
+        }
         setVerificationPending(true);
       } catch (err: unknown) {
-        const message =
-          (err as { errors?: Array<{ longMessage?: string; message?: string }> })?.errors?.[0]
-            ?.longMessage ||
-          (err instanceof Error ? err.message : 'Unable to create account.');
-        setError(message);
+        setError(extractClerkError(err, 'Unable to create account.'));
       } finally {
         setLoading(false);
       }
       return;
     }
 
-    // Login mode
-    if (!signInLoaded || !signIn) return;
+    // Login mode (Clerk Core 3)
+    if (!signIn) return;
     setLoading(true);
     try {
-      const result = await signIn.create({
-        identifier: email.trim().toLowerCase(),
+      const { error: pwErr } = await signIn.password({
+        identifier: cleanedEmail,
         password,
       });
-      if (result.status === 'complete' && result.createdSessionId) {
-        await setSignInActive({ session: result.createdSessionId });
-        await syncWithBackend(email.trim().toLowerCase());
-        onSuccess({ email: email.trim().toLowerCase() });
+      if (pwErr) {
+        setError(extractClerkError(pwErr, 'Invalid email or password.'));
+        return;
+      }
+      if (signIn.status === 'complete') {
+        const { error: finErr } = await signIn.finalize();
+        if (finErr) {
+          setError(extractClerkError(finErr, 'Unable to activate session.'));
+          return;
+        }
+        await syncWithBackend(cleanedEmail);
+        onSuccess({ email: cleanedEmail });
       } else {
         setError('Additional sign-in verification is required.');
       }
     } catch (err: unknown) {
-      const message =
-        (err as { errors?: Array<{ longMessage?: string; message?: string }> })?.errors?.[0]
-          ?.longMessage ||
-        (err instanceof Error ? err.message : 'Invalid email or password.');
-      setError(message);
+      setError(extractClerkError(err, 'Invalid email or password.'));
     } finally {
       setLoading(false);
     }
+  }
+
+  if (isSsoCallback) {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center bg-[#F7F7FF] px-6 text-center text-[#0D1F18]">
+        <div className="h-8 w-8 animate-spin rounded-full border-2 border-[#064734]/20 border-t-[#064734]" />
+        <p className="mt-4 text-sm font-medium text-[#0D1F18]">Menyelesaikan login Google...</p>
+        <HandleSSOCallback
+          navigateToApp={() => {
+            try {
+              window.history.replaceState({}, '', '/#dashboard');
+            } catch {
+              // Ignore history errors
+            }
+            setIsSsoCallback(false);
+          }}
+          navigateToSignIn={() => {
+            try {
+              window.history.replaceState({}, '', '/#login');
+            } catch {
+              // Ignore history errors
+            }
+            setIsSsoCallback(false);
+            setMode('login');
+          }}
+          navigateToSignUp={() => {
+            try {
+              window.history.replaceState({}, '', '/#signup');
+            } catch {
+              // Ignore history errors
+            }
+            setIsSsoCallback(false);
+            setMode('signup');
+          }}
+        />
+      </div>
+    );
   }
 
   return (

@@ -5204,7 +5204,9 @@ async function startServer() {
       app.get('*', (req, res) => {
         const reqPath = req.path || '/';
         const isValidRoute =
-          reqPath === '/' || RESET_SLUG_RE.test(reqPath.replace(/^\/|\/$/g, ''));
+          reqPath === '/' ||
+          reqPath === '/sso-callback' ||
+          RESET_SLUG_RE.test(reqPath.replace(/^\/|\/$/g, ''));
         res.status(isValidRoute ? 200 : 404).sendFile(path.join(distPath, 'index.html'));
       });
     } else {
