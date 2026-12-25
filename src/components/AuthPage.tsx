@@ -11,7 +11,7 @@ const CLERK_PUBLISHABLE_KEY =
 
 export const isClerkEnabled = Boolean(CLERK_PUBLISHABLE_KEY);
 
-// Simple Google SVG Icon matching authpage_7effd713.tsx exactly
+// Simple Google SVG Icon
 const GoogleIcon = (props: React.SVGProps<SVGSVGElement>) => (
   <svg viewBox="0 0 24 24" width="1em" height="1em" {...props}>
     <path

@@ -1,9 +1,9 @@
 -- Cerra API Supabase PostgreSQL Schema
--- Run this script in Supabase Dashboard -> SQL Editor
+-- Jalankan seluruh script ini di Supabase Dashboard -> SQL Editor
 
 create extension if not exists "pgcrypto";
 
--- 1. Users table (supports Clerk Auth user ID and password accounts)
+-- 1. Users table (akun email + password scrypt & dukungan Google/Clerk)
 create table if not exists public.users (
   id uuid primary key default gen_random_uuid(),
   clerk_user_id text unique,
@@ -20,25 +20,38 @@ create table if not exists public.users (
 create index if not exists idx_users_email on public.users (lower(email));
 create index if not exists idx_users_clerk_id on public.users (clerk_user_id);
 
--- 2. Wallets table (IDR credits & token totals)
+-- 2. Password reset tokens (slug 20 karakter, sekali pakai, tanpa batas waktu)
+create table if not exists public.password_reset_tokens (
+  slug text primary key,
+  user_id uuid references public.users(id) on delete cascade,
+  email text not null,
+  used boolean not null default false,
+  created_at timestamptz not null default now(),
+  used_at timestamptz,
+  constraint chk_reset_slug_format check (slug ~ '^[A-Za-z0-9_-]{20}$')
+);
+
+create index if not exists idx_password_reset_email on public.password_reset_tokens (lower(email));
+
+-- 3. Wallets table (saldo Rupiah & statistik pemakaian token)
 create table if not exists public.wallets (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null unique references public.users(id) on delete cascade,
-  balance_idr bigint not null default 0,
-  total_spend_idr bigint not null default 0,
-  total_requests integer not null default 0,
-  total_output_tokens bigint not null default 0,
-  tokens_remaining bigint not null default 0,
+  balance_idr bigint not null default 0 check (balance_idr >= 0),
+  total_spend_idr bigint not null default 0 check (total_spend_idr >= 0),
+  total_requests integer not null default 0 check (total_requests >= 0),
+  total_output_tokens bigint not null default 0 check (total_output_tokens >= 0),
+  tokens_remaining bigint not null default 0 check (tokens_remaining >= 0),
   updated_at timestamptz not null default now()
 );
 
--- 3. Deposits / Top-up history
+-- 4. Deposits / Riwayat Top-up QRIS
 create table if not exists public.deposits (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null references public.users(id) on delete cascade,
   reference text not null unique,
   method text not null,
-  amount_idr bigint not null,
+  amount_idr bigint not null check (amount_idr > 0),
   promo_code text,
   status text not null check (status in ('pending', 'completed', 'failed')),
   created_at timestamptz not null default now()
@@ -46,7 +59,19 @@ create table if not exists public.deposits (
 
 create index if not exists idx_deposits_user_created on public.deposits (user_id, created_at desc);
 
--- 4. API Keys (hashed secret only, never raw key after creation)
+-- 5. Promo Codes (kode promo terverifikasi di server)
+create table if not exists public.promo_codes (
+  code text primary key,
+  promo_type text not null check (promo_type in ('percent', 'fixed')),
+  value integer not null check (value > 0),
+  min_amount bigint not null default 0 check (min_amount >= 0),
+  max_discount bigint,
+  label text not null,
+  active boolean not null default true,
+  created_at timestamptz not null default now()
+);
+
+-- 6. API Keys (hanya menyimpan hash SHA-256 kunci, bukan raw secret)
 create table if not exists public.api_keys (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null references public.users(id) on delete cascade,
@@ -55,7 +80,7 @@ create table if not exists public.api_keys (
   key_last4 text not null,
   key_hash text not null unique,
   rate_limit_per_min integer,
-  request_count integer not null default 0,
+  request_count integer not null default 0 check (request_count >= 0),
   revoked boolean not null default false,
   expires_at timestamptz,
   last_used_at timestamptz,
@@ -64,7 +89,7 @@ create table if not exists public.api_keys (
 
 create index if not exists idx_api_keys_user on public.api_keys (user_id, created_at desc);
 
--- 5. Cerra AI Conversations
+-- 7. Cerra AI Conversations
 create table if not exists public.conversations (
   id text primary key,
   user_id uuid not null references public.users(id) on delete cascade,
@@ -79,7 +104,7 @@ create table if not exists public.conversations (
 
 create index if not exists idx_conversations_user_updated on public.conversations (user_id, updated_at desc);
 
--- 6. AI Memories
+-- 8. AI Memories
 create table if not exists public.memories (
   id text primary key,
   user_id uuid not null references public.users(id) on delete cascade,
@@ -89,29 +114,40 @@ create table if not exists public.memories (
 
 create index if not exists idx_memories_user_created on public.memories (user_id, created_at desc);
 
--- 7. Usage Logs (30-day spending chart & model analytics)
+-- 9. Usage Logs (grafik pengeluaran 30 hari & analitik model)
 create table if not exists public.usage_logs (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null references public.users(id) on delete cascade,
   model_id text not null,
   provider text not null,
-  input_tokens integer not null default 0,
-  output_tokens integer not null default 0,
-  total_tokens integer not null default 0,
-  cost_idr integer not null default 0,
+  input_tokens integer not null default 0 check (input_tokens >= 0),
+  output_tokens integer not null default 0 check (output_tokens >= 0),
+  total_tokens integer not null default 0 check (total_tokens >= 0),
+  cost_idr integer not null default 0 check (cost_idr >= 0),
   created_at timestamptz not null default now()
 );
 
 create index if not exists idx_usage_logs_user_created on public.usage_logs (user_id, created_at desc);
 
--- Enable Row Level Security across all tables
+-- Aktifkan Row Level Security (RLS) pada seluruh tabel
 alter table public.users enable row level security;
+alter table public.password_reset_tokens enable row level security;
 alter table public.wallets enable row level security;
 alter table public.deposits enable row level security;
+alter table public.promo_codes enable row level security;
 alter table public.api_keys enable row level security;
 alter table public.conversations enable row level security;
 alter table public.memories enable row level security;
 alter table public.usage_logs enable row level security;
 
--- Note: Server-side Express routes use SUPABASE_SERVICE_ROLE_KEY which bypasses RLS safely.
--- Add authenticated JWT policies if exposing direct browser queries with anon key.
+-- Kunci akses langsung dari browser (anon / authenticated) agar semua mutasi & query sensitif
+-- hanya diproses melalui backend Express dengan SUPABASE_SERVICE_ROLE_KEY yang terparameterisasi.
+revoke all on table public.users from anon, authenticated;
+revoke all on table public.password_reset_tokens from anon, authenticated;
+revoke all on table public.wallets from anon, authenticated;
+revoke all on table public.deposits from anon, authenticated;
+revoke all on table public.promo_codes from anon, authenticated;
+revoke all on table public.api_keys from anon, authenticated;
+revoke all on table public.conversations from anon, authenticated;
+revoke all on table public.memories from anon, authenticated;
+revoke all on table public.usage_logs from anon, authenticated;

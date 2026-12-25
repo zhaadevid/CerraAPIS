@@ -1,0 +1,45 @@
+services:
+  - type: web
+    name: cerra-api
+    runtime: node
+    plan: free
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: 22.24.0
+      - key: APP_URL
+        value: https://cerrapi.web.id
+      - key: RESEND_FROM_EMAIL
+        value: Cerra API <no-reply@cerrapi.web.id>
+      - key: RESEND_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: XKIRO_API_KEY
+        sync: false
+      - key: YUIANAI_API_KEY
+        sync: false
+      - key: BQ_ACCOUNT_ID
+        sync: false
+      - key: BQ_SECRET_TOKEN
+        sync: false
+      - key: PROMO_CODES_JSON
+        sync: false
+      - key: CERRA_API_SECRET
+        sync: false
+      - key: VITE_CLERK_PUBLISHABLE_KEY
+        sync: false
+      - key: CLERK_SECRET_KEY
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false

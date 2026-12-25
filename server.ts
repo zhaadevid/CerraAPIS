@@ -7,7 +7,13 @@ import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 import { Resend } from 'resend';
 import {
+  consumeSupabaseResetSlug,
+  createSupabaseResetSlug,
+  deleteSupabaseResetSlug,
+  findSupabaseResetSlug,
   findSupabaseUserByEmail,
+  isStrictEmail,
+  isStrictResetSlug,
   isSupabaseConfigured,
   upsertSupabaseUser,
 } from './src/lib/supabaseServer.ts';
@@ -18,6 +24,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
+app.set('trust proxy', 1);
 app.use(express.json({ limit: '15mb' }));
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -339,7 +346,9 @@ interface AccountAuthState {
   passwordUpdatedAt: string;
 }
 
-const DATA_DIR = path.resolve(__dirname, '.data');
+const DATA_DIR = process.env.DATA_DIR?.trim()
+  ? path.resolve(process.env.DATA_DIR.trim())
+  : path.resolve(__dirname, '.data');
 const WALLET_FILE = path.resolve(DATA_DIR, 'wallet.json');
 const ACCOUNT_FILE = path.resolve(DATA_DIR, 'account.json');
 if (!WALLET_FILE.startsWith(DATA_DIR + path.sep) || !ACCOUNT_FILE.startsWith(DATA_DIR + path.sep)) {
@@ -1336,7 +1345,7 @@ interface StoredApiKey {
   revoked: boolean;
 }
 
-const API_KEYS_DIR = path.resolve(__dirname, '.data');
+const API_KEYS_DIR = DATA_DIR;
 const API_KEYS_FILE = path.resolve(API_KEYS_DIR, 'api-keys.json');
 if (!API_KEYS_FILE.startsWith(API_KEYS_DIR + path.sep)) {
   throw new Error('Invalid API keys storage path.');
@@ -1926,7 +1935,20 @@ app.get(/^\/api\/v1\/models\/(.+)$/, async (req, res) => {
     });
     return;
   }
-  const targetId = decodeURIComponent(req.params[0] || '').trim();
+  let targetId = '';
+  try {
+    targetId = decodeURIComponent(req.params[0] || '').trim();
+  } catch {
+    res.status(400).json({
+      error: {
+        message: 'Format ID model tidak valid.',
+        type: 'invalid_request_error',
+        code: 400,
+        url: CERRA_SUPPORT_URL,
+      },
+    });
+    return;
+  }
   try {
     const models = await fetchAllFreeModels();
     const m = isBlockedModel(targetId) ? undefined : resolveCatalogModel(targetId, models);
@@ -2045,12 +2067,28 @@ function escapeHtml(raw: string): string {
 
 const resetTokens = loadResetTokens();
 
-app.get('/api/auth/reset-slug/:slug', (req, res) => {
+app.get('/api/auth/reset-slug/:slug', async (req, res) => {
   const slug = typeof req.params?.slug === 'string' ? req.params.slug.trim() : '';
-  if (!RESET_SLUG_RE.test(slug)) {
+  if (!isStrictResetSlug(slug)) {
     res.status(404).json({ ok: false, error: 'Tautan reset kata sandi tidak valid.' });
     return;
   }
+
+  if (isSupabaseConfigured()) {
+    try {
+      const row = await findSupabaseResetSlug(slug);
+      if (!row || row.used) {
+        res.status(410).json({ ok: false, error: 'Tautan reset sudah digunakan atau tidak valid.' });
+        return;
+      }
+      res.json({ ok: true, email: row.email });
+      return;
+    } catch {
+      res.status(500).json({ ok: false, error: 'Gagal memverifikasi tautan reset dari database.' });
+      return;
+    }
+  }
+
   const entry = resetTokens.get(slug);
   if (!entry || entry.used) {
     resetTokens.delete(slug);
@@ -2066,15 +2104,58 @@ app.get('/api/auth/reset-slug/:slug', (req, res) => {
 });
 
 app.post('/api/auth/request-reset', async (req, res) => {
-  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const rawEmail = req.body?.email;
+  const email = typeof rawEmail === 'string' ? rawEmail.trim().toLowerCase() : '';
   const lang: 'id' | 'en' = req.body?.language === 'en' ? 'en' : 'id';
-  const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-  if (!email || !emailPattern.test(email) || email.length > 160) {
+  if (!isStrictEmail(email)) {
     res.status(400).json({
       ok: false,
       error: lang === 'en' ? 'Invalid email address.' : 'Alamat email tidak valid.',
     });
     return;
+  }
+
+  // Strictly verify that the email is already registered in the database before sending any reset link
+  let registeredUserId: string | null = null;
+  if (isSupabaseConfigured()) {
+    try {
+      const existingUser = await findSupabaseUserByEmail(email);
+      if (!existingUser) {
+        res.status(404).json({
+          ok: false,
+          error:
+            lang === 'en'
+              ? 'This email is not registered in our database.'
+              : 'Email belum terdaftar di database.',
+        });
+        return;
+      }
+      registeredUserId = existingUser.id;
+    } catch {
+      res.status(500).json({
+        ok: false,
+        error:
+          lang === 'en'
+            ? 'Unable to verify account registration in the database.'
+            : 'Gagal memeriksa status pendaftaran email di database.',
+      });
+      return;
+    }
+  } else {
+    const localUsers = loadLocalUsers();
+    const isRegisteredLocally =
+      localUsers.some((u) => u.email.toLowerCase() === email) ||
+      accountAuthStore?.email.toLowerCase() === email;
+    if (!isRegisteredLocally) {
+      res.status(404).json({
+        ok: false,
+        error:
+          lang === 'en'
+            ? 'This email is not registered in our database.'
+            : 'Email belum terdaftar di database.',
+      });
+      return;
+    }
   }
 
   const resendApiKey = process.env.RESEND_API_KEY?.trim();
@@ -2089,24 +2170,34 @@ app.post('/api/auth/request-reset', async (req, res) => {
     return;
   }
 
-  // Cleanup already-used slugs only (reset links have no time expiration)
-  const now = Date.now();
-  for (const [k, v] of resetTokens.entries()) {
-    if (v.used) {
-      resetTokens.delete(k);
-    }
-  }
-
   const slug = generateResetSlug20();
-  resetTokens.set(slug, { email, createdAt: now, used: false });
-  try {
-    saveResetTokens(resetTokens);
-  } catch {
-    res.status(500).json({
-      ok: false,
-      error: lang === 'en' ? 'Unable to prepare password reset.' : 'Gagal menyiapkan reset kata sandi.',
-    });
-    return;
+  if (isSupabaseConfigured()) {
+    try {
+      await createSupabaseResetSlug({ slug, email, userId: registeredUserId });
+    } catch {
+      res.status(500).json({
+        ok: false,
+        error: lang === 'en' ? 'Unable to prepare password reset.' : 'Gagal menyiapkan reset kata sandi.',
+      });
+      return;
+    }
+  } else {
+    const now = Date.now();
+    for (const [k, v] of resetTokens.entries()) {
+      if (v.used) {
+        resetTokens.delete(k);
+      }
+    }
+    resetTokens.set(slug, { email, createdAt: now, used: false });
+    try {
+      saveResetTokens(resetTokens);
+    } catch {
+      res.status(500).json({
+        ok: false,
+        error: lang === 'en' ? 'Unable to prepare password reset.' : 'Gagal menyiapkan reset kata sandi.',
+      });
+      return;
+    }
   }
 
   const resetUrl = `https://cerrapi.web.id/${slug}`;
@@ -2217,11 +2308,15 @@ app.post('/api/auth/request-reset', async (req, res) => {
       html,
     });
     if (error) {
-      resetTokens.delete(slug);
-      try {
-        saveResetTokens(resetTokens);
-      } catch {
-        // ignore
+      if (isSupabaseConfigured()) {
+        await deleteSupabaseResetSlug(slug).catch(() => {});
+      } else {
+        resetTokens.delete(slug);
+        try {
+          saveResetTokens(resetTokens);
+        } catch {
+          // ignore
+        }
       }
       res.status(502).json({
         ok: false,
@@ -2241,11 +2336,15 @@ app.post('/api/auth/request-reset', async (req, res) => {
           : `Halaman reset kata sandi telah dikirim ke email ${email}.`,
     });
   } catch (err: unknown) {
-    resetTokens.delete(slug);
-    try {
-      saveResetTokens(resetTokens);
-    } catch {
-      // ignore
+    if (isSupabaseConfigured()) {
+      await deleteSupabaseResetSlug(slug).catch(() => {});
+    } else {
+      resetTokens.delete(slug);
+      try {
+        saveResetTokens(resetTokens);
+      } catch {
+        // ignore
+      }
     }
     res.status(502).json({
       ok: false,
@@ -2680,19 +2779,8 @@ app.post('/api/auth/confirm-reset', async (req, res) => {
   const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
   const newPassword = typeof req.body?.password === 'string' ? req.body.password : '';
 
-  if (!token || !resetTokens.has(token)) {
+  if (!isStrictResetSlug(token)) {
     res.status(400).json({ error: 'Tautan reset tidak valid atau sudah digunakan.' });
-    return;
-  }
-  const entry = resetTokens.get(token)!;
-  if (entry.used) {
-    resetTokens.delete(token);
-    try {
-      saveResetTokens(resetTokens);
-    } catch {
-      // ignore
-    }
-    res.status(400).json({ error: 'Tautan reset sudah digunakan.' });
     return;
   }
   if (newPassword.length < 8) {
@@ -2700,15 +2788,45 @@ app.post('/api/auth/confirm-reset', async (req, res) => {
     return;
   }
 
-  entry.used = true;
-  resetTokens.delete(token);
-  try {
-    saveResetTokens(resetTokens);
-  } catch {
-    // ignore
+  let normalizedEmail = '';
+  if (isSupabaseConfigured()) {
+    try {
+      const consumed = await consumeSupabaseResetSlug(token);
+      if (!consumed || !consumed.email) {
+        res.status(400).json({ error: 'Tautan reset tidak valid atau sudah digunakan.' });
+        return;
+      }
+      normalizedEmail = consumed.email.toLowerCase();
+    } catch {
+      res.status(500).json({ error: 'Gagal memproses token reset pada database.' });
+      return;
+    }
+  } else {
+    if (!resetTokens.has(token)) {
+      res.status(400).json({ error: 'Tautan reset tidak valid atau sudah digunakan.' });
+      return;
+    }
+    const entry = resetTokens.get(token)!;
+    if (entry.used) {
+      resetTokens.delete(token);
+      try {
+        saveResetTokens(resetTokens);
+      } catch {
+        // ignore
+      }
+      res.status(400).json({ error: 'Tautan reset sudah digunakan.' });
+      return;
+    }
+    entry.used = true;
+    resetTokens.delete(token);
+    try {
+      saveResetTokens(resetTokens);
+    } catch {
+      // ignore
+    }
+    normalizedEmail = entry.email.toLowerCase();
   }
 
-  const normalizedEmail = entry.email.toLowerCase();
   const salt = crypto.randomBytes(16).toString('hex');
   const passwordHash = hashPasswordScrypt(newPassword, salt);
   const nowIso = new Date().toISOString();
@@ -2747,8 +2865,10 @@ app.post('/api/auth/confirm-reset', async (req, res) => {
     }
     saveLocalUsers(users);
   } catch {
-    res.status(500).json({ error: 'Gagal menyimpan kata sandi baru.' });
-    return;
+    if (!isSupabaseConfigured()) {
+      res.status(500).json({ error: 'Gagal menyimpan kata sandi baru.' });
+      return;
+    }
   }
 
   if (isSupabaseConfigured()) {
@@ -2762,12 +2882,14 @@ app.post('/api/auth/confirm-reset', async (req, res) => {
       });
     } catch (err) {
       console.error('Supabase confirm-reset error:', err);
+      res.status(500).json({ error: 'Gagal memperbarui kata sandi di Supabase.' });
+      return;
     }
   }
 
   res.json({
     ok: true,
-    email: entry.email,
+    email: normalizedEmail,
     passwordUpdatedAt: updated.passwordUpdatedAt,
     message: 'Kata sandi berhasil diperbarui.',
   });
@@ -5044,8 +5166,16 @@ async function startServer() {
     const distPath = path.resolve(__dirname, 'dist');
     if (fs.existsSync(distPath)) {
       app.use(express.static(distPath));
+      app.get('*', (req, res) => {
+        const reqPath = req.path || '/';
+        const isValidRoute =
+          reqPath === '/' || RESET_SLUG_RE.test(reqPath.replace(/^\/|\/$/g, ''));
+        res.status(isValidRoute ? 200 : 404).sendFile(path.join(distPath, 'index.html'));
+      });
+    } else {
+      console.warn('Warning: dist/ directory not found. Run "npm run build" before starting in production.');
       app.get('*', (_req, res) => {
-        res.sendFile(path.join(distPath, 'index.html'));
+        res.status(503).send('Build output not found. Run npm run build first.');
       });
     }
   }

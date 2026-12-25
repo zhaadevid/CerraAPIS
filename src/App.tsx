@@ -31,9 +31,14 @@ import { ResetPasswordPage } from './components/ResetPasswordPage';
 import { LegalPage, type LegalPageType } from './components/LegalPage';
 import { LandingPage } from './components/LandingPage';
 import { AuthPage, type AuthSuccessPayload } from './components/AuthPage';
+import { NotFoundPage } from './components/NotFoundPage';
 
 const TAB_ORDER: TabKey[] = ['dashboard', 'models', 'chat', 'topup', 'profile'];
 const RESET_SLUG_PATH_RE = /^\/([A-Za-z0-9_-]{20})\/?$/;
+
+function isKnownPathname(pathname: string): boolean {
+  return pathname === '/' || pathname === '' || RESET_SLUG_PATH_RE.test(pathname);
+}
 
 interface ResetFlowState {
   token: string;
@@ -84,6 +89,14 @@ export default function App() {
   const [pageDir, setPageDir] = useState<'left' | 'right' | 'up'>('up');
   const [topupInitialTab, setTopupInitialTab] = useState<'summary' | 'add'>('summary');
   const [focusModel, setFocusModel] = useState<string | null>(null);
+  const [notFoundPath, setNotFoundPath] = useState<string | null>(() => {
+    try {
+      const path = window.location.pathname;
+      return isKnownPathname(path) ? null : path;
+    } catch {
+      return null;
+    }
+  });
   const [resetFlow, setResetFlow] = useState<ResetFlowState | null>(() => {
     const slug = readInitialResetSlug();
     if (!slug) return null;
@@ -183,11 +196,14 @@ export default function App() {
     const cancelInitial = initialSlug ? verifySlug(initialSlug) : undefined;
 
     const onPopState = () => {
+      const currentPath = window.location.pathname;
       const slug = readInitialResetSlug();
       if (slug) {
+        setNotFoundPath(null);
         verifySlug(slug);
       } else {
         setResetFlow(null);
+        setNotFoundPath(isKnownPathname(currentPath) ? null : currentPath);
       }
     };
 
@@ -607,6 +623,35 @@ export default function App() {
         language={state.profile.language}
         onSuccess={handlePasswordUpdated}
         onClose={closeResetPage}
+      />
+    );
+  }
+
+  // Dedicated 404 Not Found page for unknown routes
+  if (notFoundPath) {
+    return (
+      <NotFoundPage
+        language={state.profile.language}
+        authenticated={Boolean(state.authenticated)}
+        pathname={notFoundPath}
+        onGoHome={() => {
+          setNotFoundPath(null);
+          try {
+            window.history.replaceState(
+              {},
+              '',
+              state.authenticated ? '/#dashboard' : '/'
+            );
+          } catch {
+            // Ignore history restriction
+          }
+          if (state.authenticated) {
+            setAppView('app');
+            setActiveTab('dashboard');
+          } else {
+            setAppView('landing');
+          }
+        }}
       />
     );
   }
