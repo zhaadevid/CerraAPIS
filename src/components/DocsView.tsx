@@ -24,7 +24,7 @@ interface DocsViewProps {
 
 type CodeLang = 'curl' | 'node' | 'python' | 'openai' | 'php';
 
-const BASE_URL = 'https://api.cerrapi.web.id/api/v1';
+const BASE_URL = 'https://api.cerrapi.web.id/v1';
 const SAMPLE_MODEL = 'qwen/qwen3.8-max';
 
 export function DocsView({ language, onBack }: DocsViewProps) {
@@ -356,8 +356,8 @@ data: [DONE]`;
       num: '02',
       title: isEn ? 'Set Base URL' : 'Pasang Base URL',
       desc: isEn
-        ? 'Point your HTTP client or OpenAI SDK to https://api.cerrapi.web.id/api/v1.'
-        : 'Arahkan HTTP client atau OpenAI SDK ke https://api.cerrapi.web.id/api/v1.',
+        ? 'Point your HTTP client or OpenAI SDK to https://api.cerrapi.web.id/v1.'
+        : 'Arahkan HTTP client atau OpenAI SDK ke https://api.cerrapi.web.id/v1.',
     },
     {
       num: '03',
@@ -535,8 +535,8 @@ data: [DONE]`;
 
           <p className="mt-2.5 text-xs leading-relaxed text-[#52605A]">
             {isEn
-              ? 'Send your API key using either header below on every /api/v1 request.'
-              : 'Kirim API key melalui salah satu header berikut pada setiap permintaan ke /api/v1.'}
+              ? 'Send your API key using either header below on every /v1 request.'
+              : 'Kirim API key melalui salah satu header berikut pada setiap permintaan ke /v1.'}
           </p>
 
           <div className="mt-4 space-y-2.5">

@@ -28,7 +28,7 @@ interface LandingPageProps {
   onOpenLegal: (type: 'terms' | 'privacy') => void;
 }
 
-const BASE_URL = 'https://cerrapi.web.id/v1';
+const BASE_URL = 'https://api.cerrapi.web.id/v1';
 const WHATSAPP_CHANNEL_URL = 'https://whatsapp.com/channel/0029VbEa3SEICVfkmJ2Rru2X';
 const TELEGRAM_CHANNEL_URL = 'https://t.me/cerrapi';
 
@@ -117,7 +117,7 @@ const STEPS_ID = [
   {
     num: '02.',
     title: 'Pasang Base URL',
-    desc: 'Tempel https://cerrapi.web.id/v1 di SDK atau HTTP client yang sudah Anda pakai.',
+    desc: 'Tempel https://api.cerrapi.web.id/v1 di SDK atau HTTP client yang sudah Anda pakai.',
   },
   {
     num: '03.',
@@ -135,7 +135,7 @@ const STEPS_EN = [
   {
     num: '02.',
     title: 'Set the Base URL',
-    desc: 'Drop https://cerrapi.web.id/v1 into any OpenAI-compatible client or HTTP library.',
+    desc: 'Drop https://api.cerrapi.web.id/v1 into any OpenAI-compatible client or HTTP library.',
   },
   {
     num: '03.',
@@ -355,8 +355,8 @@ export function LandingPage({
                 className="mt-4 max-w-lg text-base leading-relaxed text-[#52605A]"
               >
                 {isEn
-                  ? 'Point your codebase to cerrapi.web.id/v1, create scoped keys in seconds, and top up balance via QRIS whenever your app needs capacity.'
-                  : 'Arahkan aplikasi Anda ke cerrapi.web.id/v1, buat API key dalam hitungan detik, dan isi saldo lewat QRIS tanpa langganan bulanan.'}
+                  ? 'Point your codebase to api.cerrapi.web.id/v1, create scoped keys in seconds, and top up balance via QRIS whenever your app needs capacity.'
+                  : 'Arahkan aplikasi Anda ke api.cerrapi.web.id/v1, buat API key dalam hitungan detik, dan isi saldo lewat QRIS tanpa langganan bulanan.'}
               </motion.p>
 
               <motion.div

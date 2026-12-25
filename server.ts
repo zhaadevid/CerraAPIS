@@ -27,6 +27,35 @@ const app = express();
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '15mb' }));
 
+// Route public Base URL (https://api.cerrapi.web.id/v1/*) seamlessly to gateway handlers (/api/v1/*)
+app.use((req, res, next) => {
+  if (req.path === '/v1' || req.path === '/v1/') {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    res.json({
+      ok: true,
+      service: 'Cerra API',
+      url: 'https://cerrapi.web.id',
+      baseUrl: 'https://api.cerrapi.web.id/v1',
+      endpoints: [
+        'GET /v1/models',
+        'GET /v1/models/:id',
+        'POST /v1/chat/completions',
+        'POST /v1/images/generations',
+      ],
+    });
+    return;
+  }
+  if (req.url.startsWith('/v1/') || req.url.startsWith('/v1?')) {
+    req.url = `/api${req.url}`;
+  }
+  next();
+});
+
 const PORT = Number(process.env.PORT) || 3000;
 
 // Shared Gemini client (server-side only)
@@ -5143,7 +5172,13 @@ app.post('/api/v1/chat/completions', async (req, res) => {
 
 // Health check endpoint for hosting platforms (e.g. Render)
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, service: 'cerra-api', timestamp: new Date().toISOString() });
+  res.json({
+    ok: true,
+    service: 'cerra-api',
+    url: 'https://cerrapi.web.id',
+    baseUrl: 'https://api.cerrapi.web.id/v1',
+    timestamp: new Date().toISOString(),
+  });
 });
 
 // Return JSON 404 for unknown API paths instead of falling through to SPA HTML

@@ -29,11 +29,12 @@
     <meta property="og:site_name" content="Cerra API" />
     <meta property="og:locale" content="id_ID" />
     <meta property="og:url" content="https://cerrapi.web.id/" />
-    <meta property="og:image" content="/logo.png" />
-    <meta property="og:image:type" content="image/png" />
-    <meta property="og:image:width" content="512" />
-    <meta property="og:image:height" content="512" />
-    <meta property="og:image:alt" content="Logo Cerra API" />
+    <meta property="og:image" content="https://cerrapi.web.id/og-image.jpg" />
+    <meta property="og:image:secure_url" content="https://cerrapi.web.id/og-image.jpg" />
+    <meta property="og:image:type" content="image/jpeg" />
+    <meta property="og:image:width" content="1344" />
+    <meta property="og:image:height" content="756" />
+    <meta property="og:image:alt" content="Cerra API — AI Gateway Indonesia" />
 
     <!-- Twitter Card -->
     <meta name="twitter:card" content="summary_large_image" />
@@ -42,7 +43,8 @@
       name="twitter:description"
       content="Akses ratusan model AI gratis dan berbayar lewat satu gateway cepat, lengkap dengan dashboard real-time, Cerra AI, API Keys, dan pembayaran QRIS."
     />
-    <meta name="twitter:image" content="/logo.png" />
+    <meta name="twitter:image" content="https://cerrapi.web.id/og-image.jpg" />
+    <meta name="twitter:image:alt" content="Cerra API — AI Gateway Indonesia" />
 
     <!-- Favicons (.ico & .png) -->
     <link rel="icon" href="/favicon.ico" sizes="any" />
@@ -56,12 +58,12 @@
       rel="stylesheet"
     />
 
-    <!-- Dynamic Canonical URL -->
+    <!-- Canonical URL -->
     <script>
       (function () {
         var canonical = document.createElement('link');
         canonical.rel = 'canonical';
-        canonical.href = window.location.origin + window.location.pathname;
+        canonical.href = 'https://cerrapi.web.id' + (window.location.pathname || '/');
         document.head.appendChild(canonical);
       })();
     </script>
@@ -74,7 +76,7 @@
         "name": "Cerra API",
         "alternateName": "Cerra AI Gateway",
         "url": "https://cerrapi.web.id/",
-        "image": "https://cerrapi.web.id/logo.png",
+        "image": "https://cerrapi.web.id/og-image.jpg",
         "description": "Platform AI gateway Indonesia dengan akses model AI gratis dan berbayar, dashboard penggunaan real-time, Cerra AI chat streaming, API Keys kompatibel OpenAI, dan topup QRIS instan.",
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "Web",
