@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
-import { CheckCircle2, RefreshCw, AlertCircle, Tag, X, Download } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Check, CheckCircle2, Loader2, RefreshCw, AlertCircle, Tag, X, Download } from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
 import type { CerraState, WalletSnapshot } from '../lib/types';
 import { formatIDR, formatRelativeDate } from '../lib/store';
 import { getCopy } from '../lib/i18n';
@@ -51,8 +52,18 @@ export function TopupView({
   const [activeInvoice, setActiveInvoice] = useState<QrisInvoice | null>(null);
   const [promoInput, setPromoInput] = useState<string>('');
   const [promoLoading, setPromoLoading] = useState<boolean>(false);
+  const [promoApplyState, setPromoApplyState] = useState<'idle' | 'loading' | 'success' | 'error'>('idle');
   const [promoError, setPromoError] = useState<string>('');
   const [appliedPromo, setAppliedPromo] = useState<AppliedPromo | null>(null);
+  const promoResetTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (promoResetTimerRef.current !== null) {
+        window.clearTimeout(promoResetTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     setTab(initialTab);
@@ -87,12 +98,26 @@ export function TopupView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [effectiveAmount]);
 
+  function schedulePromoStateReset(next: 'success' | 'error', onAfter?: () => void) {
+    if (promoResetTimerRef.current !== null) {
+      window.clearTimeout(promoResetTimerRef.current);
+    }
+    setPromoApplyState(next);
+    promoResetTimerRef.current = window.setTimeout(() => {
+      promoResetTimerRef.current = null;
+      setPromoApplyState('idle');
+      onAfter?.();
+    }, 1150);
+  }
+
   async function handleApplyPromo() {
+    if (promoLoading || promoApplyState === 'loading') return;
     const code = promoInput.trim().toUpperCase();
     if (!code) {
       setPromoError(
         lang === 'en' ? 'Enter a promo code first.' : 'Masukkan kode promo terlebih dahulu.'
       );
+      schedulePromoStateReset('error');
       return;
     }
     if (!Number.isFinite(effectiveAmount) || effectiveAmount < MIN_TOPUP_IDR) {
@@ -101,6 +126,7 @@ export function TopupView({
           ? 'Minimum top-up amount is IDR 10,000.'
           : 'Nominal minimal topup adalah Rp.10.000.'
       );
+      schedulePromoStateReset('error');
       return;
     }
     if (effectiveAmount > MAX_TOPUP_IDR) {
@@ -109,10 +135,12 @@ export function TopupView({
           ? 'Maximum top-up amount is IDR 1,000,000.'
           : 'Nominal maksimal topup adalah Rp.1.000.000.'
       );
+      schedulePromoStateReset('error');
       return;
     }
 
     setPromoLoading(true);
+    setPromoApplyState('loading');
     setPromoError('');
     try {
       const res = await fetch('/api/topup/apply-promo', {
@@ -136,21 +164,26 @@ export function TopupView({
               ? 'Promo code is invalid or expired.'
               : 'Kode promo tidak valid atau sudah tidak berlaku.')
         );
+        schedulePromoStateReset('error');
         return;
       }
-      setAppliedPromo({
+      const nextPromo: AppliedPromo = {
         code: json.code,
         discount: Number(json.discount) || 0,
         finalAmount: Number(json.finalAmount) || effectiveAmount,
         label: json.label || json.code,
-      });
+      };
       setPromoInput(json.code);
+      schedulePromoStateReset('success', () => {
+        setAppliedPromo(nextPromo);
+      });
     } catch {
       setPromoError(
         lang === 'en'
           ? 'Failed to verify promo code.'
           : 'Gagal memverifikasi kode promo ke server.'
       );
+      schedulePromoStateReset('error');
     } finally {
       setPromoLoading(false);
     }
@@ -655,19 +688,20 @@ export function TopupView({
                 </label>
               </div>
 
-              <div className="mt-3 flex flex-col gap-2.5 sm:flex-row">
+              <div className="mt-3 flex items-center gap-2.5">
                 <input
                   id="promo-code-input"
                   type="text"
                   maxLength={40}
                   value={promoInput}
-                  disabled={Boolean(appliedPromo)}
+                  disabled={Boolean(appliedPromo) || promoApplyState === 'loading'}
                   onChange={(e) => {
                     setPromoInput(e.target.value.toUpperCase());
                     if (promoError) setPromoError('');
+                    if (promoApplyState === 'error') setPromoApplyState('idle');
                   }}
                   placeholder={lang === 'en' ? 'Enter promo code' : 'Masukkan kode promo'}
-                  className="h-14 flex-1 rounded-2xl border border-[#E2E4EC] bg-white px-5 py-3.5 text-sm sm:text-[15px] leading-normal uppercase tracking-wide text-[#0D1F18] placeholder:normal-case placeholder:tracking-normal placeholder:text-sm sm:placeholder:text-[15px] placeholder:leading-normal placeholder:text-[#52605A]/65 focus:border-[#064734] focus:outline-none disabled:opacity-70"
+                  className="h-14 min-w-0 flex-1 rounded-full border border-[#E2E4EC] bg-white px-6 py-3.5 text-sm sm:text-[15px] leading-normal uppercase tracking-wide text-[#0D1F18] placeholder:normal-case placeholder:tracking-normal placeholder:text-sm sm:placeholder:text-[15px] placeholder:leading-normal placeholder:text-[#52605A]/65 focus:border-[#064734] focus:outline-none disabled:opacity-70"
                 />
                 {appliedPromo ? (
                   <button
@@ -676,25 +710,81 @@ export function TopupView({
                       setAppliedPromo(null);
                       setPromoInput('');
                       setPromoError('');
+                      setPromoApplyState('idle');
                     }}
-                    className="inline-flex h-14 shrink-0 items-center justify-center gap-1.5 rounded-2xl border border-[#E2E4EC] bg-white px-6 text-xs font-semibold text-[#52605A] transition-colors hover:border-red-300 hover:text-red-700"
+                    className="inline-flex h-14 shrink-0 items-center justify-center gap-1.5 rounded-full border border-[#E2E4EC] bg-white px-6 text-xs font-semibold text-[#52605A] transition-colors hover:border-red-300 hover:text-red-700"
                   >
                     <X className="h-3.5 w-3.5" />
                     <span>{lang === 'en' ? 'Remove' : 'Hapus'}</span>
                   </button>
                 ) : (
-                  <button
-                    type="button"
-                    disabled={promoLoading}
-                    onClick={() => void handleApplyPromo()}
-                    className="inline-flex h-14 shrink-0 items-center justify-center rounded-2xl bg-[#064734] px-7 text-xs font-semibold text-[#F7F7FF] transition-colors hover:bg-[#043627] disabled:opacity-60"
-                  >
-                    {promoLoading
-                      ? lang === 'en'
-                        ? 'Checking...'
-                        : 'Cek...'
-                      : 'Apply'}
-                  </button>
+                  <div className="flex h-14 shrink-0 items-center justify-center">
+                    <motion.button
+                      id="promo-apply-btn"
+                      type="button"
+                      disabled={promoLoading || promoApplyState !== 'idle'}
+                      onClick={() => void handleApplyPromo()}
+                      animate={{
+                        width: promoApplyState === 'idle' ? 104 : 56,
+                      }}
+                      transition={{ type: 'spring', stiffness: 420, damping: 30 }}
+                      className={`inline-flex h-14 items-center justify-center overflow-hidden rounded-full text-xs font-semibold text-[#F7F7FF] shadow-sm transition-colors disabled:cursor-default ${
+                        promoApplyState === 'success'
+                          ? 'bg-emerald-600'
+                          : promoApplyState === 'error'
+                          ? 'bg-red-600'
+                          : 'bg-[#064734] hover:bg-[#043627]'
+                      }`}
+                    >
+                      <AnimatePresence mode="wait" initial={false}>
+                        {promoApplyState === 'loading' ? (
+                          <motion.span
+                            key="loading"
+                            initial={{ opacity: 0, scale: 0.6 }}
+                            animate={{ opacity: 1, scale: 1 }}
+                            exit={{ opacity: 0, scale: 0.6 }}
+                            transition={{ duration: 0.16 }}
+                            className="flex items-center justify-center"
+                          >
+                            <Loader2 className="h-5 w-5 animate-spin" />
+                          </motion.span>
+                        ) : promoApplyState === 'success' ? (
+                          <motion.span
+                            key="success"
+                            initial={{ opacity: 0, scale: 0.5 }}
+                            animate={{ opacity: 1, scale: 1 }}
+                            exit={{ opacity: 0, scale: 0.5 }}
+                            transition={{ duration: 0.18 }}
+                            className="flex items-center justify-center"
+                          >
+                            <Check className="h-5 w-5 stroke-[2.5]" />
+                          </motion.span>
+                        ) : promoApplyState === 'error' ? (
+                          <motion.span
+                            key="error"
+                            initial={{ opacity: 0, scale: 0.5 }}
+                            animate={{ opacity: 1, scale: 1 }}
+                            exit={{ opacity: 0, scale: 0.5 }}
+                            transition={{ duration: 0.18 }}
+                            className="flex items-center justify-center"
+                          >
+                            <X className="h-5 w-5 stroke-[2.5]" />
+                          </motion.span>
+                        ) : (
+                          <motion.span
+                            key="idle"
+                            initial={{ opacity: 0 }}
+                            animate={{ opacity: 1 }}
+                            exit={{ opacity: 0 }}
+                            transition={{ duration: 0.14 }}
+                            className="whitespace-nowrap"
+                          >
+                            Apply
+                          </motion.span>
+                        )}
+                      </AnimatePresence>
+                    </motion.button>
+                  </div>
                 )}
               </div>
 

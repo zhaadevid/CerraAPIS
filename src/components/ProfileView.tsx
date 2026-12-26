@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Check,
   Mail,
@@ -11,6 +12,8 @@ import {
   Clock,
   KeyRound,
   ChevronRight,
+  LogOut,
+  X,
 } from 'lucide-react';
 import type { CerraState, Language } from '../lib/types';
 import { deriveProfileFromEmail, formatRelativeDate } from '../lib/store';
@@ -21,6 +24,7 @@ interface ProfileViewProps {
   onUpdateProfile: (patch: { name?: string; username?: string; email?: string; language?: Language }) => void;
   onRevokeSession: (sessionId: string) => void;
   onOpenApiKeys: () => void;
+  onLogout: () => void;
 }
 
 export function ProfileView({
@@ -28,6 +32,7 @@ export function ProfileView({
   onUpdateProfile,
   onRevokeSession,
   onOpenApiKeys,
+  onLogout,
 }: ProfileViewProps) {
   const { profile, sessions, loginActivities } = state;
   const lang = profile.language;
@@ -44,6 +49,16 @@ export function ProfileView({
   const [resetLoading, setResetLoading] = useState(false);
   const [resetError, setResetError] = useState('');
   const [resetResult, setResetResult] = useState<{ email: string } | null>(null);
+  const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
+
+  useEffect(() => {
+    if (!logoutConfirmOpen) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') setLogoutConfirmOpen(false);
+    }
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [logoutConfirmOpen]);
 
   useEffect(() => {
     setName(profile.name || derived.name);
@@ -475,6 +490,97 @@ export function ProfileView({
           </div>
         )}
       </section>
+
+      {/* Log Out Action */}
+      <section className="flex flex-col gap-4 rounded-2xl border border-red-200/80 bg-white p-6 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex items-start gap-3.5">
+          <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-red-50 text-red-600">
+            <LogOut className="h-5 w-5" />
+          </div>
+          <div>
+            <h3 className="text-base font-semibold text-[#0D1F18]">
+              {lang === 'en' ? 'Log Out' : 'Keluar Akun'}
+            </h3>
+            <p className="mt-0.5 text-sm text-[#52605A]">
+              {lang === 'en'
+                ? 'End your current session on this device.'
+                : 'Akhiri sesi aktif Anda di perangkat ini.'}
+            </p>
+          </div>
+        </div>
+        <button
+          id="profile-logout-btn"
+          type="button"
+          onClick={() => setLogoutConfirmOpen(true)}
+          className="inline-flex h-11 shrink-0 items-center justify-center gap-2 rounded-full border border-red-200 bg-red-50 px-6 text-sm font-semibold text-red-700 whitespace-nowrap transition-colors hover:bg-red-600 hover:text-white active:scale-95"
+        >
+          <LogOut className="h-4 w-4" />
+          <span>Log Out</span>
+        </button>
+      </section>
+
+      {logoutConfirmOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="logout-confirm-title"
+            className="fixed inset-0 z-[120] flex items-center justify-center bg-[#0D1F18]/50 p-4 backdrop-blur-xs"
+            onClick={() => setLogoutConfirmOpen(false)}
+          >
+            <div
+              className="animate-cerra-panel w-full max-w-sm rounded-3xl border border-[#E2E4EC] bg-white p-6 text-center shadow-[0_28px_70px_-24px_rgba(13,31,24,0.45)]"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  aria-label="Tutup"
+                  onClick={() => setLogoutConfirmOpen(false)}
+                  className="-mt-2 -mr-2 flex h-8 w-8 items-center justify-center rounded-full text-[#52605A] transition-colors hover:bg-[#F7F7FF] hover:text-[#0D1F18]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-red-50 text-red-600">
+                <LogOut className="h-6 w-6" />
+              </div>
+              <h3
+                id="logout-confirm-title"
+                className="mt-4 text-lg font-semibold text-[#0D1F18]"
+              >
+                {lang === 'en' ? 'Confirm Log Out' : 'Konfirmasi Log Out'}
+              </h3>
+              <p className="mt-2 text-sm text-[#52605A]">
+                {lang === 'en'
+                  ? 'Are you sure you want to log out from your account?'
+                  : 'Yakin ingin keluar dari akun Anda sekarang?'}
+              </p>
+              <div className="mt-6 flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => setLogoutConfirmOpen(false)}
+                  className="h-11 flex-1 rounded-full border border-[#E2E4EC] bg-white text-sm font-medium text-[#0D1F18] transition-colors hover:bg-[#F7F7FF]"
+                >
+                  {lang === 'en' ? 'Cancel' : 'Batal'}
+                </button>
+                <button
+                  id="profile-logout-confirm-btn"
+                  type="button"
+                  onClick={() => {
+                    setLogoutConfirmOpen(false);
+                    onLogout();
+                  }}
+                  className="h-11 flex-1 rounded-full bg-red-600 text-sm font-semibold text-white transition-colors hover:bg-red-700 active:scale-95"
+                >
+                  {lang === 'en' ? 'Yes, Log Out' : 'Ya, Log Out'}
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

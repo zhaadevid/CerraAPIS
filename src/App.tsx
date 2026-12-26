@@ -1024,6 +1024,7 @@ export default function App() {
                 onUpdateProfile={handleUpdateProfile}
                 onRevokeSession={handleRevokeSession}
                 onOpenApiKeys={openApiKeysPage}
+                onLogout={handleLogout}
               />
             )}
           </div>

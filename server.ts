@@ -3,6 +3,8 @@ import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
+import dns from 'dns';
+import net from 'net';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 import { Resend } from 'resend';
@@ -199,7 +201,7 @@ interface YuianaiStatsItem {
   };
 }
 
-export type ModelSource = 'openrouter' | 'xkiro' | 'yuianai' | 'gemini';
+export type ModelSource = 'openrouter' | 'xkiro' | 'yuianai' | 'gemini' | 'custom';
 
 export interface CerraModel {
   id: string;
@@ -207,6 +209,7 @@ export interface CerraModel {
   provider: string;
   group: string;
   source: ModelSource;
+  customProviderId?: string;
   description: string;
   contextLength: number;
   maxOutputTokens: number | null;
@@ -1701,7 +1704,7 @@ async function fetchAllFreeModels(): Promise<CerraModel[]> {
         (m) =>
           !isBlockedModel(m.id, m.name) &&
           !isDisallowedNonXKiroQwen(m) &&
-          (m.tier === 'free' || m.source === 'yuianai')
+          (m.tier === 'free' || m.source === 'yuianai' || m.source === 'custom')
       )
       .map((m) => {
         const rt = getRuntimeMaintenanceUntil(m.id);
@@ -1733,18 +1736,24 @@ async function fetchAllFreeModels(): Promise<CerraModel[]> {
       ? yaSettled.value
       : cachedModels.filter((m) => m.source === 'yuianai');
 
+  // Collect enabled custom provider models managed via Admin Dashboard
+  const customModels: CerraModel[] = [];
+  for (const prov of getEnabledCustomProviderModels()) {
+    customModels.push(prov);
+  }
+
   const seenIds = new Set<string>();
   const seenCanonical = new Set<string>();
   const merged: CerraModel[] = [];
   let yuianaiImportedCount = 0;
 
-  // Put YuianAI models first so every non-Qwen model from yuianai.me is imported and never shadowed by another source
-  for (const m of [...effectiveYa, ...effectiveOr, ...effectiveXk]) {
-    if (isBlockedModel(m.id, m.name)) continue;
-    if (isDisallowedNonXKiroQwen(m)) continue;
-    if (m.source !== 'yuianai' && m.tier !== 'free') continue;
+  // Put custom admin-imported models & YuianAI first so their explicit tier & routing stay intact
+  for (const m of [...customModels, ...effectiveYa, ...effectiveOr, ...effectiveXk]) {
+    if (m.source !== 'custom' && isBlockedModel(m.id, m.name)) continue;
+    if (m.source !== 'custom' && isDisallowedNonXKiroQwen(m)) continue;
+    if (m.source !== 'custom' && m.source !== 'yuianai' && m.tier !== 'free') continue;
     const canon = canonicalModelKey(m.id);
-    if (seenIds.has(m.id) || seenCanonical.has(canon)) continue;
+    if (seenIds.has(m.id) || (m.source !== 'custom' && seenCanonical.has(canon))) continue;
     seenIds.add(m.id);
     seenCanonical.add(canon);
     merged.push(m);
@@ -2054,6 +2063,16 @@ function authenticateGatewayRequest(req: express.Request): {
         status: 401,
         code: 'api_key_disabled',
         error: 'API key sedang dinonaktifkan dan tidak dapat digunakan.',
+      };
+    }
+
+    const ownerBan = match.ownerEmail ? getActiveUserBan(match.ownerEmail) : null;
+    if (ownerBan) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'account_banned',
+        error: formatBanMessage(ownerBan),
       };
     }
 
@@ -3675,6 +3694,12 @@ app.post('/api/auth/login', async (req, res) => {
     return;
   }
 
+  const loginBan = getActiveUserBan(email);
+  if (loginBan) {
+    res.status(403).json({ error: formatBanMessage(loginBan), banned: true });
+    return;
+  }
+
   // 1. Prefer Supabase PostgreSQL when configured
   if (isSupabaseConfigured()) {
     try {
@@ -3903,6 +3928,12 @@ app.post('/api/auth/clerk-sync', async (req, res) => {
 
   if (!verifiedEmail) {
     res.status(400).json({ error: 'Email pengguna tidak tersedia.' });
+    return;
+  }
+
+  const clerkBan = getActiveUserBan(verifiedEmail);
+  if (clerkBan && !isAdminEmail(verifiedEmail)) {
+    res.status(403).json({ error: formatBanMessage(clerkBan), banned: true });
     return;
   }
 
@@ -4784,6 +4815,903 @@ app.delete('/api/admin/promos/:code', async (req, res) => {
   res.json({ ok: true });
 });
 
+// ============================================================================
+// Admin Security Helpers, User Ban System, API Key Control & Custom Providers
+// ============================================================================
+
+const USER_BANS_FILE = path.resolve(DATA_DIR, 'user-bans.json');
+const CUSTOM_PROVIDERS_FILE = path.resolve(DATA_DIR, 'custom-providers.json');
+
+interface StoredUserBan {
+  email: string;
+  reason: string;
+  bannedUntil: string | null; // null = permanent
+  bannedBy: string;
+  createdAt: string;
+}
+
+interface StoredCustomProvider {
+  id: string;
+  name: string;
+  baseUrl: string;
+  tier: 'paid' | 'free';
+  apiKeyEncrypted: string;
+  apiKeyMask: string;
+  enabled: boolean;
+  modelCount: number;
+  lastSyncedAt: string | null;
+  lastError: string | null;
+  createdAt: string;
+  importedModels: CerraModel[];
+}
+
+function assertSameOriginAdminRequest(req: express.Request, res: express.Response): boolean {
+  const origin = req.header('origin')?.trim();
+  const referer = req.header('referer')?.trim();
+  const candidate = origin || referer;
+  if (!candidate) return true; // Non-browser CLI/server clients without Origin
+  try {
+    const reqUrl = new URL(candidate);
+    const forwardedHost = req.header('x-forwarded-host')?.split(',')[0]?.trim();
+    const hostHeader = (forwardedHost || req.header('host') || '').trim().toLowerCase();
+    if (!hostHeader) return true;
+    const reqHost = reqUrl.host.toLowerCase();
+    const reqHostname = reqUrl.hostname.toLowerCase();
+    const expectedHostname = hostHeader.split(':')[0];
+    if (reqHost === hostHeader || reqHostname === expectedHostname) {
+      return true;
+    }
+  } catch {
+    // Reject malformed origin header below
+  }
+  res.status(403).json({ ok: false, error: 'Permintaan lintas origin ditolak.' });
+  return false;
+}
+
+function deriveProviderEncryptionKey(): Buffer {
+  return crypto.createHash('sha256').update(`cerra-provider-key:${getSessionSecret()}`).digest();
+}
+
+function encryptProviderSecret(plaintext: string): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', deriveProviderEncryptionKey(), iv);
+  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  return `${iv.toString('base64url')}.${authTag.toString('base64url')}.${encrypted.toString('base64url')}`;
+}
+
+function decryptProviderSecret(blob: string): string {
+  const parts = (blob || '').split('.');
+  if (parts.length !== 3) throw new Error('Invalid encrypted secret format.');
+  const iv = Buffer.from(parts[0], 'base64url');
+  const authTag = Buffer.from(parts[1], 'base64url');
+  const ciphertext = Buffer.from(parts[2], 'base64url');
+  const decipher = crypto.createDecipheriv('aes-256-gcm', deriveProviderEncryptionKey(), iv);
+  decipher.setAuthTag(authTag);
+  const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  return decrypted.toString('utf8');
+}
+
+function maskProviderApiKey(raw: string): string {
+  const clean = (raw || '').trim();
+  if (!clean) return '****';
+  if (clean.length <= 8) return `${clean.slice(0, 2)}••••`;
+  return `${clean.slice(0, 4)}••••${clean.slice(-4)}`;
+}
+
+function loadUserBans(): Map<string, StoredUserBan> {
+  const map = new Map<string, StoredUserBan>();
+  try {
+    if (!fs.existsSync(USER_BANS_FILE)) return map;
+    const raw = fs.readFileSync(USER_BANS_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return map;
+    const now = Date.now();
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Partial<StoredUserBan>;
+      const email = typeof rec.email === 'string' ? rec.email.trim().toLowerCase() : '';
+      if (!email) continue;
+      if (rec.bannedUntil) {
+        const ms = Date.parse(rec.bannedUntil);
+        if (!Number.isFinite(ms) || ms <= now) continue;
+      }
+      map.set(email, {
+        email,
+        reason: typeof rec.reason === 'string' ? rec.reason.slice(0, 240) : 'Pelanggaran ketentuan layanan.',
+        bannedUntil: typeof rec.bannedUntil === 'string' ? rec.bannedUntil : null,
+        bannedBy: typeof rec.bannedBy === 'string' ? rec.bannedBy : ADMIN_EMAIL,
+        createdAt: typeof rec.createdAt === 'string' ? rec.createdAt : new Date().toISOString(),
+      });
+    }
+  } catch {
+    // Ignore malformed ban file
+  }
+  return map;
+}
+
+function saveUserBans(map: Map<string, StoredUserBan>): void {
+  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+  const tmp = path.resolve(DATA_DIR, `user-bans.${process.pid}.${Date.now()}.tmp`);
+  if (!tmp.startsWith(DATA_DIR + path.sep)) return;
+  fs.writeFileSync(tmp, JSON.stringify(Array.from(map.values()), null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, USER_BANS_FILE);
+}
+
+const userBansStore: Map<string, StoredUserBan> = loadUserBans();
+
+function getActiveUserBan(email?: string | null): StoredUserBan | null {
+  if (!email) return null;
+  const clean = email.trim().toLowerCase();
+  if (!clean) return null;
+  const rec = userBansStore.get(clean);
+  if (!rec) return null;
+  if (rec.bannedUntil) {
+    const ms = Date.parse(rec.bannedUntil);
+    if (!Number.isFinite(ms) || ms <= Date.now()) {
+      userBansStore.delete(clean);
+      try {
+        saveUserBans(userBansStore);
+      } catch {
+        // Ignore cleanup failure
+      }
+      return null;
+    }
+  }
+  return rec;
+}
+
+function formatBanMessage(ban: StoredUserBan): string {
+  const untilLabel = ban.bannedUntil
+    ? `hingga ${new Date(ban.bannedUntil).toLocaleString('id-ID')}`
+    : 'secara permanen';
+  return `Akun ini diblokir ${untilLabel}. Alasan: ${ban.reason || 'Pelanggaran ketentuan layanan.'}`;
+}
+
+function isPrivateOrReservedIpv4(ip: string): boolean {
+  const parts = ip.split('.').map((n) => Number(n));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+function isPrivateOrReservedIp(rawIp: string): boolean {
+  const ip = rawIp.trim().toLowerCase();
+  const ver = net.isIP(ip);
+  if (ver === 4) return isPrivateOrReservedIpv4(ip);
+  if (ver === 6) {
+    if (ip === '::' || ip === '::1') return true;
+    if (ip.startsWith('::ffff:')) {
+      const mapped = ip.slice(7);
+      if (net.isIP(mapped) === 4) return isPrivateOrReservedIpv4(mapped);
+    }
+    if (ip.startsWith('fe80:') || ip.startsWith('fe9') || ip.startsWith('fea') || ip.startsWith('feb')) {
+      return true;
+    }
+    if (ip.startsWith('fc') || ip.startsWith('fd')) return true;
+    if (ip.startsWith('ff')) return true;
+    return false;
+  }
+  return true;
+}
+
+async function validateProviderBaseUrl(
+  rawInput: string
+): Promise<{ ok: true; normalizedUrl: string } | { ok: false; error: string }> {
+  const trimmed = (rawInput || '').trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Base URL wajib diisi.' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: 'Format Base URL tidak valid.' };
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return { ok: false, error: 'Base URL harus menggunakan https:// atau http://.' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: 'Base URL tidak boleh memuat kredensial di dalam URL.' };
+  }
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    !hostname ||
+    hostname === 'localhost' ||
+    hostname.endsWith('.localhost') ||
+    hostname.endsWith('.local') ||
+    hostname.endsWith('.internal') ||
+    hostname === 'metadata.google.internal' ||
+    hostname === '0.0.0.0'
+  ) {
+    return { ok: false, error: 'Host internal atau lokal tidak diizinkan.' };
+  }
+
+  if (net.isIP(hostname) !== 0) {
+    if (isPrivateOrReservedIp(hostname)) {
+      return { ok: false, error: 'Alamat IP privat atau lokal tidak diizinkan.' };
+    }
+  } else {
+    try {
+      const records = await dns.promises.lookup(hostname, { all: true, verbatim: true });
+      if (!records.length || records.some((r) => isPrivateOrReservedIp(r.address))) {
+        return { ok: false, error: 'Host provider mengarah ke alamat jaringan yang tidak diizinkan.' };
+      }
+    } catch {
+      return { ok: false, error: 'Domain Base URL tidak dapat ditemukan atau dijangkau.' };
+    }
+  }
+
+  const cleanPath = parsed.pathname.replace(/\/+$/, '').replace(/\/models$/i, '').replace(/\/chat\/completions$/i, '');
+  const normalizedUrl = `${parsed.origin}${cleanPath}`.replace(/\/+$/, '');
+  return { ok: true, normalizedUrl };
+}
+
+function loadCustomProviders(): StoredCustomProvider[] {
+  try {
+    if (!fs.existsSync(CUSTOM_PROVIDERS_FILE)) return [];
+    const raw = fs.readFileSync(CUSTOM_PROVIDERS_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is StoredCustomProvider =>
+        Boolean(item) &&
+        typeof item === 'object' &&
+        typeof (item as StoredCustomProvider).id === 'string' &&
+        typeof (item as StoredCustomProvider).baseUrl === 'string' &&
+        typeof (item as StoredCustomProvider).apiKeyEncrypted === 'string'
+    );
+  } catch {
+    return [];
+  }
+}
+
+function saveCustomProviders(items: StoredCustomProvider[]): void {
+  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+  const tmp = path.resolve(DATA_DIR, `custom-providers.${process.pid}.${Date.now()}.tmp`);
+  if (!tmp.startsWith(DATA_DIR + path.sep)) return;
+  fs.writeFileSync(tmp, JSON.stringify(items, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, CUSTOM_PROVIDERS_FILE);
+}
+
+let customProvidersStore: StoredCustomProvider[] = loadCustomProviders();
+
+function getEnabledCustomProviderModels(): CerraModel[] {
+  const out: CerraModel[] = [];
+  for (const prov of customProvidersStore) {
+    if (!prov.enabled || !Array.isArray(prov.importedModels)) continue;
+    for (const m of prov.importedModels) {
+      out.push({
+        ...m,
+        source: 'custom',
+        customProviderId: prov.id,
+        tier: prov.tier,
+        inputPrice: prov.tier === 'free' ? '0' : m.inputPrice || '0',
+        outputPrice: prov.tier === 'free' ? '0' : m.outputPrice || '0',
+        status: getRuntimeMaintenanceUntil(m.id) ? 'maintenance' : 'active',
+        maintenanceUntil: getRuntimeMaintenanceUntil(m.id) ?? null,
+      });
+    }
+  }
+  return out;
+}
+
+function toPublicCustomProvider(prov: StoredCustomProvider) {
+  const capCounts: Record<string, number> = {};
+  for (const m of prov.importedModels || []) {
+    for (const cap of m.capabilities || []) {
+      capCounts[cap] = (capCounts[cap] || 0) + 1;
+    }
+  }
+  return {
+    id: prov.id,
+    name: prov.name,
+    baseUrl: prov.baseUrl,
+    tier: prov.tier,
+    apiKeyMask: prov.apiKeyMask,
+    enabled: prov.enabled,
+    modelCount: prov.modelCount,
+    lastSyncedAt: prov.lastSyncedAt,
+    lastError: prov.lastError,
+    createdAt: prov.createdAt,
+    detectedCapabilities: Object.entries(capCounts)
+      .sort((a, b) => b[1] - a[1])
+      .map(([name, count]) => ({ name, count })),
+    sampleModels: (prov.importedModels || []).slice(0, 12).map((m) => ({
+      id: m.id,
+      name: m.name,
+      tier: prov.tier,
+      capabilities: m.capabilities,
+      contextLength: m.contextLength,
+    })),
+  };
+}
+
+function resolveCustomProviderTarget(providerId?: string): {
+  id: string;
+  name: string;
+  baseUrl: string;
+  apiKey: string;
+  tier: 'paid' | 'free';
+} | null {
+  if (!providerId) return null;
+  const prov = customProvidersStore.find((p) => p.id === providerId && p.enabled);
+  if (!prov) return null;
+  try {
+    const apiKey = decryptProviderSecret(prov.apiKeyEncrypted).trim();
+    if (!apiKey) return null;
+    return {
+      id: prov.id,
+      name: prov.name,
+      baseUrl: prov.baseUrl,
+      apiKey,
+      tier: prov.tier,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function buildCustomModelsEndpoint(baseUrl: string): string {
+  const clean = baseUrl.replace(/\/+$/, '');
+  if (/\/v\d+(beta)?$/i.test(clean)) return `${clean}/models`;
+  return `${clean}/v1/models`;
+}
+
+function buildCustomChatEndpoint(baseUrl: string): string {
+  const clean = baseUrl.replace(/\/+$/, '');
+  if (/\/chat\/completions$/i.test(clean)) return clean;
+  if (/\/v\d+(beta)?$/i.test(clean)) return `${clean}/chat/completions`;
+  return `${clean}/v1/chat/completions`;
+}
+
+function autoDetectCustomModel(
+  rawItem: Record<string, unknown>,
+  prov: StoredCustomProvider
+): CerraModel | null {
+  const rawId = typeof rawItem.id === 'string' ? rawItem.id.trim() : '';
+  if (!rawId) return null;
+
+  const rawName =
+    (typeof rawItem.display_name === 'string' && rawItem.display_name.trim()) ||
+    (typeof rawItem.name === 'string' && rawItem.name.trim()) ||
+    rawId.split('/').pop() ||
+    rawId;
+  const name = cleanDisplayName(rawName) || rawId;
+  const ownedBy =
+    (typeof rawItem.owned_by === 'string' && rawItem.owned_by.trim()) ||
+    (rawId.includes('/') ? rawId.split('/')[0] : prov.name);
+  const group = normalizeGroupSlug(ownedBy, rawId);
+  const lower = `${rawId} ${name} ${typeof rawItem.description === 'string' ? rawItem.description : ''}`.toLowerCase();
+
+  const arch =
+    rawItem.architecture && typeof rawItem.architecture === 'object'
+      ? (rawItem.architecture as Record<string, unknown>)
+      : {};
+  const inputSet = new Set<string>();
+  const outputSet = new Set<string>();
+
+  const archInputs = Array.isArray(arch.input_modalities) ? arch.input_modalities : [];
+  const archOutputs = Array.isArray(arch.output_modalities) ? arch.output_modalities : [];
+  for (const mod of archInputs) {
+    if (typeof mod === 'string' && mod.trim()) inputSet.add(mod.trim().toLowerCase());
+  }
+  for (const mod of archOutputs) {
+    if (typeof mod === 'string' && mod.trim()) outputSet.add(mod.trim().toLowerCase());
+  }
+
+  const modalityStr = [
+    typeof arch.modality === 'string' ? arch.modality : '',
+    typeof rawItem.modality === 'string' ? rawItem.modality : '',
+  ]
+    .join(' ')
+    .toLowerCase();
+
+  if (modalityStr.includes('->')) {
+    const [left, right] = modalityStr.split('->');
+    if (left.includes('text')) inputSet.add('text');
+    if (left.includes('image')) inputSet.add('image');
+    if (left.includes('audio')) inputSet.add('audio');
+    if (left.includes('video')) inputSet.add('video');
+    if (right.includes('text')) outputSet.add('text');
+    if (right.includes('image')) outputSet.add('image');
+    if (right.includes('audio')) outputSet.add('audio');
+    if (right.includes('video')) outputSet.add('video');
+  }
+
+  const hasImageGen =
+    outputSet.has('image') ||
+    /dall-e|imagen|flux|stable-diffusion|sdxl|midjourney|image-gen|sensenova|seedream|ideogram|gpt-image/i.test(lower);
+  const hasTts =
+    /tts|text-to-speech|speech|elevenlabs|fish-audio|kokoro|playht|piper/i.test(lower);
+  const hasAudio =
+    hasTts ||
+    inputSet.has('audio') ||
+    outputSet.has('audio') ||
+    /whisper|audio|transcribe|voice|suno|lyria/i.test(lower);
+  const hasVideo =
+    inputSet.has('video') ||
+    outputSet.has('video') ||
+    /sora|veo|kling|runway|video/i.test(lower);
+  const hasVision =
+    inputSet.has('image') ||
+    hasImageGen ||
+    /vision|\bvl\b|-vl-|gpt-4o|gpt-4\.1|gpt-5|claude-3|claude-4|gemini-|pixtral|llava|internvl|qwen.*vl/i.test(lower);
+
+  const rawCaps = rawItem.capabilities;
+  const rawCapObj =
+    rawCaps && typeof rawCaps === 'object' && !Array.isArray(rawCaps)
+      ? (rawCaps as Record<string, unknown>)
+      : {};
+  const rawCapArr = Array.isArray(rawCaps)
+    ? rawCaps.filter((c): c is string => typeof c === 'string').map((c) => c.toLowerCase())
+    : [];
+
+  const detectReasoning =
+    Boolean(rawCapObj.reasoning) ||
+    rawCapArr.includes('reasoning') ||
+    /\br1\b|\bo1\b|\bo3\b|\bo4\b|reason|think|thinking|deepseek-r|qwq|intellect/i.test(lower);
+  const detectTools =
+    Boolean(rawCapObj.tools) ||
+    Boolean(rawCapObj.function_calling) ||
+    rawCapArr.includes('tools') ||
+    /gpt-4|gpt-5|claude-|gemini-|mistral|llama-3|deepseek|qwen/i.test(lower);
+  const detectWebSearch =
+    Boolean(rawCapObj.web_search) ||
+    rawCapArr.includes('web_search') ||
+    /sonar|perplexity|search/i.test(lower);
+
+  if (inputSet.size === 0) inputSet.add('text');
+  if (hasVision && !hasImageGen) inputSet.add('image');
+  if (hasAudio && !hasTts) inputSet.add('audio');
+  if (outputSet.size === 0) {
+    if (hasImageGen) outputSet.add('image');
+    else if (hasTts) outputSet.add('audio');
+    else if (hasVideo) outputSet.add('video');
+    else outputSet.add('text');
+  }
+
+  const caps = new Set(
+    deriveCapabilities({
+      id: rawId,
+      name,
+      inputModalities: Array.from(inputSet),
+      outputModalities: Array.from(outputSet),
+      vision: hasVision,
+      reasoning: detectReasoning,
+      tools: detectTools,
+      webSearch: detectWebSearch,
+    })
+  );
+  if (hasImageGen) caps.add('image_gen');
+  if (hasTts) {
+    caps.add('tts');
+    caps.add('audio');
+  }
+  if (hasAudio) caps.add('audio');
+  if (hasVideo) caps.add('video');
+
+  const topProv =
+    rawItem.top_provider && typeof rawItem.top_provider === 'object'
+      ? (rawItem.top_provider as Record<string, unknown>)
+      : {};
+  const ctxVal = Number(rawItem.context_length ?? topProv.context_length ?? 0);
+  const maxOutVal = Number(
+    rawItem.max_output_tokens ?? rawItem.max_completion_tokens ?? topProv.max_completion_tokens ?? 0
+  );
+
+  const pricing =
+    rawItem.pricing && typeof rawItem.pricing === 'object'
+      ? (rawItem.pricing as Record<string, unknown>)
+      : {};
+  const upstreamIn = pricing.prompt ?? pricing.input ?? '0';
+  const upstreamOut = pricing.completion ?? pricing.output ?? '0';
+
+  const desc =
+    typeof rawItem.description === 'string' && rawItem.description.trim()
+      ? rawItem.description.trim().slice(0, 320)
+      : `Model ${name} dari provider ${prov.name} (${prov.tier === 'paid' ? 'Berbayar' : 'Gratis'}).`;
+
+  return {
+    id: rawId,
+    name,
+    provider: group || prov.name.toLowerCase().replace(/[^a-z0-9-]+/g, '-'),
+    group: group || 'other',
+    source: 'custom',
+    customProviderId: prov.id,
+    description: desc,
+    contextLength: Number.isFinite(ctxVal) && ctxVal > 0 ? Math.floor(ctxVal) : 128000,
+    maxOutputTokens: Number.isFinite(maxOutVal) && maxOutVal > 0 ? Math.floor(maxOutVal) : null,
+    inputPrice: prov.tier === 'free' ? '0' : String(upstreamIn ?? '0'),
+    outputPrice: prov.tier === 'free' ? '0' : String(upstreamOut ?? '0'),
+    tier: prov.tier,
+    status: 'active',
+    maintenanceUntil: null,
+    inputModalities: Array.from(inputSet),
+    outputModalities: Array.from(outputSet),
+    capabilities: Array.from(caps),
+    created: Number.isFinite(Number(rawItem.created)) ? Number(rawItem.created) : Math.floor(Date.now() / 1000),
+  };
+}
+
+async function syncCustomProviderModels(
+  prov: StoredCustomProvider
+): Promise<{ ok: true; count: number } | { ok: false; error: string }> {
+  const urlCheck = await validateProviderBaseUrl(prov.baseUrl);
+  if (!urlCheck.ok) {
+    prov.lastError = urlCheck.error;
+    return { ok: false, error: urlCheck.error };
+  }
+
+  let apiKey = '';
+  try {
+    apiKey = decryptProviderSecret(prov.apiKeyEncrypted).trim();
+  } catch {
+    prov.lastError = 'Gagal membaca kredensial provider.';
+    return { ok: false, error: prov.lastError };
+  }
+
+  const endpoint = buildCustomModelsEndpoint(urlCheck.normalizedUrl);
+  try {
+    const res = await fetch(endpoint, {
+      method: 'GET',
+      redirect: 'manual',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (res.status >= 300 && res.status < 400) {
+      prov.lastError = 'Endpoint provider mengalihkan URL dan ditolak demi keamanan.';
+      return { ok: false, error: prov.lastError };
+    }
+    if (!res.ok) {
+      prov.lastError = `Provider mengembalikan status HTTP ${res.status}.`;
+      return { ok: false, error: prov.lastError };
+    }
+
+    const payload = (await res.json().catch(() => null)) as
+      | { data?: unknown[]; models?: unknown[] }
+      | unknown[]
+      | null;
+    const rawList = Array.isArray(payload)
+      ? payload
+      : Array.isArray(payload?.data)
+      ? payload.data
+      : Array.isArray(payload?.models)
+      ? payload.models
+      : [];
+
+    const detected: CerraModel[] = [];
+    const seen = new Set<string>();
+    for (const item of rawList) {
+      if (!item || typeof item !== 'object') continue;
+      const model = autoDetectCustomModel(item as Record<string, unknown>, prov);
+      if (!model || seen.has(model.id)) continue;
+      seen.add(model.id);
+      detected.push(model);
+    }
+
+    prov.baseUrl = urlCheck.normalizedUrl;
+    prov.importedModels = detected;
+    prov.modelCount = detected.length;
+    prov.lastSyncedAt = new Date().toISOString();
+    prov.lastError = detected.length === 0 ? 'Tidak ada model yang dikembalikan provider.' : null;
+    cachedAt = 0;
+    return { ok: true, count: detected.length };
+  } catch {
+    prov.lastError = 'Gagal terhubung ke endpoint /models provider.';
+    return { ok: false, error: prov.lastError };
+  }
+}
+
+// POST /api/admin/users/ban — Ban a user with duration & reason
+app.post('/api/admin/users/ban', (req, res) => {
+  const session = requireAdminSession(req, res);
+  if (!session) return;
+  if (!assertSameOriginAdminRequest(req, res)) return;
+
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const reason =
+    typeof req.body?.reason === 'string' && req.body.reason.trim()
+      ? req.body.reason.trim().slice(0, 240)
+      : 'Pelanggaran ketentuan layanan.';
+  const durationHoursRaw = Number(req.body?.durationHours ?? 0);
+
+  if (!isStrictEmail(email)) {
+    res.status(400).json({ ok: false, error: 'Email pengguna tidak valid.' });
+    return;
+  }
+  if (isAdminEmail(email)) {
+    res.status(400).json({ ok: false, error: 'Akun Admin utama tidak dapat diblokir.' });
+    return;
+  }
+  if (!Number.isFinite(durationHoursRaw) || durationHoursRaw < 0 || durationHoursRaw > 87600) {
+    res.status(400).json({ ok: false, error: 'Durasi ban harus 0 (permanen) atau 1–87.600 jam.' });
+    return;
+  }
+
+  const bannedUntil =
+    durationHoursRaw === 0
+      ? null
+      : new Date(Date.now() + Math.round(durationHoursRaw) * 3600 * 1000).toISOString();
+
+  const record: StoredUserBan = {
+    email,
+    reason,
+    bannedUntil,
+    bannedBy: session.email,
+    createdAt: new Date().toISOString(),
+  };
+  userBansStore.set(email, record);
+  try {
+    saveUserBans(userBansStore);
+  } catch {
+    res.status(500).json({ ok: false, error: 'Gagal menyimpan status ban.' });
+    return;
+  }
+
+  res.json({ ok: true, ban: record });
+});
+
+// DELETE /api/admin/users/ban/:email — Unban user
+app.delete('/api/admin/users/ban/:email', (req, res) => {
+  const session = requireAdminSession(req, res);
+  if (!session) return;
+  if (!assertSameOriginAdminRequest(req, res)) return;
+
+  const email = decodeURIComponent(String(req.params?.email || '')).trim().toLowerCase();
+  if (!isStrictEmail(email)) {
+    res.status(400).json({ ok: false, error: 'Email pengguna tidak valid.' });
+    return;
+  }
+  userBansStore.delete(email);
+  try {
+    saveUserBans(userBansStore);
+  } catch {
+    res.status(500).json({ ok: false, error: 'Gagal mencabut status ban.' });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+// POST /api/admin/keys/:id/toggle — Admin enable/disable any API key
+app.post('/api/admin/keys/:id/toggle', (req, res) => {
+  const session = requireAdminSession(req, res);
+  if (!session) return;
+  if (!assertSameOriginAdminRequest(req, res)) return;
+
+  const id = typeof req.params?.id === 'string' ? req.params.id.trim() : '';
+  if (!API_KEY_ID_PATTERN.test(id)) {
+    res.status(400).json({ ok: false, error: 'ID API key tidak valid.' });
+    return;
+  }
+  sweepExpiredApiKeys();
+  const target = apiKeysStore.find((k) => k.id === id);
+  if (!target) {
+    res.status(404).json({ ok: false, error: 'API key tidak ditemukan.' });
+    return;
+  }
+  if (isKeyExpired(target) && target.revoked) {
+    res.status(400).json({ ok: false, error: 'API key kedaluwarsa tidak dapat diaktifkan kembali.' });
+    return;
+  }
+  target.revoked = !target.revoked;
+  try {
+    saveStoredApiKeys(apiKeysStore);
+  } catch {
+    res.status(500).json({ ok: false, error: 'Gagal memperbarui status API key.' });
+    return;
+  }
+  res.json({
+    ok: true,
+    item: {
+      ...toPublicApiKey(target),
+      ownerEmail: target.ownerEmail || null,
+    },
+  });
+});
+
+// DELETE /api/admin/keys/:id — Admin permanently remove an API key
+app.delete('/api/admin/keys/:id', (req, res) => {
+  const session = requireAdminSession(req, res);
+  if (!session) return;
+  if (!assertSameOriginAdminRequest(req, res)) return;
+
+  const id = typeof req.params?.id === 'string' ? req.params.id.trim() : '';
+  if (!API_KEY_ID_PATTERN.test(id)) {
+    res.status(400).json({ ok: false, error: 'ID API key tidak valid.' });
+    return;
+  }
+  const target = apiKeysStore.find((k) => k.id === id);
+  if (!target) {
+    res.status(404).json({ ok: false, error: 'API key tidak ditemukan.' });
+    return;
+  }
+  apiKeysStore = apiKeysStore.filter((k) => k.id !== id);
+  rateLimitBuckets.delete(id);
+  try {
+    saveStoredApiKeys(apiKeysStore);
+  } catch {
+    res.status(500).json({ ok: false, error: 'Gagal menghapus API key.' });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+// GET /api/admin/providers — List custom model providers (masked keys only)
+app.get('/api/admin/providers', (req, res) => {
+  const session = requireAdminSession(req, res);
+  if (!session) return;
+  res.json({
+    ok: true,
+    items: customProvidersStore.map(toPublicCustomProvider),
+  });
+});
+
+// POST /api/admin/providers — Add custom upstream provider & auto-detect models
+app.post('/api/admin/providers', async (req, res) => {
+  const session = requireAdminSession(req, res);
+  if (!session) return;
+  if (!assertSameOriginAdminRequest(req, res)) return;
+
+  const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  const rawBaseUrl = typeof req.body?.baseUrl === 'string' ? req.body.baseUrl.trim() : '';
+  const rawApiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
+  const rawTier = req.body?.tier === 'paid' ? 'paid' : 'free';
+
+  if (rawApiKey.length < 4 || rawApiKey.length > 512) {
+    res.status(400).json({ ok: false, error: 'API Key provider wajib diisi.' });
+    return;
+  }
+
+  const urlCheck = await validateProviderBaseUrl(rawBaseUrl);
+  if (!urlCheck.ok) {
+    res.status(400).json({ ok: false, error: urlCheck.error });
+    return;
+  }
+
+  let defaultName = 'Custom Provider';
+  try {
+    defaultName = new URL(urlCheck.normalizedUrl).hostname.replace(/^www\./, '');
+  } catch {
+    // Keep fallback name
+  }
+  const name = (rawName || defaultName).slice(0, 60);
+
+  const prov: StoredCustomProvider = {
+    id: `prv_${crypto.randomBytes(6).toString('hex')}`,
+    name,
+    baseUrl: urlCheck.normalizedUrl,
+    tier: rawTier,
+    apiKeyEncrypted: encryptProviderSecret(rawApiKey),
+    apiKeyMask: maskProviderApiKey(rawApiKey),
+    enabled: true,
+    modelCount: 0,
+    lastSyncedAt: null,
+    lastError: null,
+    createdAt: new Date().toISOString(),
+    importedModels: [],
+  };
+
+  const syncRes = await syncCustomProviderModels(prov);
+  customProvidersStore = [prov, ...customProvidersStore];
+  try {
+    saveCustomProviders(customProvidersStore);
+  } catch {
+    res.status(500).json({ ok: false, error: 'Gagal menyimpan provider.' });
+    return;
+  }
+  cachedAt = 0;
+  await fetchAllFreeModels().catch(() => []);
+
+  res.status(syncRes.ok ? 201 : 201).json({
+    ok: true,
+    syncOk: syncRes.ok,
+    syncError: syncRes.ok ? null : syncRes.error,
+    provider: toPublicCustomProvider(prov),
+  });
+});
+
+// PATCH /api/admin/providers/:id — Toggle enabled, update tier (Paid/Free) or name
+app.patch('/api/admin/providers/:id', async (req, res) => {
+  const session = requireAdminSession(req, res);
+  if (!session) return;
+  if (!assertSameOriginAdminRequest(req, res)) return;
+
+  const id = typeof req.params?.id === 'string' ? req.params.id.trim() : '';
+  const target = customProvidersStore.find((p) => p.id === id);
+  if (!target) {
+    res.status(404).json({ ok: false, error: 'Provider tidak ditemukan.' });
+    return;
+  }
+
+  if (typeof req.body?.enabled === 'boolean') target.enabled = req.body.enabled;
+  if (req.body?.tier === 'paid' || req.body?.tier === 'free') {
+    target.tier = req.body.tier;
+    target.importedModels = (target.importedModels || []).map((m) => ({
+      ...m,
+      tier: target.tier,
+      inputPrice: target.tier === 'free' ? '0' : m.inputPrice || '0',
+      outputPrice: target.tier === 'free' ? '0' : m.outputPrice || '0',
+    }));
+  }
+  if (typeof req.body?.name === 'string' && req.body.name.trim()) {
+    target.name = req.body.name.trim().slice(0, 60);
+  }
+
+  try {
+    saveCustomProviders(customProvidersStore);
+  } catch {
+    res.status(500).json({ ok: false, error: 'Gagal memperbarui provider.' });
+    return;
+  }
+  cachedAt = 0;
+  await fetchAllFreeModels().catch(() => []);
+  res.json({ ok: true, provider: toPublicCustomProvider(target) });
+});
+
+// POST /api/admin/providers/:id/sync — Re-fetch & auto-detect models
+app.post('/api/admin/providers/:id/sync', async (req, res) => {
+  const session = requireAdminSession(req, res);
+  if (!session) return;
+  if (!assertSameOriginAdminRequest(req, res)) return;
+
+  const id = typeof req.params?.id === 'string' ? req.params.id.trim() : '';
+  const target = customProvidersStore.find((p) => p.id === id);
+  if (!target) {
+    res.status(404).json({ ok: false, error: 'Provider tidak ditemukan.' });
+    return;
+  }
+
+  const syncRes = await syncCustomProviderModels(target);
+  try {
+    saveCustomProviders(customProvidersStore);
+  } catch {
+    res.status(500).json({ ok: false, error: 'Gagal menyimpan hasil sinkronisasi.' });
+    return;
+  }
+  cachedAt = 0;
+  await fetchAllFreeModels().catch(() => []);
+  res.json({
+    ok: syncRes.ok,
+    error: syncRes.ok ? undefined : syncRes.error,
+    provider: toPublicCustomProvider(target),
+  });
+});
+
+// DELETE /api/admin/providers/:id — Remove custom provider and its models
+app.delete('/api/admin/providers/:id', async (req, res) => {
+  const session = requireAdminSession(req, res);
+  if (!session) return;
+  if (!assertSameOriginAdminRequest(req, res)) return;
+
+  const id = typeof req.params?.id === 'string' ? req.params.id.trim() : '';
+  const exists = customProvidersStore.some((p) => p.id === id);
+  if (!exists) {
+    res.status(404).json({ ok: false, error: 'Provider tidak ditemukan.' });
+    return;
+  }
+  customProvidersStore = customProvidersStore.filter((p) => p.id !== id);
+  try {
+    saveCustomProviders(customProvidersStore);
+  } catch {
+    res.status(500).json({ ok: false, error: 'Gagal menghapus provider.' });
+    return;
+  }
+  cachedAt = 0;
+  await fetchAllFreeModels().catch(() => []);
+  res.json({ ok: true });
+});
+
 app.get('/api/admin/overview', async (req, res) => {
   const session = requireAdminSession(req, res);
   if (!session) return;
@@ -4812,6 +5740,9 @@ app.get('/api/admin/overview', async (req, res) => {
     depositsCount: number;
     totalDepositedIdr: number;
     createdAt: string;
+    banned?: boolean;
+    banReason?: string | null;
+    bannedUntil?: string | null;
   }
 
   interface AdminDepositItem {
@@ -5087,6 +6018,19 @@ app.get('/api/admin/overview', async (req, res) => {
   const totalBonusRemaining = usersList.reduce((sum, u) => sum + u.bonusTokensRemaining, 0);
   const activeApiKeysCount = apiKeysStore.filter((k) => !k.revoked && !isKeyExpired(k)).length;
   const activePromoCount = promos.filter((p) => p.status === 'active').length;
+  const enrichedUsers = usersList.slice(0, 300).map((u) => {
+    const ban = getActiveUserBan(u.email);
+    return {
+      ...u,
+      banned: Boolean(ban),
+      banReason: ban?.reason ?? null,
+      bannedUntil: ban?.bannedUntil ?? null,
+    };
+  });
+  const adminApiKeys = apiKeysStore.map((k) => ({
+    ...toPublicApiKey(k),
+    ownerEmail: k.ownerEmail || null,
+  }));
 
   res.json({
     ok: true,
@@ -5104,7 +6048,9 @@ app.get('/api/admin/overview', async (req, res) => {
       activePromoCount,
     },
     realtimeSeries: hourlyBuckets,
-    users: usersList.slice(0, 300),
+    users: enrichedUsers,
+    apiKeys: adminApiKeys,
+    providers: customProvidersStore.map(toPublicCustomProvider),
     recentDeposits: depositsList.slice(0, 40),
     recentUsage: usageList.slice(0, 30),
     topModels: Array.from(topModelsMap.values())
@@ -6282,6 +7228,15 @@ app.post('/api/media/generate-music', async (req, res) => {
 
 app.post('/api/chat', async (req, res) => {
   const walletCtx = await resolveWalletContext(req);
+  const chatBan = getActiveUserBan(walletCtx.email);
+  if (chatBan) {
+    res.status(403).json({
+      code: 403,
+      banned: true,
+      error: formatBanMessage(chatBan),
+    });
+    return;
+  }
   if (
     walletCtx.wallet.balanceIdr <= 0 &&
     walletCtx.wallet.freeTokensRemaining <= 0 &&
@@ -6362,7 +7317,9 @@ app.post('/api/chat', async (req, res) => {
   }
 
   const resolvedSource: ModelSource =
-    cachedMatch?.source === 'yuianai' || requestedSource === 'yuianai'
+    cachedMatch?.source === 'custom'
+      ? 'custom'
+      : cachedMatch?.source === 'yuianai' || requestedSource === 'yuianai'
       ? 'yuianai'
       : cachedMatch?.source === 'xkiro' || requestedSource === 'xkiro'
       ? 'xkiro'
@@ -6638,11 +7595,22 @@ app.post('/api/chat', async (req, res) => {
     promptInput = `Previous conversation context:\n${formattedHistory}\n\nLatest User message:\n${latest.content}${attachmentTextBlock}`;
   }
 
-  // OpenAI-compatible upstream path for OpenRouter, xKiro.com & YuianAI.me models
-  if (resolvedSource === 'openrouter' || resolvedSource === 'xkiro' || resolvedSource === 'yuianai') {
+  // OpenAI-compatible upstream path for OpenRouter, xKiro.com, YuianAI.me & Custom Admin Providers
+  if (
+    resolvedSource === 'openrouter' ||
+    resolvedSource === 'xkiro' ||
+    resolvedSource === 'yuianai' ||
+    resolvedSource === 'custom'
+  ) {
     const isXKiro = resolvedSource === 'xkiro';
     const isYuianai = resolvedSource === 'yuianai';
-    const upstreamKey = isYuianai
+    const isCustom = resolvedSource === 'custom';
+    const customTarget = isCustom
+      ? resolveCustomProviderTarget(cachedMatch?.customProviderId)
+      : null;
+    const upstreamKey = isCustom
+      ? customTarget?.apiKey
+      : isYuianai
       ? process.env.YUIANAI_API_KEY?.trim()
       : isXKiro
       ? process.env.XKIRO_API_KEY?.trim()
@@ -6663,7 +7631,9 @@ app.post('/api/chat', async (req, res) => {
       return;
     }
 
-    const upstreamUrl = isYuianai
+    const upstreamUrl = isCustom && customTarget
+      ? buildCustomChatEndpoint(customTarget.baseUrl)
+      : isYuianai
       ? 'https://yuianai.me/v1/chat/completions'
       : isXKiro
       ? 'https://api.xkiro.com/v1/chat/completions'
@@ -6713,13 +7683,14 @@ app.post('/api/chat', async (req, res) => {
         Authorization: `Bearer ${upstreamKey}`,
         'Content-Type': 'application/json',
       };
-      if (!isXKiro && !isYuianai) {
+      if (!isXKiro && !isYuianai && !isCustom) {
         headers['HTTP-Referer'] = process.env.APP_URL || 'https://cerrapi.web.id';
         headers['X-Title'] = 'Cerra API';
       }
 
       const upRes = await fetch(upstreamUrl, {
         method: 'POST',
+        redirect: isCustom ? 'manual' : 'follow',
         headers,
         body: JSON.stringify({
           model: upstreamModel,
@@ -7499,6 +8470,10 @@ app.post('/api/v1/chat/completions', async (req, res) => {
   }
   const isXKiro = cachedMatch?.source === 'xkiro';
   const isYuianai = cachedMatch?.source === 'yuianai';
+  const isCustom = cachedMatch?.source === 'custom';
+  const customTarget = isCustom
+    ? resolveCustomProviderTarget(cachedMatch?.customProviderId)
+    : null;
   const isGemini = false;
 
   applyGatewayAuthHeaders(res, auth);
@@ -7616,7 +8591,9 @@ app.post('/api/v1/chat/completions', async (req, res) => {
     return;
   }
 
-  const upstreamKey = isYuianai
+  const upstreamKey = isCustom
+    ? customTarget?.apiKey
+    : isYuianai
     ? process.env.YUIANAI_API_KEY?.trim()
     : isXKiro
     ? process.env.XKIRO_API_KEY?.trim()
@@ -7638,7 +8615,9 @@ app.post('/api/v1/chat/completions', async (req, res) => {
   }
 
   try {
-    const upstreamUrl = isYuianai
+    const upstreamUrl = isCustom && customTarget
+      ? buildCustomChatEndpoint(customTarget.baseUrl)
+      : isYuianai
       ? 'https://yuianai.me/v1/chat/completions'
       : isXKiro
       ? 'https://api.xkiro.com/v1/chat/completions'
@@ -7648,13 +8627,14 @@ app.post('/api/v1/chat/completions', async (req, res) => {
       Authorization: `Bearer ${upstreamKey}`,
       'Content-Type': 'application/json',
     };
-    if (!isXKiro && !isYuianai) {
+    if (!isXKiro && !isYuianai && !isCustom) {
       headers['HTTP-Referer'] = process.env.APP_URL || 'https://cerrapi.web.id';
       headers['X-Title'] = 'Cerra API';
     }
 
     const upRes = await fetch(upstreamUrl, {
       method: 'POST',
+      redirect: isCustom ? 'manual' : 'follow',
       headers,
       body: JSON.stringify({
         model: upstreamModel,

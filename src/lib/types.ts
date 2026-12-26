@@ -6,7 +6,7 @@ export type Language = 'id' | 'en';
 
 export type ChatMode = 'fast' | 'balanced' | 'deep';
 
-export type ModelSource = 'openrouter' | 'xkiro' | 'yuianai' | 'gemini';
+export type ModelSource = 'openrouter' | 'xkiro' | 'yuianai' | 'gemini' | 'custom';
 
 export interface CerraModel {
   id: string;
@@ -14,6 +14,7 @@ export interface CerraModel {
   provider: string;
   group?: string;
   source?: ModelSource;
+  customProviderId?: string;
   description: string;
   contextLength: number;
   maxOutputTokens: number | null;

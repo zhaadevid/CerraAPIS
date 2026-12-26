@@ -1,14 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Activity,
   AlertCircle,
+  Ban,
+  Boxes,
   CheckCircle2,
+  ChevronDown,
   Clock,
   Coins,
+  KeyRound,
+  LayoutDashboard,
   LogOut,
+  Menu,
   Pause,
   Play,
   Plus,
+  Power,
   RefreshCw,
   Search,
   Server,
@@ -17,6 +25,7 @@ import {
   Trash2,
   Users,
   Wallet,
+  X,
 } from 'lucide-react';
 import {
   Area,
@@ -85,6 +94,46 @@ interface AdminUserRow {
   depositsCount: number;
   totalDepositedIdr: number;
   createdAt: string;
+  banned?: boolean;
+  banReason?: string | null;
+  bannedUntil?: string | null;
+}
+
+interface AdminApiKeyRow {
+  id: string;
+  name: string;
+  prefix: string;
+  last4: string;
+  ownerEmail: string | null;
+  rateLimitPerMin: number | null;
+  expiresAt: string | null;
+  createdAt: string;
+  lastUsedAt: string | null;
+  requestCount: number;
+  revoked: boolean;
+  expired: boolean;
+  status: 'active' | 'expired' | 'revoked';
+}
+
+interface AdminProviderRow {
+  id: string;
+  name: string;
+  baseUrl: string;
+  tier: 'paid' | 'free';
+  apiKeyMask: string;
+  enabled: boolean;
+  modelCount: number;
+  lastSyncedAt: string | null;
+  lastError: string | null;
+  createdAt: string;
+  detectedCapabilities: Array<{ name: string; count: number }>;
+  sampleModels: Array<{
+    id: string;
+    name: string;
+    tier: 'paid' | 'free';
+    capabilities: string[];
+    contextLength: number;
+  }>;
 }
 
 interface AdminDepositRow {
@@ -132,6 +181,8 @@ interface AdminOverviewResponse {
   kpis: AdminKpis;
   realtimeSeries: RealtimePoint[];
   users: AdminUserRow[];
+  apiKeys?: AdminApiKeyRow[];
+  providers?: AdminProviderRow[];
   recentDeposits: AdminDepositRow[];
   recentUsage: AdminUsageRow[];
   topModels: Array<{
@@ -155,9 +206,21 @@ interface AdminOverviewResponse {
   };
 }
 
-type AdminSection = 'monitor' | 'users' | 'promos';
+type AdminSection = 'overview' | 'users' | 'promos' | 'models';
 
-const DURATION_PRESETS = [
+const SIDEBAR_ITEMS: Array<{
+  key: AdminSection;
+  label: string;
+  hint: string;
+  icon: typeof LayoutDashboard;
+}> = [
+  { key: 'overview', label: 'Overview', hint: 'Pantau sistem', icon: LayoutDashboard },
+  { key: 'users', label: 'Daftar Pengguna', hint: 'Kelola & ban', icon: Users },
+  { key: 'promos', label: 'Code Promo', hint: 'Diskon & durasi', icon: Tag },
+  { key: 'models', label: 'Models', hint: 'Provider AI', icon: Boxes },
+];
+
+const PROMO_DURATION_OPTIONS = [
   { label: '1 Jam', hours: 1 },
   { label: '6 Jam', hours: 6 },
   { label: '12 Jam', hours: 12 },
@@ -168,6 +231,30 @@ const DURATION_PRESETS = [
   { label: 'Tanpa Batas', hours: 0 },
   { label: 'Custom Jam', hours: -1 },
 ];
+
+const BAN_DURATION_OPTIONS = [
+  { label: '1 Jam', hours: 1 },
+  { label: '6 Jam', hours: 6 },
+  { label: '24 Jam', hours: 24 },
+  { label: '3 Hari', hours: 72 },
+  { label: '7 Hari', hours: 168 },
+  { label: '30 Hari', hours: 720 },
+  { label: 'Permanen', hours: 0 },
+  { label: 'Custom Jam', hours: -1 },
+];
+
+const CAP_LABELS: Record<string, string> = {
+  chat: 'Chat',
+  vision: 'Vision',
+  reasoning: 'Reasoning',
+  code: 'Code',
+  tools: 'Tools',
+  web_search: 'Search',
+  audio: 'Audio',
+  tts: 'TTS',
+  image_gen: 'Image',
+  video: 'Video',
+};
 
 const GoogleIcon = (props: React.SVGProps<SVGSVGElement>) => (
   <svg viewBox="0 0 24 24" width="1em" height="1em" {...props}>
@@ -190,25 +277,23 @@ const GoogleIcon = (props: React.SVGProps<SVGSVGElement>) => (
   </svg>
 );
 
-function formatPromoExpiry(expiresAt: string | null): string {
-  if (!expiresAt) return 'Tanpa batas';
+function formatExpiry(expiresAt: string | null | undefined, infiniteLabel = 'Tanpa batas'): string {
+  if (!expiresAt) return infiniteLabel;
   const ms = Date.parse(expiresAt);
   if (!Number.isFinite(ms)) return '-';
   const diff = ms - Date.now();
-  if (diff <= 0) return 'Kedaluwarsa';
+  if (diff <= 0) return 'Berakhir';
   const mins = Math.ceil(diff / 60_000);
-  if (mins < 60) return `${mins} mnt lagi`;
+  if (mins < 60) return `${mins} mnt`;
   const hrs = Math.floor(mins / 60);
-  if (hrs < 48) return `${hrs} jam lagi`;
-  const days = Math.floor(hrs / 24);
-  return `${days} hari lagi`;
+  if (hrs < 48) return `${hrs} jam`;
+  return `${Math.floor(hrs / 24)} hari`;
 }
 
 function formatUptime(sec: number): string {
   const h = Math.floor(sec / 3600);
   const m = Math.floor((sec % 3600) / 60);
-  if (h > 0) return `${h}j ${m}m`;
-  return `${m}m`;
+  return h > 0 ? `${h}j ${m}m` : `${m}m`;
 }
 
 function ClerkAdminAuthGate({
@@ -381,9 +466,7 @@ function AdminLoginShell({
         <h1 className="mt-7 text-2xl font-bold tracking-tight text-[#0D1F18]">
           Masuk Admin Portal
         </h1>
-        <p className="mt-1.5 text-sm text-[#52605A]">
-          Khusus akun Google terotorisasi.
-        </p>
+        <p className="mt-1.5 text-sm text-[#52605A]">Khusus akun Google terotorisasi.</p>
 
         {!clerkConfigured && (
           <div className="mt-5 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
@@ -428,11 +511,7 @@ function AdminLoginShell({
   );
 }
 
-function ClerkSignOutBridge({
-  onDone,
-}: {
-  onDone: () => void;
-}) {
+function ClerkSignOutBridge({ onDone }: { onDone: () => void }) {
   const { signOut } = useClerk();
   useEffect(() => {
     void signOut().catch(() => {}).finally(onDone);
@@ -449,80 +528,99 @@ export function AdminDashboardView() {
   } | null>(null);
   const [signingOutClerk, setSigningOutClerk] = useState(false);
 
-  const [section, setSection] = useState<AdminSection>('monitor');
+  const [section, setSection] = useState<AdminSection>('overview');
+  const [sidebarOpen, setSidebarOpen] = useState(false);
   const [overview, setOverview] = useState<AdminOverviewResponse | null>(null);
-  const [loadingOverview, setLoadingOverview] = useState(false);
-  const [overviewError, setOverviewError] = useState('');
-  const [autoRefresh, setAutoRefresh] = useState(true);
-  const [userQuery, setUserQuery] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [autoLive, setAutoLive] = useState(true);
+  const [toast, setToast] = useState<{ kind: 'ok' | 'err'; msg: string } | null>(null);
 
-  // Promo Creator State
+  // Users search & Ban modal state
+  const [userSearch, setUserSearch] = useState('');
+  const [banTarget, setBanTarget] = useState<AdminUserRow | null>(null);
+  const [banDurationHours, setBanDurationHours] = useState<number>(24);
+  const [banCustomHours, setBanCustomHours] = useState<string>('48');
+  const [banReason, setBanReason] = useState<string>('');
+  const [banBusy, setBanBusy] = useState(false);
+
+  // API keys busy state
+  const [keyBusyId, setKeyBusyId] = useState<string | null>(null);
+
+  // Promo form state
   const [promoCode, setPromoCode] = useState('');
   const [promoType, setPromoType] = useState<'percent' | 'fixed'>('percent');
   const [promoValue, setPromoValue] = useState('20');
-  const [promoDurationHours, setPromoDurationHours] = useState<number>(24);
-  const [customHours, setCustomHours] = useState('48');
   const [promoMinAmount, setPromoMinAmount] = useState('10000');
   const [promoMaxDiscount, setPromoMaxDiscount] = useState('');
   const [promoMaxUses, setPromoMaxUses] = useState('');
+  const [promoDurationHours, setPromoDurationHours] = useState<number>(24);
+  const [promoCustomHours, setPromoCustomHours] = useState('48');
   const [promoLabel, setPromoLabel] = useState('');
   const [promoSubmitting, setPromoSubmitting] = useState(false);
-  const [promoFeedback, setPromoFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
-  useEffect(() => {
-    const prev = document.title;
-    document.title = 'Cerra Admin — /role/admin';
-    return () => {
-      document.title = prev;
-    };
+  // Custom Provider (Models) form state
+  const [provName, setProvName] = useState('');
+  const [provBaseUrl, setProvBaseUrl] = useState('');
+  const [provApiKey, setProvApiKey] = useState('');
+  const [provTier, setProvTier] = useState<'free' | 'paid'>('free');
+  const [provSubmitting, setProvSubmitting] = useState(false);
+  const [provBusyId, setProvBusyId] = useState<string | null>(null);
+  const [expandedProvId, setExpandedProvId] = useState<string | null>(null);
+
+  const showToast = useCallback((kind: 'ok' | 'err', msg: string) => {
+    setToast({ kind, msg });
+    window.setTimeout(() => {
+      setToast((prev) => (prev?.msg === msg ? null : prev));
+    }, 3600);
   }, []);
 
+  // Verify existing admin cookie on mount
   useEffect(() => {
     let active = true;
-    fetch('/api/admin/me', { credentials: 'include' })
-      .then(async (res) => {
-        if (!res.ok) return null;
-        return (await res.json()) as {
-          ok?: boolean;
-          admin?: boolean;
+    void (async () => {
+      try {
+        const res = await fetch('/api/admin/auth/session', { credentials: 'include' });
+        const json = (await res.json().catch(() => ({}))) as {
+          authenticated?: boolean;
           user?: { email: string; name?: string; avatarUrl?: string | null };
         };
-      })
-      .then((json) => {
-        if (!active) return;
-        if (json?.ok && json.admin && json.user?.email.toLowerCase() === ADMIN_ALLOWED_EMAIL) {
+        if (active && json.authenticated && json.user?.email.toLowerCase() === ADMIN_ALLOWED_EMAIL) {
           setAdminUser(json.user);
         }
-      })
-      .catch(() => {})
-      .finally(() => {
+      } catch {
+        // Keep unauthenticated
+      } finally {
         if (active) setAuthChecking(false);
-      });
+      }
+    })();
     return () => {
       active = false;
     };
   }, []);
 
+  useEffect(() => {
+    if (!banTarget) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') setBanTarget(null);
+    }
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [banTarget]);
+
   const fetchOverview = useCallback(async (silent = false) => {
-    if (!silent) setLoadingOverview(true);
+    if (!silent) setLoading(true);
     try {
       const res = await fetch('/api/admin/overview', { credentials: 'include' });
-      const json = (await res.json().catch(() => null)) as AdminOverviewResponse | { error?: string } | null;
       if (res.status === 401 || res.status === 403) {
         setAdminUser(null);
-        setOverview(null);
         return;
       }
-      if (!res.ok || !json || !('kpis' in json)) {
-        setOverviewError((json as { error?: string } | null)?.error || 'Gagal memuat metrik admin.');
-        return;
-      }
-      setOverview(json);
-      setOverviewError('');
+      const json = (await res.json().catch(() => null)) as AdminOverviewResponse | null;
+      if (json?.ok) setOverview(json);
     } catch {
-      setOverviewError('Koneksi ke server terputus.');
+      // Retain previous snapshot during transient glitches
     } finally {
-      if (!silent) setLoadingOverview(false);
+      if (!silent) setLoading(false);
     }
   }, []);
 
@@ -532,46 +630,131 @@ export function AdminDashboardView() {
   }, [adminUser, fetchOverview]);
 
   useEffect(() => {
-    if (!adminUser || !autoRefresh) return;
+    if (!adminUser || !autoLive) return;
     const id = window.setInterval(() => {
       void fetchOverview(true);
     }, 5000);
     return () => window.clearInterval(id);
-  }, [adminUser, autoRefresh, fetchOverview]);
-
-  const filteredUsers = useMemo(() => {
-    if (!overview) return [];
-    const q = userQuery.trim().toLowerCase();
-    if (!q) return overview.users;
-    return overview.users.filter(
-      (u) =>
-        u.email.toLowerCase().includes(q) ||
-        u.name.toLowerCase().includes(q) ||
-        (u.telegramUsername || '').toLowerCase().includes(q)
-    );
-  }, [overview, userQuery]);
+  }, [adminUser, autoLive, fetchOverview]);
 
   async function handleLogout() {
-    await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
-    sessionStorage.removeItem('cerra_admin_sso_pending');
+    try {
+      await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' });
+    } catch {
+      // Ignore error
+    }
     if (CLERK_ENABLED) {
       setSigningOutClerk(true);
+    } else {
+      setAdminUser(null);
     }
-    setAdminUser(null);
-    setOverview(null);
+  }
+
+  async function handleToggleApiKey(key: AdminApiKeyRow) {
+    setKeyBusyId(key.id);
+    try {
+      const res = await fetch(`/api/admin/keys/${encodeURIComponent(key.id)}/toggle`, {
+        method: 'POST',
+        credentials: 'include',
+      });
+      const json = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!res.ok || !json.ok) {
+        showToast('err', json.error || 'Gagal mengubah status API key.');
+        return;
+      }
+      showToast('ok', key.revoked ? 'API key diaktifkan.' : 'API key dinonaktifkan.');
+      void fetchOverview(true);
+    } catch {
+      showToast('err', 'Gagal terhubung ke server.');
+    } finally {
+      setKeyBusyId(null);
+    }
+  }
+
+  async function handleDeleteApiKey(key: AdminApiKeyRow) {
+    setKeyBusyId(key.id);
+    try {
+      const res = await fetch(`/api/admin/keys/${encodeURIComponent(key.id)}`, {
+        method: 'DELETE',
+        credentials: 'include',
+      });
+      const json = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!res.ok || !json.ok) {
+        showToast('err', json.error || 'Gagal menghapus API key.');
+        return;
+      }
+      showToast('ok', 'API key dihapus.');
+      void fetchOverview(true);
+    } catch {
+      showToast('err', 'Gagal terhubung ke server.');
+    } finally {
+      setKeyBusyId(null);
+    }
+  }
+
+  async function handleBanSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (!banTarget) return;
+    const hours =
+      banDurationHours === -1 ? Math.max(1, Math.round(Number(banCustomHours) || 0)) : banDurationHours;
+    setBanBusy(true);
+    try {
+      const res = await fetch('/api/admin/users/ban', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: banTarget.email,
+          durationHours: hours,
+          reason: banReason.trim() || 'Pelanggaran ketentuan layanan.',
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!res.ok || !json.ok) {
+        showToast('err', json.error || 'Gagal memblokir pengguna.');
+        return;
+      }
+      showToast('ok', `${banTarget.email} diblokir.`);
+      setBanTarget(null);
+      setBanReason('');
+      void fetchOverview(true);
+    } catch {
+      showToast('err', 'Gagal terhubung ke server.');
+    } finally {
+      setBanBusy(false);
+    }
+  }
+
+  async function handleUnbanUser(email: string) {
+    setBanBusy(true);
+    try {
+      const res = await fetch(`/api/admin/users/ban/${encodeURIComponent(email)}`, {
+        method: 'DELETE',
+        credentials: 'include',
+      });
+      const json = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!res.ok || !json.ok) {
+        showToast('err', json.error || 'Gagal membuka blokir.');
+        return;
+      }
+      showToast('ok', `Blokir ${email} dibuka.`);
+      void fetchOverview(true);
+    } catch {
+      showToast('err', 'Gagal terhubung ke server.');
+    } finally {
+      setBanBusy(false);
+    }
   }
 
   async function handleCreatePromo(e: FormEvent) {
     e.preventDefault();
-    setPromoFeedback(null);
-    const cleanCode = promoCode.trim().toUpperCase();
-    if (!cleanCode) {
-      setPromoFeedback({ ok: false, text: 'Masukkan kode promo.' });
+    const cleanCode = promoCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+    if (cleanCode.length < 3) {
+      showToast('err', 'Kode promo minimal 3 karakter.');
       return;
     }
-
     const effectiveHours =
-      promoDurationHours === -1 ? Math.max(1, Number(customHours) || 1) : promoDurationHours;
+      promoDurationHours === -1 ? Math.max(1, Number(promoCustomHours) || 0) : promoDurationHours;
 
     setPromoSubmitting(true);
     try {
@@ -583,706 +766,1401 @@ export function AdminDashboardView() {
           code: cleanCode,
           type: promoType,
           value: Number(promoValue),
-          minAmount: Number(promoMinAmount) || 10000,
-          maxDiscount: promoMaxDiscount ? Number(promoMaxDiscount) : null,
-          maxUses: promoMaxUses ? Number(promoMaxUses) : null,
+          minAmount: Number(promoMinAmount) || 0,
+          maxDiscount: promoMaxDiscount.trim() ? Number(promoMaxDiscount) : null,
+          maxUses: promoMaxUses.trim() ? Number(promoMaxUses) : null,
           durationHours: effectiveHours,
-          label: promoLabel.trim(),
-          active: true,
+          label: promoLabel.trim() || undefined,
         }),
       });
       const json = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
       if (!res.ok || !json.ok) {
-        setPromoFeedback({ ok: false, text: json.error || 'Gagal membuat promo.' });
+        showToast('err', json.error || 'Gagal membuat kode promo.');
         return;
       }
-      setPromoFeedback({ ok: true, text: `Kode ${cleanCode} aktif.` });
+      showToast('ok', `Promo ${cleanCode} dibuat.`);
       setPromoCode('');
       setPromoLabel('');
       setPromoMaxDiscount('');
       setPromoMaxUses('');
-      await fetchOverview(true);
+      void fetchOverview(true);
     } catch {
-      setPromoFeedback({ ok: false, text: 'Gagal menghubungi server.' });
+      showToast('err', 'Gagal terhubung ke server.');
     } finally {
       setPromoSubmitting(false);
     }
   }
 
   async function handleTogglePromo(code: string, active: boolean) {
-    await fetch(`/api/admin/promos/${encodeURIComponent(code)}`, {
-      method: 'PATCH',
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ active: !active }),
-    }).catch(() => {});
-    await fetchOverview(true);
+    try {
+      const res = await fetch(`/api/admin/promos/${encodeURIComponent(code)}`, {
+        method: 'PATCH',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ active: !active }),
+      });
+      const json = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!res.ok || !json.ok) {
+        showToast('err', json.error || 'Gagal memperbarui promo.');
+        return;
+      }
+      showToast('ok', `${code} ${!active ? 'diaktifkan' : 'dinonaktifkan'}.`);
+      void fetchOverview(true);
+    } catch {
+      showToast('err', 'Gagal memperbarui promo.');
+    }
   }
 
   async function handleDeletePromo(code: string) {
-    await fetch(`/api/admin/promos/${encodeURIComponent(code)}`, {
-      method: 'DELETE',
-      credentials: 'include',
-    }).catch(() => {});
-    await fetchOverview(true);
+    try {
+      const res = await fetch(`/api/admin/promos/${encodeURIComponent(code)}`, {
+        method: 'DELETE',
+        credentials: 'include',
+      });
+      const json = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!res.ok || !json.ok) {
+        showToast('err', json.error || 'Gagal menghapus promo.');
+        return;
+      }
+      showToast('ok', `Promo ${code} dihapus.`);
+      void fetchOverview(true);
+    } catch {
+      showToast('err', 'Gagal menghapus promo.');
+    }
   }
+
+  async function handleAddProvider(e: FormEvent) {
+    e.preventDefault();
+    if (!provBaseUrl.trim() || !provApiKey.trim()) {
+      showToast('err', 'Base URL dan API Key wajib diisi.');
+      return;
+    }
+    setProvSubmitting(true);
+    try {
+      const res = await fetch('/api/admin/providers', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: provName.trim(),
+          baseUrl: provBaseUrl.trim(),
+          apiKey: provApiKey.trim(),
+          tier: provTier,
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        syncOk?: boolean;
+        syncError?: string | null;
+        error?: string;
+        provider?: AdminProviderRow;
+      };
+      if (!res.ok || !json.ok) {
+        showToast('err', json.error || 'Gagal menambahkan provider.');
+        return;
+      }
+      if (json.syncOk) {
+        showToast('ok', `${json.provider?.modelCount ?? 0} model (${provTier.toUpperCase()}) diimpor.`);
+      } else {
+        showToast('err', json.syncError || 'Provider tersimpan, tetapi sinkronisasi model gagal.');
+      }
+      setProvName('');
+      setProvBaseUrl('');
+      setProvApiKey('');
+      void fetchOverview(true);
+    } catch {
+      showToast('err', 'Gagal terhubung ke server.');
+    } finally {
+      setProvSubmitting(false);
+    }
+  }
+
+  async function handleSyncProvider(prov: AdminProviderRow) {
+    setProvBusyId(prov.id);
+    try {
+      const res = await fetch(`/api/admin/providers/${encodeURIComponent(prov.id)}/sync`, {
+        method: 'POST',
+        credentials: 'include',
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        provider?: AdminProviderRow;
+      };
+      if (!json.ok) {
+        showToast('err', json.error || 'Sinkronisasi gagal.');
+      } else {
+        showToast('ok', `${json.provider?.modelCount ?? 0} model disinkronkan.`);
+      }
+      void fetchOverview(true);
+    } catch {
+      showToast('err', 'Gagal menyinkronkan provider.');
+    } finally {
+      setProvBusyId(null);
+    }
+  }
+
+  async function handlePatchProvider(
+    prov: AdminProviderRow,
+    patch: { enabled?: boolean; tier?: 'paid' | 'free' }
+  ) {
+    setProvBusyId(prov.id);
+    try {
+      const res = await fetch(`/api/admin/providers/${encodeURIComponent(prov.id)}`, {
+        method: 'PATCH',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      const json = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!res.ok || !json.ok) {
+        showToast('err', json.error || 'Gagal memperbarui provider.');
+        return;
+      }
+      showToast('ok', 'Provider diperbarui.');
+      void fetchOverview(true);
+    } catch {
+      showToast('err', 'Gagal memperbarui provider.');
+    } finally {
+      setProvBusyId(null);
+    }
+  }
+
+  async function handleDeleteProvider(prov: AdminProviderRow) {
+    setProvBusyId(prov.id);
+    try {
+      const res = await fetch(`/api/admin/providers/${encodeURIComponent(prov.id)}`, {
+        method: 'DELETE',
+        credentials: 'include',
+      });
+      const json = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!res.ok || !json.ok) {
+        showToast('err', json.error || 'Gagal menghapus provider.');
+        return;
+      }
+      showToast('ok', `Provider ${prov.name} dihapus.`);
+      void fetchOverview(true);
+    } catch {
+      showToast('err', 'Gagal menghapus provider.');
+    } finally {
+      setProvBusyId(null);
+    }
+  }
+
+  const filteredUsers = useMemo(() => {
+    const list = overview?.users || [];
+    const q = userSearch.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter(
+      (u) =>
+        u.email.toLowerCase().includes(q) ||
+        u.name.toLowerCase().includes(q) ||
+        (u.telegramUsername || '').toLowerCase().includes(q)
+    );
+  }, [overview?.users, userSearch]);
+
+  const activeNav = SIDEBAR_ITEMS.find((i) => i.key === section) ?? SIDEBAR_ITEMS[0];
 
   if (authChecking) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#F7F7FF] text-[#0D1F18]">
-        <div className="h-7 w-7 animate-spin rounded-full border-2 border-[#064734]/20 border-t-[#064734]" />
+      <div className="flex min-h-screen items-center justify-center bg-[#F7F7FF] text-[#064734]">
+        <div className="h-8 w-8 animate-spin rounded-full border-2 border-[#064734]/20 border-t-[#064734]" />
       </div>
     );
   }
 
-  if (!adminUser) {
+  if (signingOutClerk) {
     return (
-      <>
-        {signingOutClerk && CLERK_ENABLED && (
-          <ClerkSignOutBridge onDone={() => setSigningOutClerk(false)} />
-        )}
-        {CLERK_ENABLED ? (
-          <ClerkAdminAuthGate onAuthorized={(u) => setAdminUser(u)} />
-        ) : (
-          <AdminLoginShell
-            loading={false}
-            error=""
-            clerkConfigured={false}
-            onGoogleLogin={() => {}}
-          />
-        )}
-      </>
+      <ClerkSignOutBridge
+        onDone={() => {
+          setSigningOutClerk(false);
+          setAdminUser(null);
+        }}
+      />
+    );
+  }
+
+  if (!adminUser) {
+    if (CLERK_ENABLED) {
+      return <ClerkAdminAuthGate onAuthorized={(u) => setAdminUser(u)} />;
+    }
+    return (
+      <AdminLoginShell
+        loading={false}
+        error=""
+        clerkConfigured={false}
+        onGoogleLogin={() => {}}
+      />
     );
   }
 
   const kpis = overview?.kpis;
   const health = overview?.systemHealth;
+  const apiKeys = overview?.apiKeys || [];
+  const providers = overview?.providers || [];
+
+  const sidebarContent = (
+    <div className="flex h-full flex-col">
+      <div className="flex items-center justify-between border-b border-[#ECEEF3] px-5 py-5">
+        <div className="flex items-center gap-3">
+          <span className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-black">
+            <img src={CERRA_LOGO_URL} alt="Cerra API" className="h-full w-full object-cover" />
+          </span>
+          <div className="min-w-0">
+            <p className="truncate text-sm font-bold text-[#064734]">Cerra Admin</p>
+            <p className="font-mono text-[11px] text-[#52605A]">/role/admin</p>
+          </div>
+        </div>
+        <button
+          type="button"
+          aria-label="Tutup menu"
+          onClick={() => setSidebarOpen(false)}
+          className="flex h-8 w-8 items-center justify-center rounded-full text-[#52605A] hover:bg-[#F7F7FF] lg:hidden"
+        >
+          <X className="h-4 w-4" />
+        </button>
+      </div>
+
+      <nav className="flex-1 space-y-1.5 px-3 py-5">
+        {SIDEBAR_ITEMS.map((item) => {
+          const Icon = item.icon;
+          const active = section === item.key;
+          return (
+            <button
+              key={item.key}
+              type="button"
+              onClick={() => {
+                setSection(item.key);
+                setSidebarOpen(false);
+              }}
+              className={`flex w-full items-center gap-3 rounded-2xl px-3.5 py-3 text-left transition-all ${
+                active
+                  ? 'bg-[#064734] text-white shadow-sm'
+                  : 'text-[#0D1F18] hover:bg-[#E6F0EC]/70'
+              }`}
+            >
+              <span
+                className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
+                  active ? 'bg-white/15 text-white' : 'bg-[#F7F7FF] text-[#064734]'
+                }`}
+              >
+                <Icon className="h-4 w-4" />
+              </span>
+              <span className="min-w-0">
+                <span className="block truncate text-sm font-semibold">{item.label}</span>
+                <span
+                  className={`block truncate text-[11px] ${
+                    active ? 'text-white/75' : 'text-[#52605A]'
+                  }`}
+                >
+                  {item.hint}
+                </span>
+              </span>
+            </button>
+          );
+        })}
+      </nav>
+
+      <div className="space-y-2.5 border-t border-[#ECEEF3] p-4">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setAutoLive((v) => !v)}
+            className={`inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-full border text-xs font-medium transition-colors ${
+              autoLive
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                : 'border-[#E2E4EC] bg-white text-[#52605A]'
+            }`}
+          >
+            {autoLive ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+            <span>{autoLive ? 'Live 5s' : 'Dijeda'}</span>
+          </button>
+          <button
+            type="button"
+            aria-label="Muat ulang"
+            onClick={() => void fetchOverview(false)}
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[#E2E4EC] bg-white text-[#0D1F18] hover:border-[#064734]/40"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+          </button>
+        </div>
+
+        <div className="rounded-2xl bg-[#F7F7FF] px-3 py-2.5">
+          <p className="truncate text-xs font-semibold text-[#0D1F18]">
+            {adminUser.name || 'Admin'}
+          </p>
+          <p className="truncate text-[11px] text-[#52605A]">{adminUser.email}</p>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => void handleLogout()}
+          className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-full border border-[#E2E4EC] bg-white text-xs font-semibold text-[#0D1F18] transition-colors hover:border-red-200 hover:bg-red-50 hover:text-red-700"
+        >
+          <LogOut className="h-3.5 w-3.5" />
+          <span>Keluar</span>
+        </button>
+      </div>
+    </div>
+  );
 
   return (
     <div className="min-h-screen bg-[#F7F7FF] text-[#0D1F18]">
-      {/* Header */}
-      <header className="sticky top-0 z-30 border-b border-[#E2E4EC] bg-white/95 backdrop-blur-md">
-        <div className="mx-auto flex h-16 max-w-7xl items-center justify-between gap-4 px-4 sm:px-6 lg:px-8">
-          <div className="flex items-center gap-3">
-            <span className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-black">
-              <img src={CERRA_LOGO_URL} alt="Cerra Admin" className="h-full w-full object-cover" />
-            </span>
+      {/* Mobile-only minimal header */}
+      <div className="sticky top-0 z-30 flex items-center justify-between border-b border-[#E2E4EC] bg-white/95 px-4 py-3 backdrop-blur-md lg:hidden">
+        <button
+          type="button"
+          aria-label="Buka menu"
+          onClick={() => setSidebarOpen(true)}
+          className="flex h-9 w-9 items-center justify-center rounded-xl border border-[#E2E4EC] bg-white text-[#0D1F18]"
+        >
+          <Menu className="h-4 w-4" />
+        </button>
+        <p className="text-sm font-bold text-[#064734]">{activeNav.label}</p>
+        <span className="h-9 w-9" />
+      </div>
+
+      {/* Mobile slide-over drawer */}
+      {sidebarOpen && (
+        <div
+          className="fixed inset-0 z-40 bg-[#0D1F18]/45 backdrop-blur-xs lg:hidden"
+          onClick={() => setSidebarOpen(false)}
+        >
+          <aside
+            className="h-full w-72 max-w-[82vw] border-r border-[#E2E4EC] bg-white shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {sidebarContent}
+          </aside>
+        </div>
+      )}
+
+      {/* Desktop persistent sidebar */}
+      <aside className="fixed inset-y-0 left-0 z-20 hidden w-64 border-r border-[#E2E4EC] bg-white lg:block">
+        {sidebarContent}
+      </aside>
+
+      {/* Main Content */}
+      <main className="lg:pl-64">
+        <div className="mx-auto max-w-6xl space-y-6 px-4 py-6 sm:px-8 sm:py-8">
+          <div className="flex flex-wrap items-end justify-between gap-3">
             <div>
-              <p className="text-sm font-bold text-[#064734]">Cerra Admin</p>
-              <p className="font-mono text-[10px] text-[#52605A]">/role/admin</p>
+              <h1 className="text-2xl font-bold tracking-tight text-[#0D1F18]">{activeNav.label}</h1>
+              <p className="mt-0.5 text-xs text-[#52605A]">
+                {section === 'overview' && 'Pantau metrik, trafik, dan kontrol API keys.'}
+                {section === 'users' && 'Daftar seluruh akun terdaftar dan kontrol blokir.'}
+                {section === 'promos' && 'Buat dan atur masa berlaku kode promo.'}
+                {section === 'models' && 'Tambah provider AI Paid / Free dengan deteksi fitur otomatis.'}
+              </p>
             </div>
+            {overview?.timestamp && (
+              <p className="font-mono text-[11px] text-[#52605A]">
+                Update {new Date(overview.timestamp).toLocaleTimeString('id-ID')}
+              </p>
+            )}
           </div>
 
-          <nav className="flex items-center gap-1 rounded-full border border-[#E2E4EC] bg-[#F7F7FF] p-1">
-            {(
-              [
-                ['monitor', 'Pemantauan', Activity],
-                ['users', 'Users', Users],
-                ['promos', 'Kode Promo', Tag],
-              ] as const
-            ).map(([key, label, Icon]) => {
-              const active = section === key;
-              return (
-                <button
-                  key={key}
-                  type="button"
-                  onClick={() => setSection(key)}
-                  className={`inline-flex h-8 items-center gap-1.5 rounded-full px-3.5 text-xs font-semibold transition-colors ${
-                    active
-                      ? 'bg-[#064734] text-white'
-                      : 'text-[#52605A] hover:text-[#064734]'
-                  }`}
-                >
-                  <Icon className="h-3.5 w-3.5" />
-                  <span>{label}</span>
-                </button>
-              );
-            })}
-          </nav>
-
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setAutoRefresh((v) => !v)}
-              title="Auto update 5 detik"
-              className={`hidden h-9 items-center gap-1.5 rounded-full border px-3 text-xs font-medium sm:inline-flex ${
-                autoRefresh
-                  ? 'border-[#064734]/25 bg-[#E6F0EC] text-[#064734]'
-                  : 'border-[#E2E4EC] bg-white text-[#52605A]'
+          {toast && (
+            <div
+              className={`flex items-center gap-2 rounded-2xl border px-4 py-3 text-xs font-medium ${
+                toast.kind === 'ok'
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                  : 'border-red-200 bg-red-50 text-red-700'
               }`}
             >
-              {autoRefresh ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
-              <span>{autoRefresh ? 'Live 5s' : 'Paused'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void fetchOverview(false)}
-              aria-label="Refresh"
-              className="flex h-9 w-9 items-center justify-center rounded-full border border-[#E2E4EC] bg-white text-[#52605A] hover:border-[#064734]/40 hover:text-[#064734]"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${loadingOverview ? 'animate-spin' : ''}`} />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void handleLogout()}
-              className="inline-flex h-9 items-center gap-1.5 rounded-full border border-[#E2E4EC] bg-white px-3 text-xs font-medium text-[#52605A] hover:border-red-300 hover:text-red-700"
-            >
-              <LogOut className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Keluar</span>
-            </button>
-          </div>
-        </div>
-      </header>
-
-      <main className="mx-auto max-w-7xl space-y-6 px-4 py-7 sm:px-6 lg:px-8">
-        {overviewError && (
-          <div className="rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700">
-            {overviewError}
-          </div>
-        )}
-
-        {/* Top KPI Row */}
-        <section className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-          <div className="rounded-2xl border border-[#E2E4EC] bg-white p-5">
-            <div className="flex items-center justify-between text-xs text-[#52605A]">
-              <span>Total User</span>
-              <Users className="h-4 w-4 text-[#064734]" />
+              {toast.kind === 'ok' ? (
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+              ) : (
+                <AlertCircle className="h-4 w-4 shrink-0" />
+              )}
+              <span>{toast.msg}</span>
             </div>
-            <p className="mt-2 font-mono text-2xl font-bold tabular-nums">
-              {kpis ? kpis.totalUsers.toLocaleString('id-ID') : '—'}
-            </p>
-            <p className="mt-1 text-[11px] text-[#52605A]">
-              {kpis ? `${kpis.telegramVerifiedCount} Telegram verified` : 'Memuat'}
-            </p>
-          </div>
+          )}
 
-          <div className="rounded-2xl border border-[#E2E4EC] bg-white p-5">
-            <div className="flex items-center justify-between text-xs text-[#52605A]">
-              <span>Total Deposit</span>
-              <Wallet className="h-4 w-4 text-[#064734]" />
-            </div>
-            <p className="mt-2 font-mono text-2xl font-bold tabular-nums text-[#064734]">
-              {kpis ? formatIDR(kpis.totalDepositsIdr) : '—'}
-            </p>
-            <p className="mt-1 text-[11px] text-[#52605A]">
-              {kpis ? `${kpis.completedDepositsCount} transaksi QRIS` : 'Memuat'}
-            </p>
-          </div>
-
-          <div className="rounded-2xl border border-[#E2E4EC] bg-white p-5">
-            <div className="flex items-center justify-between text-xs text-[#52605A]">
-              <span>Request Gateway</span>
-              <Activity className="h-4 w-4 text-[#064734]" />
-            </div>
-            <p className="mt-2 font-mono text-2xl font-bold tabular-nums">
-              {kpis ? formatCompactNumber(kpis.totalRequests) : '—'}
-            </p>
-            <p className="mt-1 text-[11px] text-[#52605A]">
-              {kpis ? `${kpis.activeApiKeysCount} API key aktif` : 'Memuat'}
-            </p>
-          </div>
-
-          <div className="rounded-2xl border border-[#E2E4EC] bg-white p-5">
-            <div className="flex items-center justify-between text-xs text-[#52605A]">
-              <span>Sisa Bonus Token</span>
-              <Coins className="h-4 w-4 text-[#064734]" />
-            </div>
-            <p className="mt-2 font-mono text-2xl font-bold tabular-nums">
-              {kpis ? formatCompactNumber(kpis.totalBonusRemaining) : '—'}
-            </p>
-            <p className="mt-1 text-[11px] text-[#52605A]">
-              {kpis ? `${kpis.activePromoCount} promo aktif` : 'Memuat'}
-            </p>
-          </div>
-        </section>
-
-        {/* SECTION: MONITORING & REAL-TIME CHARTS */}
-        {section === 'monitor' && (
-          <>
-            <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-              {/* Real-time Requests & Tokens Chart */}
-              <div className="rounded-2xl border border-[#E2E4EC] bg-white p-5">
-                <div className="mb-4 flex items-center justify-between">
-                  <div>
-                    <h2 className="text-sm font-semibold text-[#0D1F18]">
-                      Trafik Real-Time (12 Jam)
-                    </h2>
-                    <p className="text-xs text-[#52605A]">Request per jam</p>
+          {/* OVERVIEW */}
+          {section === 'overview' && (
+            <>
+              <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+                <div className="rounded-3xl border border-[#E2E4EC] bg-white p-5">
+                  <div className="flex items-center justify-between text-[#52605A]">
+                    <span className="text-xs font-medium">Total User</span>
+                    <Users className="h-4 w-4 text-[#064734]" />
                   </div>
-                  <span className="font-mono text-xs font-semibold text-[#064734]">
-                    Auto Update
-                  </span>
+                  <p className="mt-2 font-mono text-2xl font-bold tabular-nums">
+                    {kpis?.totalUsers ?? 0}
+                  </p>
+                  <p className="mt-1 text-[11px] text-[#52605A]">
+                    {kpis?.telegramVerifiedCount ?? 0} terverifikasi TG
+                  </p>
                 </div>
-                <div className="h-64 w-full">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <AreaChart data={overview?.realtimeSeries || []}>
-                      <defs>
-                        <linearGradient id="adminReqGrad" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="0%" stopColor="#064734" stopOpacity={0.32} />
-                          <stop offset="100%" stopColor="#064734" stopOpacity={0.02} />
-                        </linearGradient>
-                      </defs>
-                      <CartesianGrid strokeDasharray="3 4" stroke="#E8EAEF" vertical={false} />
-                      <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#52605A' }} axisLine={false} tickLine={false} />
-                      <YAxis tick={{ fontSize: 11, fill: '#52605A' }} axisLine={false} tickLine={false} width={38} allowDecimals={false} />
-                      <Tooltip
-                        formatter={(val: unknown, name: unknown) => [
-                          Number(val).toLocaleString('id-ID'),
-                          name === 'requests' ? 'Request' : 'Token',
-                        ]}
-                      />
-                      <Area
-                        type="monotone"
-                        dataKey="requests"
-                        stroke="#064734"
-                        strokeWidth={2.5}
-                        fill="url(#adminReqGrad)"
-                        isAnimationActive={false}
-                      />
-                    </AreaChart>
-                  </ResponsiveContainer>
+
+                <div className="rounded-3xl border border-[#E2E4EC] bg-white p-5">
+                  <div className="flex items-center justify-between text-[#52605A]">
+                    <span className="text-xs font-medium">Total Topup</span>
+                    <Wallet className="h-4 w-4 text-[#064734]" />
+                  </div>
+                  <p className="mt-2 font-mono text-2xl font-bold tabular-nums">
+                    {formatIDR(kpis?.totalDepositsIdr ?? 0)}
+                  </p>
+                  <p className="mt-1 text-[11px] text-[#52605A]">
+                    {kpis?.completedDepositsCount ?? 0} transaksi
+                  </p>
+                </div>
+
+                <div className="rounded-3xl border border-[#E2E4EC] bg-white p-5">
+                  <div className="flex items-center justify-between text-[#52605A]">
+                    <span className="text-xs font-medium">Request AI</span>
+                    <Activity className="h-4 w-4 text-[#064734]" />
+                  </div>
+                  <p className="mt-2 font-mono text-2xl font-bold tabular-nums">
+                    {formatCompactNumber(kpis?.totalRequests ?? 0)}
+                  </p>
+                  <p className="mt-1 text-[11px] text-[#52605A]">
+                    {kpis?.activeApiKeysCount ?? 0} API key aktif
+                  </p>
+                </div>
+
+                <div className="rounded-3xl border border-[#E2E4EC] bg-white p-5">
+                  <div className="flex items-center justify-between text-[#52605A]">
+                    <span className="text-xs font-medium">Bonus Beredar</span>
+                    <Coins className="h-4 w-4 text-[#064734]" />
+                  </div>
+                  <p className="mt-2 font-mono text-2xl font-bold tabular-nums">
+                    {formatCompactNumber(kpis?.totalBonusRemaining ?? 0)}
+                  </p>
+                  <p className="mt-1 text-[11px] text-[#52605A]">
+                    {kpis?.activePromoCount ?? 0} promo aktif
+                  </p>
                 </div>
               </div>
 
-              {/* Real-time Revenue & Spend Chart */}
-              <div className="rounded-2xl border border-[#E2E4EC] bg-white p-5">
-                <div className="mb-4 flex items-center justify-between">
-                  <div>
-                    <h2 className="text-sm font-semibold text-[#0D1F18]">
-                      Deposit & Pemakaian (IDR)
-                    </h2>
-                    <p className="text-xs text-[#52605A]">Arus masuk QRIS vs biaya</p>
+              {/* Charts */}
+              <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
+                <section className="rounded-3xl border border-[#E2E4EC] bg-white p-5">
+                  <div className="mb-4 flex items-center justify-between">
+                    <h2 className="text-sm font-semibold">Trafik Request (12 Jam)</h2>
+                    <span className="text-[11px] text-[#52605A]">Auto-update</span>
                   </div>
-                  <span className="font-mono text-xs text-[#52605A]">
-                    {overview?.timestamp
-                      ? new Date(overview.timestamp).toLocaleTimeString('id-ID')
-                      : ''}
-                  </span>
-                </div>
-                <div className="h-64 w-full">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <BarChart data={overview?.realtimeSeries || []}>
-                      <CartesianGrid strokeDasharray="3 4" stroke="#E8EAEF" vertical={false} />
-                      <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#52605A' }} axisLine={false} tickLine={false} />
-                      <YAxis
-                        tick={{ fontSize: 11, fill: '#52605A' }}
-                        axisLine={false}
-                        tickLine={false}
-                        width={52}
-                        tickFormatter={(v: number) => (v >= 1000 ? `${Math.round(v / 1000)}k` : `${v}`)}
-                      />
-                      <Tooltip
-                        formatter={(val: unknown, name: unknown) => [
-                          formatIDR(Number(val)),
-                          name === 'revenueIdr' ? 'Deposit' : 'Pemakaian',
-                        ]}
-                      />
-                      <Bar dataKey="revenueIdr" fill="#064734" radius={[6, 6, 0, 0]} isAnimationActive={false} />
-                      <Bar dataKey="spendIdr" fill="#7FB5A0" radius={[6, 6, 0, 0]} isAnimationActive={false} />
-                    </BarChart>
-                  </ResponsiveContainer>
-                </div>
-              </div>
-            </div>
+                  <div className="h-56 w-full">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <AreaChart data={overview?.realtimeSeries || []}>
+                        <defs>
+                          <linearGradient id="adminReqGrad" x1="0" y1="0" x2="0" y2="1">
+                            <stop offset="5%" stopColor="#064734" stopOpacity={0.25} />
+                            <stop offset="95%" stopColor="#064734" stopOpacity={0.02} />
+                          </linearGradient>
+                        </defs>
+                        <CartesianGrid strokeDasharray="3 3" stroke="#ECEEF3" />
+                        <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#52605A' }} />
+                        <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: '#52605A' }} width={34} />
+                        <Tooltip
+                          contentStyle={{
+                            borderRadius: '14px',
+                            border: '1px solid #E2E4EC',
+                            fontSize: '12px',
+                          }}
+                        />
+                        <Area
+                          type="monotone"
+                          dataKey="requests"
+                          name="Request"
+                          stroke="#064734"
+                          strokeWidth={2}
+                          fill="url(#adminReqGrad)"
+                        />
+                      </AreaChart>
+                    </ResponsiveContainer>
+                  </div>
+                </section>
 
-            {/* System Health + Recent Activity */}
-            <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-              <div className="rounded-2xl border border-[#E2E4EC] bg-white p-5 lg:col-span-4">
-                <div className="flex items-center gap-2">
-                  <Server className="h-4 w-4 text-[#064734]" />
-                  <h3 className="text-sm font-semibold">Status Layanan</h3>
-                </div>
-                <div className="mt-4 space-y-2.5 text-xs">
-                  {[
-                    ['Database Supabase', health?.supabaseConfigured],
-                    ['Google Auth Clerk', health?.clerkConfigured],
-                    ['Bot Telegram', health?.telegramBotConfigured],
-                    ['Gateway Model AI', health?.openrouterConfigured],
-                    ['Pembayaran QRIS', health?.qrisConfigured],
-                  ].map(([label, ok]) => (
-                    <div key={String(label)} className="flex items-center justify-between border-b border-[#ECEEF3] pb-2">
-                      <span className="text-[#52605A]">{label}</span>
-                      <span className={`font-semibold ${ok ? 'text-[#064734]' : 'text-amber-700'}`}>
-                        {ok ? 'Aktif' : 'Lokal / Belum Set'}
+                <section className="rounded-3xl border border-[#E2E4EC] bg-white p-5">
+                  <div className="mb-4 flex items-center justify-between">
+                    <h2 className="text-sm font-semibold">Revenue Topup (12 Jam)</h2>
+                    <span className="text-[11px] text-[#52605A]">IDR</span>
+                  </div>
+                  <div className="h-56 w-full">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <BarChart data={overview?.realtimeSeries || []}>
+                        <CartesianGrid strokeDasharray="3 3" stroke="#ECEEF3" />
+                        <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#52605A' }} />
+                        <YAxis tick={{ fontSize: 11, fill: '#52605A' }} width={46} />
+                        <Tooltip
+                          formatter={(val: unknown) => formatIDR(Number(val) || 0)}
+                          contentStyle={{
+                            borderRadius: '14px',
+                            border: '1px solid #E2E4EC',
+                            fontSize: '12px',
+                          }}
+                        />
+                        <Bar dataKey="revenueIdr" name="Topup" fill="#064734" radius={[8, 8, 0, 0]} />
+                      </BarChart>
+                    </ResponsiveContainer>
+                  </div>
+                </section>
+              </div>
+
+              {/* System Health + Recent Usage */}
+              <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">
+                <section className="rounded-3xl border border-[#E2E4EC] bg-white p-5">
+                  <div className="flex items-center gap-2">
+                    <Server className="h-4 w-4 text-[#064734]" />
+                    <h2 className="text-sm font-semibold">Status Layanan</h2>
+                  </div>
+                  <div className="mt-4 space-y-2.5 text-xs">
+                    {[
+                      { label: 'Database', ok: Boolean(health?.supabaseConfigured) },
+                      { label: 'Google Auth', ok: Boolean(health?.clerkConfigured) },
+                      { label: 'Bot Telegram', ok: Boolean(health?.telegramBotConfigured) },
+                      { label: 'OpenRouter', ok: Boolean(health?.openrouterConfigured) },
+                      { label: 'QRIS', ok: Boolean(health?.qrisConfigured) },
+                    ].map((svc) => (
+                      <div
+                        key={svc.label}
+                        className="flex items-center justify-between rounded-xl bg-[#F7F7FF] px-3 py-2"
+                      >
+                        <span className="font-medium">{svc.label}</span>
+                        <span
+                          className={`font-semibold ${svc.ok ? 'text-emerald-700' : 'text-amber-700'}`}
+                        >
+                          {svc.ok ? 'Aktif' : 'Belum Set'}
+                        </span>
+                      </div>
+                    ))}
+                    <div className="flex items-center justify-between pt-2 text-[11px] text-[#52605A]">
+                      <span>Uptime {formatUptime(health?.uptimeSeconds ?? 0)}</span>
+                      <span>
+                        {health?.memoryRssMb ?? 0} MB · {health?.modelsCachedCount ?? 0} model
                       </span>
                     </div>
-                  ))}
-                  <div className="flex items-center justify-between pt-1">
-                    <span className="text-[#52605A]">Uptime · RAM</span>
-                    <span className="font-mono font-semibold tabular-nums">
-                      {health ? `${formatUptime(health.uptimeSeconds)} · ${health.memoryRssMb} MB` : '—'}
-                    </span>
                   </div>
-                </div>
+                </section>
+
+                <section className="rounded-3xl border border-[#E2E4EC] bg-white p-5 lg:col-span-2">
+                  <h2 className="text-sm font-semibold">Aktivitas Model Terbaru</h2>
+                  <div className="mt-4 overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="border-b border-[#ECEEF3] text-[#52605A]">
+                        <tr>
+                          <th className="pb-2.5 font-medium">Model</th>
+                          <th className="pb-2.5 font-medium">User</th>
+                          <th className="pb-2.5 text-right font-medium">Token</th>
+                          <th className="pb-2.5 text-right font-medium">Waktu</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#ECEEF3]">
+                        {(overview?.recentUsage || []).slice(0, 8).map((log) => (
+                          <tr key={log.id}>
+                            <td className="py-2.5 font-mono text-[11px] font-medium">{log.modelId}</td>
+                            <td className="py-2.5 text-[#52605A]">{log.email}</td>
+                            <td className="py-2.5 text-right font-mono tabular-nums">
+                              {formatCompactNumber(log.tokens)}
+                            </td>
+                            <td className="py-2.5 text-right font-mono text-[11px] text-[#52605A]">
+                              {new Date(log.createdAt).toLocaleTimeString('id-ID', {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
+                            </td>
+                          </tr>
+                        ))}
+                        {(!overview || overview.recentUsage.length === 0) && (
+                          <tr>
+                            <td colSpan={4} className="py-8 text-center text-[#52605A]">
+                              Belum ada aktivitas model.
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
               </div>
 
-              <div className="rounded-2xl border border-[#E2E4EC] bg-white p-5 lg:col-span-8">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-semibold">Aktivitas Model Terbaru</h3>
+              {/* Admin API Keys Control */}
+              <section className="rounded-3xl border border-[#E2E4EC] bg-white p-5">
+                <div className="mb-4 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <KeyRound className="h-4 w-4 text-[#064734]" />
+                    <h2 className="text-sm font-semibold">Kontrol API Keys</h2>
+                  </div>
                   <span className="font-mono text-xs text-[#52605A]">
-                    {overview?.recentUsage.length || 0} log
+                    {apiKeys.filter((k) => k.status === 'active').length}/{apiKeys.length} aktif
                   </span>
                 </div>
-                <div className="mt-3 overflow-x-auto">
+                <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
-                    <thead>
-                      <tr className="border-b border-[#ECEEF3] text-[#52605A]">
-                        <th className="py-2 pr-3 font-medium">User</th>
-                        <th className="py-2 pr-3 font-medium">Model</th>
-                        <th className="py-2 pr-3 font-medium text-right">Token</th>
-                        <th className="py-2 font-medium text-right">Biaya</th>
+                    <thead className="border-b border-[#ECEEF3] text-[#52605A]">
+                      <tr>
+                        <th className="pb-2.5 font-medium">Nama</th>
+                        <th className="pb-2.5 font-medium">Key</th>
+                        <th className="pb-2.5 font-medium">Pemilik</th>
+                        <th className="pb-2.5 text-right font-medium">Request</th>
+                        <th className="pb-2.5 font-medium">Status</th>
+                        <th className="pb-2.5 text-right font-medium">Aksi</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[#ECEEF3]">
-                      {(overview?.recentUsage || []).slice(0, 8).map((u) => (
-                        <tr key={u.id}>
-                          <td className="py-2.5 pr-3 font-mono text-[11px]">{u.email}</td>
-                          <td className="py-2.5 pr-3 font-mono text-[11px] text-[#064734]">{u.modelId}</td>
-                          <td className="py-2.5 pr-3 text-right font-mono tabular-nums">
-                            {formatCompactNumber(u.tokens)}
+                      {apiKeys.map((k) => (
+                        <tr key={k.id}>
+                          <td className="py-3 font-semibold">{k.name}</td>
+                          <td className="py-3 font-mono text-[11px] text-[#52605A]">
+                            {k.prefix}••••{k.last4}
                           </td>
-                          <td className="py-2.5 text-right font-mono tabular-nums">
-                            {u.costIdr > 0 ? formatIDR(u.costIdr) : 'Gratis'}
+                          <td className="py-3 text-[#52605A]">{k.ownerEmail || 'Guest'}</td>
+                          <td className="py-3 text-right font-mono tabular-nums">{k.requestCount}</td>
+                          <td className="py-3">
+                            {k.status === 'active' ? (
+                              <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">
+                                Aktif
+                              </span>
+                            ) : k.status === 'expired' ? (
+                              <span className="rounded-full bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold text-amber-700">
+                                Expired
+                              </span>
+                            ) : (
+                              <span className="rounded-full bg-red-50 px-2.5 py-0.5 text-[11px] font-semibold text-red-700">
+                                Nonaktif
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-3 text-right">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={keyBusyId === k.id || (k.expired && k.revoked)}
+                                onClick={() => void handleToggleApiKey(k)}
+                                className={`inline-flex h-8 items-center gap-1 rounded-full border px-3 text-[11px] font-semibold transition-colors disabled:opacity-45 ${
+                                  k.revoked
+                                    ? 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-600 hover:text-white'
+                                    : 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-600 hover:text-white'
+                                }`}
+                              >
+                                <Power className="h-3 w-3" />
+                                <span>{k.revoked ? 'Aktifkan' : 'Matikan'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={keyBusyId === k.id}
+                                aria-label="Hapus API key"
+                                onClick={() => void handleDeleteApiKey(k)}
+                                className="flex h-8 w-8 items-center justify-center rounded-full border border-[#E2E4EC] text-[#52605A] hover:border-red-300 hover:text-red-700"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       ))}
-                      {(!overview || overview.recentUsage.length === 0) && (
+                      {apiKeys.length === 0 && (
                         <tr>
-                          <td colSpan={4} className="py-6 text-center text-[#52605A]">
-                            Belum ada log request terbaru.
+                          <td colSpan={6} className="py-8 text-center text-[#52605A]">
+                            Belum ada API key terdaftar.
                           </td>
                         </tr>
                       )}
                     </tbody>
                   </table>
                 </div>
-              </div>
-            </div>
-          </>
-        )}
+              </section>
+            </>
+          )}
 
-        {/* SECTION: USERS DIRECTORY */}
-        {section === 'users' && (
-          <section className="rounded-2xl border border-[#E2E4EC] bg-white p-5">
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-              <div>
-                <h2 className="text-base font-semibold">Kumpulan User</h2>
-                <p className="text-xs text-[#52605A]">
-                  Total {filteredUsers.length} akun terdaftar
-                </p>
-              </div>
-              <div className="relative w-full sm:w-72">
-                <Search className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-[#52605A]" />
-                <input
-                  type="text"
-                  value={userQuery}
-                  onChange={(e) => setUserQuery(e.target.value)}
-                  placeholder="Cari email atau nama..."
-                  className="h-10 w-full rounded-xl border border-[#E2E4EC] bg-[#F7F7FF] pr-3 pl-9 text-xs text-[#0D1F18] focus:border-[#064734] focus:bg-white focus:outline-none"
-                />
-              </div>
-            </div>
-
-            <div className="mt-4 overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead>
-                  <tr className="border-b border-[#ECEEF3] text-[#52605A]">
-                    <th className="py-2.5 pr-4 font-medium">User</th>
-                    <th className="py-2.5 pr-4 font-medium">Telegram</th>
-                    <th className="py-2.5 pr-4 font-medium text-right">Saldo IDR</th>
-                    <th className="py-2.5 pr-4 font-medium text-right">Token Gratis</th>
-                    <th className="py-2.5 pr-4 font-medium text-right">Bonus</th>
-                    <th className="py-2.5 font-medium text-right">Request</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#ECEEF3]">
-                  {filteredUsers.map((u) => (
-                    <tr key={u.id}>
-                      <td className="py-3 pr-4">
-                        <p className="font-semibold text-[#0D1F18]">{u.name}</p>
-                        <p className="font-mono text-[11px] text-[#52605A]">{u.email}</p>
-                      </td>
-                      <td className="py-3 pr-4">
-                        <span
-                          className={`inline-flex rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
-                            u.telegramVerified
-                              ? 'bg-[#E6F0EC] text-[#064734]'
-                              : u.telegramStatus === 'pending'
-                              ? 'bg-amber-50 text-amber-800'
-                              : 'bg-[#F7F7FF] text-[#52605A]'
-                          }`}
-                        >
-                          {u.telegramVerified
-                            ? u.telegramUsername
-                              ? `@${u.telegramUsername}`
-                              : 'Verified'
-                            : u.telegramStatus === 'pending'
-                            ? 'Pending'
-                            : 'Belum'}
-                        </span>
-                      </td>
-                      <td className="py-3 pr-4 text-right font-mono font-semibold tabular-nums">
-                        {formatIDR(u.balanceIdr)}
-                      </td>
-                      <td className="py-3 pr-4 text-right font-mono tabular-nums">
-                        {formatCompactNumber(u.freeTokensRemaining)} / {formatCompactNumber(u.freeTokensLimit)}
-                      </td>
-                      <td className="py-3 pr-4 text-right font-mono tabular-nums text-[#064734]">
-                        {u.bonusTokensRemaining > 0 ? formatCompactNumber(u.bonusTokensRemaining) : '—'}
-                      </td>
-                      <td className="py-3 text-right font-mono tabular-nums">
-                        {u.totalRequests.toLocaleString('id-ID')}
-                      </td>
-                    </tr>
-                  ))}
-                  {filteredUsers.length === 0 && (
-                    <tr>
-                      <td colSpan={6} className="py-8 text-center text-[#52605A]">
-                        Belum ada user yang cocok.
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </section>
-        )}
-
-        {/* SECTION: PROMO CODES WITH DURATION */}
-        {section === 'promos' && (
-          <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-            {/* Create Promo Form */}
-            <form
-              onSubmit={(e) => void handleCreatePromo(e)}
-              className="space-y-4 rounded-2xl border border-[#E2E4EC] bg-white p-5 lg:col-span-5"
-            >
-              <div className="flex items-center gap-2">
-                <Plus className="h-4 w-4 text-[#064734]" />
-                <h2 className="text-base font-semibold">Buat Kode Promo</h2>
-              </div>
-
-              <div>
-                <label className="mb-1.5 block text-xs font-medium text-[#52605A]">Kode Promo</label>
-                <input
-                  type="text"
-                  required
-                  maxLength={40}
-                  value={promoCode}
-                  onChange={(e) => setPromoCode(e.target.value.toUpperCase().replace(/[^A-Z0-9_-]/g, ''))}
-                  placeholder="Contoh: CERRA25"
-                  className="h-11 w-full rounded-xl border border-[#E2E4EC] bg-[#F7F7FF] px-3.5 font-mono text-sm uppercase focus:border-[#064734] focus:bg-white focus:outline-none"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="mb-1.5 block text-xs font-medium text-[#52605A]">Tipe Diskon</label>
-                  <select
-                    value={promoType}
-                    onChange={(e) => setPromoType(e.target.value === 'fixed' ? 'fixed' : 'percent')}
-                    className="h-11 w-full rounded-xl border border-[#E2E4EC] bg-[#F7F7FF] px-3 text-xs font-medium focus:border-[#064734] focus:bg-white focus:outline-none"
-                  >
-                    <option value="percent">Persen (%)</option>
-                    <option value="fixed">Nominal (Rp)</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="mb-1.5 block text-xs font-medium text-[#52605A]">
-                    {promoType === 'percent' ? 'Diskon (%)' : 'Potongan (Rp)'}
-                  </label>
+          {/* DAFTAR PENGGUNA */}
+          {section === 'users' && (
+            <section className="rounded-3xl border border-[#E2E4EC] bg-white p-5">
+              <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <h2 className="text-sm font-semibold">
+                  Total {filteredUsers.length} pengguna
+                </h2>
+                <div className="relative w-full sm:w-72">
+                  <Search className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-[#52605A]" />
                   <input
-                    type="number"
-                    required
-                    min={1}
-                    max={promoType === 'percent' ? 90 : 990000}
-                    value={promoValue}
-                    onChange={(e) => setPromoValue(e.target.value)}
-                    className="h-11 w-full rounded-xl border border-[#E2E4EC] bg-[#F7F7FF] px-3.5 font-mono text-sm focus:border-[#064734] focus:bg-white focus:outline-none"
+                    type="text"
+                    value={userSearch}
+                    onChange={(e) => setUserSearch(e.target.value)}
+                    placeholder="Cari email atau nama..."
+                    className="h-10 w-full rounded-full border border-[#E2E4EC] bg-[#F7F7FF] pr-4 pl-10 text-xs focus:border-[#064734] focus:bg-white focus:outline-none"
                   />
                 </div>
               </div>
 
-              <div>
-                <label className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-[#52605A]">
-                  <Clock className="h-3.5 w-3.5 text-[#064734]" />
-                  <span>Berapa Lama Code</span>
-                </label>
-                <div className="grid grid-cols-3 gap-2">
-                  {DURATION_PRESETS.map((opt) => (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-[#ECEEF3] text-[#52605A]">
+                    <tr>
+                      <th className="pb-2.5 font-medium">Pengguna</th>
+                      <th className="pb-2.5 font-medium">Status</th>
+                      <th className="pb-2.5 font-medium">Telegram</th>
+                      <th className="pb-2.5 text-right font-medium">Saldo</th>
+                      <th className="pb-2.5 text-right font-medium">Token</th>
+                      <th className="pb-2.5 text-right font-medium">Req</th>
+                      <th className="pb-2.5 text-right font-medium">Aksi</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#ECEEF3]">
+                    {filteredUsers.map((u) => {
+                      const isMainAdmin = u.email.toLowerCase() === ADMIN_ALLOWED_EMAIL;
+                      return (
+                        <tr key={u.id}>
+                          <td className="py-3">
+                            <p className="font-semibold text-[#0D1F18]">{u.name}</p>
+                            <p className="text-[11px] text-[#52605A]">{u.email}</p>
+                          </td>
+                          <td className="py-3">
+                            {u.banned ? (
+                              <div>
+                                <span className="rounded-full bg-red-50 px-2.5 py-0.5 text-[11px] font-semibold text-red-700">
+                                  Banned
+                                </span>
+                                <p className="mt-1 max-w-[160px] truncate text-[10px] text-red-600" title={u.banReason || ''}>
+                                  {u.bannedUntil ? formatExpiry(u.bannedUntil) : 'Permanen'}
+                                </p>
+                              </div>
+                            ) : (
+                              <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">
+                                Aktif
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-3">
+                            <span
+                              className={`text-[11px] font-semibold ${
+                                u.telegramVerified
+                                  ? 'text-emerald-700'
+                                  : u.telegramStatus === 'pending'
+                                  ? 'text-amber-700'
+                                  : 'text-[#52605A]'
+                              }`}
+                            >
+                              {u.telegramVerified
+                                ? 'Verified'
+                                : u.telegramStatus === 'pending'
+                                ? 'Pending'
+                                : 'Belum'}
+                            </span>
+                          </td>
+                          <td className="py-3 text-right font-mono tabular-nums">
+                            {formatIDR(u.balanceIdr)}
+                          </td>
+                          <td className="py-3 text-right font-mono tabular-nums">
+                            {formatCompactNumber(u.freeTokensRemaining + u.bonusTokensRemaining)}
+                          </td>
+                          <td className="py-3 text-right font-mono tabular-nums">{u.totalRequests}</td>
+                          <td className="py-3 text-right">
+                            {isMainAdmin ? (
+                              <span className="text-[11px] font-semibold text-[#064734]">Admin</span>
+                            ) : u.banned ? (
+                              <button
+                                type="button"
+                                disabled={banBusy}
+                                onClick={() => void handleUnbanUser(u.email)}
+                                className="inline-flex h-8 items-center rounded-full border border-emerald-200 bg-emerald-50 px-3 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-600 hover:text-white"
+                              >
+                                Buka Ban
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setBanTarget(u);
+                                  setBanDurationHours(24);
+                                  setBanReason('');
+                                }}
+                                className="inline-flex h-8 items-center gap-1 rounded-full border border-red-200 bg-red-50 px-3 text-[11px] font-semibold text-red-700 transition-colors hover:bg-red-600 hover:text-white"
+                              >
+                                <Ban className="h-3 w-3" />
+                                <span>Banned</span>
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                    {filteredUsers.length === 0 && (
+                      <tr>
+                        <td colSpan={7} className="py-10 text-center text-[#52605A]">
+                          Tidak ada pengguna ditemukan.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
+
+          {/* CODE PROMO */}
+          {section === 'promos' && (
+            <div className="grid grid-cols-1 gap-5 lg:grid-cols-5">
+              <form
+                onSubmit={(e) => void handleCreatePromo(e)}
+                className="space-y-4 rounded-3xl border border-[#E2E4EC] bg-white p-6 lg:col-span-2"
+              >
+                <div className="flex items-center gap-2">
+                  <Plus className="h-4 w-4 text-[#064734]" />
+                  <h2 className="text-sm font-semibold">Buat Code Promo</h2>
+                </div>
+
+                <div>
+                  <label className="mb-1.5 block text-xs font-medium text-[#52605A]">Kode</label>
+                  <input
+                    type="text"
+                    required
+                    value={promoCode}
+                    onChange={(e) => setPromoCode(e.target.value.toUpperCase())}
+                    placeholder="HEMAT20"
+                    className="h-12 w-full rounded-full border border-[#E2E4EC] bg-[#F7F7FF] px-5 font-mono text-sm uppercase tracking-wide focus:border-[#064734] focus:bg-white focus:outline-none"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="mb-1.5 block text-xs font-medium text-[#52605A]">Tipe</label>
+                    <div className="relative">
+                      <select
+                        value={promoType}
+                        onChange={(e) =>
+                          setPromoType(e.target.value === 'fixed' ? 'fixed' : 'percent')
+                        }
+                        className="h-11 w-full appearance-none rounded-full border border-[#E2E4EC] bg-[#F7F7FF] pr-9 pl-4 text-xs font-semibold focus:border-[#064734] focus:bg-white focus:outline-none"
+                      >
+                        <option value="percent">Persen (%)</option>
+                        <option value="fixed">Nominal (Rp)</option>
+                      </select>
+                      <ChevronDown className="pointer-events-none absolute top-1/2 right-3 h-4 w-4 -translate-y-1/2 text-[#52605A]" />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="mb-1.5 block text-xs font-medium text-[#52605A]">Nilai</label>
+                    <input
+                      type="number"
+                      min={1}
+                      required
+                      value={promoValue}
+                      onChange={(e) => setPromoValue(e.target.value)}
+                      className="h-11 w-full rounded-full border border-[#E2E4EC] bg-[#F7F7FF] px-4 font-mono text-sm focus:border-[#064734] focus:bg-white focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="admin-promo-expiry-select"
+                    className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-[#52605A]"
+                  >
+                    <Clock className="h-3.5 w-3.5 text-[#064734]" />
+                    <span>Masa Berlaku (Expired)</span>
+                  </label>
+                  <div className="relative">
+                    <select
+                      id="admin-promo-expiry-select"
+                      value={promoDurationHours}
+                      onChange={(e) => setPromoDurationHours(Number(e.target.value))}
+                      className="h-12 w-full appearance-none rounded-full border border-[#E2E4EC] bg-[#F7F7FF] pr-10 pl-5 text-sm font-medium text-[#0D1F18] focus:border-[#064734] focus:bg-white focus:outline-none"
+                    >
+                      {PROMO_DURATION_OPTIONS.map((opt) => (
+                        <option key={opt.label} value={opt.hours}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                    <ChevronDown className="pointer-events-none absolute top-1/2 right-4 h-4 w-4 -translate-y-1/2 text-[#52605A]" />
+                  </div>
+                  {promoDurationHours === -1 && (
+                    <input
+                      type="number"
+                      min={1}
+                      value={promoCustomHours}
+                      onChange={(e) => setPromoCustomHours(e.target.value)}
+                      placeholder="Jumlah jam"
+                      className="mt-2.5 h-11 w-full rounded-full border border-[#E2E4EC] bg-[#F7F7FF] px-4 font-mono text-sm focus:border-[#064734] focus:bg-white focus:outline-none"
+                    />
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="mb-1.5 block text-xs font-medium text-[#52605A]">Min Topup</label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={promoMinAmount}
+                      onChange={(e) => setPromoMinAmount(e.target.value)}
+                      className="h-11 w-full rounded-full border border-[#E2E4EC] bg-[#F7F7FF] px-4 font-mono text-xs focus:border-[#064734] focus:bg-white focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1.5 block text-xs font-medium text-[#52605A]">Kuota Pakai</label>
+                    <input
+                      type="number"
+                      min={1}
+                      value={promoMaxUses}
+                      onChange={(e) => setPromoMaxUses(e.target.value)}
+                      placeholder="Tak terbatas"
+                      className="h-11 w-full rounded-full border border-[#E2E4EC] bg-[#F7F7FF] px-4 font-mono text-xs focus:border-[#064734] focus:bg-white focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                {promoType === 'percent' && (
+                  <div>
+                    <label className="mb-1.5 block text-xs font-medium text-[#52605A]">
+                      Maks Potongan (Rp)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={promoMaxDiscount}
+                      onChange={(e) => setPromoMaxDiscount(e.target.value)}
+                      placeholder="Opsional"
+                      className="h-11 w-full rounded-full border border-[#E2E4EC] bg-[#F7F7FF] px-4 font-mono text-xs focus:border-[#064734] focus:bg-white focus:outline-none"
+                    />
+                  </div>
+                )}
+
+                <div>
+                  <label className="mb-1.5 block text-xs font-medium text-[#52605A]">Label</label>
+                  <input
+                    type="text"
+                    value={promoLabel}
+                    onChange={(e) => setPromoLabel(e.target.value)}
+                    placeholder="Opsional"
+                    className="h-11 w-full rounded-full border border-[#E2E4EC] bg-[#F7F7FF] px-4 text-xs focus:border-[#064734] focus:bg-white focus:outline-none"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={promoSubmitting}
+                  className="h-12 w-full rounded-full bg-[#064734] text-sm font-semibold text-white transition-colors hover:bg-[#043627] disabled:opacity-60"
+                >
+                  {promoSubmitting ? 'Menyimpan...' : 'Buat Code Promo'}
+                </button>
+              </form>
+
+              <section className="rounded-3xl border border-[#E2E4EC] bg-white p-6 lg:col-span-3">
+                <h2 className="text-sm font-semibold">Daftar Code Promo</h2>
+                <div className="mt-4 space-y-3">
+                  {(overview?.promos || []).map((p) => (
+                    <div
+                      key={p.code}
+                      className="flex flex-col gap-3 rounded-2xl border border-[#ECEEF3] bg-[#F7F7FF]/60 p-4 sm:flex-row sm:items-center sm:justify-between"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-sm font-bold text-[#064734]">{p.code}</span>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                              p.status === 'active'
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : p.status === 'expired'
+                                ? 'bg-amber-100 text-amber-800'
+                                : 'bg-slate-200 text-slate-700'
+                            }`}
+                          >
+                            {p.status}
+                          </span>
+                        </div>
+                        <p className="mt-1 text-xs text-[#52605A]">
+                          {p.type === 'percent' ? `${p.value}%` : formatIDR(p.value)} · Min{' '}
+                          {formatIDR(p.minAmount)} · {formatExpiry(p.expiresAt)}
+                        </p>
+                        <p className="mt-0.5 font-mono text-[11px] text-[#52605A]">
+                          Pakai {p.usedCount}
+                          {p.maxUses ? `/${p.maxUses}` : ''}
+                        </p>
+                      </div>
+
+                      {p.source !== 'env' && (
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void handleTogglePromo(p.code, p.active)}
+                            className="rounded-full border border-[#E2E4EC] bg-white px-3.5 py-1.5 text-[11px] font-semibold text-[#0D1F18] hover:border-[#064734]"
+                          >
+                            {p.active ? 'Matikan' : 'Aktifkan'}
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Hapus ${p.code}`}
+                            onClick={() => void handleDeletePromo(p.code)}
+                            className="flex h-8 w-8 items-center justify-center rounded-full border border-[#E2E4EC] bg-white text-[#52605A] hover:border-red-300 hover:text-red-700"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                  {(!overview || overview.promos.length === 0) && (
+                    <p className="py-10 text-center text-xs text-[#52605A]">
+                      Belum ada kode promo aktif.
+                    </p>
+                  )}
+                </div>
+              </section>
+            </div>
+          )}
+
+          {/* MODELS / CUSTOM PROVIDERS */}
+          {section === 'models' && (
+            <div className="grid grid-cols-1 gap-5 lg:grid-cols-5">
+              <form
+                onSubmit={(e) => void handleAddProvider(e)}
+                className="space-y-4 rounded-3xl border border-[#E2E4EC] bg-white p-6 lg:col-span-2"
+              >
+                <div className="flex items-center gap-2">
+                  <Plus className="h-4 w-4 text-[#064734]" />
+                  <h2 className="text-sm font-semibold">Tambah Provider</h2>
+                </div>
+
+                <div>
+                  <label className="mb-1.5 block text-xs font-medium text-[#52605A]">
+                    Nama Provider
+                  </label>
+                  <input
+                    type="text"
+                    value={provName}
+                    onChange={(e) => setProvName(e.target.value)}
+                    placeholder="Opsional (auto dari URL)"
+                    className="h-12 w-full rounded-full border border-[#E2E4EC] bg-[#F7F7FF] px-5 text-sm focus:border-[#064734] focus:bg-white focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1.5 block text-xs font-medium text-[#52605A]">Base URL</label>
+                  <input
+                    type="url"
+                    required
+                    value={provBaseUrl}
+                    onChange={(e) => setProvBaseUrl(e.target.value)}
+                    placeholder="https://api.provider.com/v1"
+                    className="h-12 w-full rounded-full border border-[#E2E4EC] bg-[#F7F7FF] px-5 font-mono text-xs focus:border-[#064734] focus:bg-white focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1.5 block text-xs font-medium text-[#52605A]">API Key</label>
+                  <input
+                    type="password"
+                    required
+                    value={provApiKey}
+                    onChange={(e) => setProvApiKey(e.target.value)}
+                    placeholder="sk-..."
+                    className="h-12 w-full rounded-full border border-[#E2E4EC] bg-[#F7F7FF] px-5 font-mono text-xs focus:border-[#064734] focus:bg-white focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1.5 block text-xs font-medium text-[#52605A]">
+                    Jenis Model
+                  </label>
+                  <div className="grid grid-cols-2 gap-2.5">
                     <button
-                      key={opt.label}
                       type="button"
-                      onClick={() => setPromoDurationHours(opt.hours)}
-                      className={`h-9 rounded-xl border px-2 text-xs font-medium transition-colors ${
-                        promoDurationHours === opt.hours
+                      onClick={() => setProvTier('free')}
+                      className={`h-11 rounded-full border text-xs font-semibold transition-all ${
+                        provTier === 'free'
                           ? 'border-[#064734] bg-[#064734] text-white'
                           : 'border-[#E2E4EC] bg-[#F7F7FF] text-[#0D1F18] hover:border-[#064734]/40'
                       }`}
                     >
-                      {opt.label}
+                      Free
                     </button>
-                  ))}
-                </div>
-                {promoDurationHours === -1 && (
-                  <input
-                    type="number"
-                    min={1}
-                    value={customHours}
-                    onChange={(e) => setCustomHours(e.target.value)}
-                    placeholder="Durasi dalam jam (mis. 48)"
-                    className="mt-2 h-10 w-full rounded-xl border border-[#E2E4EC] bg-[#F7F7FF] px-3.5 font-mono text-xs focus:border-[#064734] focus:bg-white focus:outline-none"
-                  />
-                )}
-              </div>
-
-              <div className="grid grid-cols-3 gap-2.5">
-                <div>
-                  <label className="mb-1 block text-[11px] font-medium text-[#52605A]">Min Topup</label>
-                  <input
-                    type="number"
-                    min={10000}
-                    max={1000000}
-                    value={promoMinAmount}
-                    onChange={(e) => setPromoMinAmount(e.target.value)}
-                    className="h-10 w-full rounded-xl border border-[#E2E4EC] bg-[#F7F7FF] px-3 font-mono text-xs focus:border-[#064734] focus:bg-white focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-[11px] font-medium text-[#52605A]">Maks Diskon</label>
-                  <input
-                    type="number"
-                    min={1000}
-                    value={promoMaxDiscount}
-                    onChange={(e) => setPromoMaxDiscount(e.target.value)}
-                    placeholder="Opsional"
-                    className="h-10 w-full rounded-xl border border-[#E2E4EC] bg-[#F7F7FF] px-3 font-mono text-xs focus:border-[#064734] focus:bg-white focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-[11px] font-medium text-[#52605A]">Batas Pakai</label>
-                  <input
-                    type="number"
-                    min={1}
-                    value={promoMaxUses}
-                    onChange={(e) => setPromoMaxUses(e.target.value)}
-                    placeholder="Tak terbatas"
-                    className="h-10 w-full rounded-xl border border-[#E2E4EC] bg-[#F7F7FF] px-3 font-mono text-xs focus:border-[#064734] focus:bg-white focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="mb-1.5 block text-xs font-medium text-[#52605A]">Label Promo</label>
-                <input
-                  type="text"
-                  maxLength={80}
-                  value={promoLabel}
-                  onChange={(e) => setPromoLabel(e.target.value)}
-                  placeholder="Mis. Promo Akhir Tahun"
-                  className="h-10 w-full rounded-xl border border-[#E2E4EC] bg-[#F7F7FF] px-3.5 text-xs focus:border-[#064734] focus:bg-white focus:outline-none"
-                />
-              </div>
-
-              {promoFeedback && (
-                <p
-                  className={`flex items-center gap-1.5 text-xs font-medium ${
-                    promoFeedback.ok ? 'text-[#064734]' : 'text-red-700'
-                  }`}
-                >
-                  {promoFeedback.ok ? (
-                    <CheckCircle2 className="h-4 w-4 shrink-0" />
-                  ) : (
-                    <AlertCircle className="h-4 w-4 shrink-0" />
-                  )}
-                  <span>{promoFeedback.text}</span>
-                </p>
-              )}
-
-              <button
-                type="submit"
-                disabled={promoSubmitting}
-                className="h-11 w-full rounded-full bg-[#064734] text-xs font-semibold text-white transition-colors hover:bg-[#043627] disabled:opacity-60"
-              >
-                {promoSubmitting ? 'Menyimpan...' : 'Simpan Kode Promo'}
-              </button>
-            </form>
-
-            {/* Existing Promos List */}
-            <div className="rounded-2xl border border-[#E2E4EC] bg-white p-5 lg:col-span-7">
-              <div className="flex items-center justify-between">
-                <h2 className="text-base font-semibold">Daftar Kode Promo</h2>
-                <span className="font-mono text-xs text-[#52605A]">
-                  {overview?.promos.length || 0} kode
-                </span>
-              </div>
-
-              <div className="mt-4 divide-y divide-[#ECEEF3]">
-                {(overview?.promos || []).map((p) => (
-                  <div key={p.code} className="flex flex-wrap items-center justify-between gap-3 py-3.5">
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-sm font-bold text-[#0D1F18]">{p.code}</span>
-                        <span
-                          className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                            p.status === 'active'
-                              ? 'bg-[#E6F0EC] text-[#064734]'
-                              : p.status === 'expired' || p.status === 'exhausted'
-                              ? 'bg-red-50 text-red-700'
-                              : 'bg-[#F7F7FF] text-[#52605A]'
-                          }`}
-                        >
-                          {p.status === 'active'
-                            ? 'Aktif'
-                            : p.status === 'expired'
-                            ? 'Kedaluwarsa'
-                            : p.status === 'exhausted'
-                            ? 'Kuota Habis'
-                            : 'Nonaktif'}
-                        </span>
-                      </div>
-                      <p className="mt-1 text-xs text-[#52605A]">
-                        {p.label} · {formatPromoExpiry(p.expiresAt)} · Dipakai{' '}
-                        <span className="font-mono">
-                          {p.usedCount}
-                          {p.maxUses ? `/${p.maxUses}` : ''}
-                        </span>
-                      </p>
-                    </div>
-
-                    {p.source === 'admin' && (
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => void handleTogglePromo(p.code, p.active)}
-                          className="h-8 rounded-full border border-[#E2E4EC] px-3 text-xs font-medium text-[#0D1F18] hover:border-[#064734]/40 hover:text-[#064734]"
-                        >
-                          {p.active ? 'Nonaktifkan' : 'Aktifkan'}
-                        </button>
-                        <button
-                          type="button"
-                          aria-label={`Hapus ${p.code}`}
-                          onClick={() => void handleDeletePromo(p.code)}
-                          className="flex h-8 w-8 items-center justify-center rounded-full border border-[#E2E4EC] text-[#52605A] hover:border-red-300 hover:text-red-700"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() => setProvTier('paid')}
+                      className={`h-11 rounded-full border text-xs font-semibold transition-all ${
+                        provTier === 'paid'
+                          ? 'border-[#064734] bg-[#064734] text-white'
+                          : 'border-[#E2E4EC] bg-[#F7F7FF] text-[#0D1F18] hover:border-[#064734]/40'
+                      }`}
+                    >
+                      Paid
+                    </button>
                   </div>
-                ))}
-
-                {(!overview || overview.promos.length === 0) && (
-                  <p className="py-10 text-center text-xs text-[#52605A]">
-                    Belum ada kode promo. Buat kode baru di sebelah kiri.
+                  <p className="mt-2 text-[11px] text-[#52605A]">
+                    {provTier === 'free'
+                      ? 'Semua model diimpor sebagai gratis.'
+                      : 'Semua model diimpor sebagai berbayar.'}
                   </p>
-                )}
-              </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={provSubmitting}
+                  className="h-12 w-full rounded-full bg-[#064734] text-sm font-semibold text-white transition-colors hover:bg-[#043627] disabled:opacity-60"
+                >
+                  {provSubmitting ? 'Mengimpor...' : 'Simpan & Deteksi Model'}
+                </button>
+              </form>
+
+              <section className="rounded-3xl border border-[#E2E4EC] bg-white p-6 lg:col-span-3">
+                <div className="mb-4 flex items-center justify-between">
+                  <h2 className="text-sm font-semibold">Provider Terhubung</h2>
+                  <span className="font-mono text-xs text-[#52605A]">
+                    {providers.reduce((s, p) => s + (p.enabled ? p.modelCount : 0), 0)} model aktif
+                  </span>
+                </div>
+
+                <div className="space-y-3">
+                  {providers.map((prov) => {
+                    const isExpanded = expandedProvId === prov.id;
+                    return (
+                      <div
+                        key={prov.id}
+                        className="rounded-2xl border border-[#ECEEF3] bg-[#F7F7FF]/60 p-4"
+                      >
+                        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-sm font-bold text-[#0D1F18]">{prov.name}</span>
+                              <span
+                                className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase ${
+                                  prov.tier === 'paid'
+                                    ? 'bg-amber-100 text-amber-800'
+                                    : 'bg-emerald-100 text-emerald-800'
+                                }`}
+                              >
+                                {prov.tier}
+                              </span>
+                              <span
+                                className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                                  prov.enabled
+                                    ? 'bg-[#E6F0EC] text-[#064734]'
+                                    : 'bg-slate-200 text-slate-600'
+                                }`}
+                              >
+                                {prov.enabled ? 'Aktif' : 'Nonaktif'}
+                              </span>
+                            </div>
+                            <p className="mt-1 truncate font-mono text-[11px] text-[#52605A]">
+                              {prov.baseUrl}
+                            </p>
+                            <p className="mt-0.5 font-mono text-[11px] text-[#52605A]">
+                              Key {prov.apiKeyMask} · {prov.modelCount} model
+                            </p>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={provBusyId === prov.id}
+                              onClick={() =>
+                                void handlePatchProvider(prov, {
+                                  tier: prov.tier === 'paid' ? 'free' : 'paid',
+                                })
+                              }
+                              className="rounded-full border border-[#E2E4EC] bg-white px-3 py-1.5 text-[11px] font-semibold text-[#0D1F18] hover:border-[#064734]"
+                            >
+                              Ubah ke {prov.tier === 'paid' ? 'Free' : 'Paid'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={provBusyId === prov.id}
+                              onClick={() => void handleSyncProvider(prov)}
+                              className="inline-flex items-center gap-1 rounded-full border border-[#E2E4EC] bg-white px-3 py-1.5 text-[11px] font-semibold text-[#064734] hover:border-[#064734]"
+                            >
+                              <RefreshCw
+                                className={`h-3 w-3 ${provBusyId === prov.id ? 'animate-spin' : ''}`}
+                              />
+                              <span>Sync</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={provBusyId === prov.id}
+                              onClick={() =>
+                                void handlePatchProvider(prov, { enabled: !prov.enabled })
+                              }
+                              className="rounded-full border border-[#E2E4EC] bg-white px-3 py-1.5 text-[11px] font-semibold text-[#52605A] hover:border-[#064734]"
+                            >
+                              {prov.enabled ? 'Matikan' : 'Aktifkan'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={provBusyId === prov.id}
+                              aria-label={`Hapus ${prov.name}`}
+                              onClick={() => void handleDeleteProvider(prov)}
+                              className="flex h-8 w-8 items-center justify-center rounded-full border border-[#E2E4EC] bg-white text-[#52605A] hover:border-red-300 hover:text-red-700"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        {prov.lastError && (
+                          <p className="mt-2.5 flex items-center gap-1.5 rounded-xl bg-red-50 px-3 py-2 text-[11px] text-red-700">
+                            <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                            <span>{prov.lastError}</span>
+                          </p>
+                        )}
+
+                        {prov.detectedCapabilities.length > 0 && (
+                          <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                            {prov.detectedCapabilities.map((cap) => (
+                              <span
+                                key={cap.name}
+                                className="rounded-full border border-[#E2E4EC] bg-white px-2.5 py-0.5 text-[10px] font-medium text-[#0D1F18]"
+                              >
+                                {CAP_LABELS[cap.name] || cap.name} · {cap.count}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+
+                        {prov.sampleModels.length > 0 && (
+                          <div className="mt-3">
+                            <button
+                              type="button"
+                              onClick={() => setExpandedProvId(isExpanded ? null : prov.id)}
+                              className="text-[11px] font-semibold text-[#064734] hover:underline"
+                            >
+                              {isExpanded ? 'Sembunyikan daftar model' : `Lihat ${prov.sampleModels.length} contoh model`}
+                            </button>
+                            {isExpanded && (
+                              <div className="mt-2 divide-y divide-[#ECEEF3] rounded-xl border border-[#E2E4EC] bg-white px-3">
+                                {prov.sampleModels.map((m) => (
+                                  <div key={m.id} className="flex items-center justify-between gap-2 py-2 text-[11px]">
+                                    <div className="min-w-0">
+                                      <p className="truncate font-semibold text-[#0D1F18]">{m.name}</p>
+                                      <p className="truncate font-mono text-[10px] text-[#52605A]">
+                                        {m.id}
+                                      </p>
+                                    </div>
+                                    <span className="shrink-0 font-mono text-[10px] text-[#52605A]">
+                                      {m.capabilities.map((c) => CAP_LABELS[c] || c).join(', ')}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+
+                  {providers.length === 0 && (
+                    <p className="py-10 text-center text-xs text-[#52605A]">
+                      Belum ada provider custom. Tambahkan Base URL dan API Key di sebelah kiri.
+                    </p>
+                  )}
+                </div>
+              </section>
             </div>
-          </div>
-        )}
+          )}
+        </div>
       </main>
+
+      {/* Ban User Centered Modal */}
+      {banTarget &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="ban-modal-title"
+            className="fixed inset-0 z-[120] flex items-center justify-center bg-[#0D1F18]/50 p-4 backdrop-blur-xs"
+            onClick={() => setBanTarget(null)}
+          >
+            <form
+              onSubmit={(e) => void handleBanSubmit(e)}
+              onClick={(e) => e.stopPropagation()}
+              className="animate-cerra-panel w-full max-w-md rounded-3xl border border-[#E2E4EC] bg-white p-6 shadow-[0_28px_70px_-24px_rgba(13,31,24,0.45)]"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h3 id="ban-modal-title" className="text-lg font-semibold text-[#0D1F18]">
+                    Banned Pengguna
+                  </h3>
+                  <p className="mt-0.5 text-xs text-[#52605A]">{banTarget.email}</p>
+                </div>
+                <button
+                  type="button"
+                  aria-label="Tutup"
+                  onClick={() => setBanTarget(null)}
+                  className="flex h-8 w-8 items-center justify-center rounded-full text-[#52605A] hover:bg-[#F7F7FF]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="mt-5 space-y-4">
+                <div>
+                  <label
+                    htmlFor="ban-duration-select"
+                    className="mb-1.5 block text-xs font-medium text-[#52605A]"
+                  >
+                    Durasi
+                  </label>
+                  <div className="relative">
+                    <select
+                      id="ban-duration-select"
+                      value={banDurationHours}
+                      onChange={(e) => setBanDurationHours(Number(e.target.value))}
+                      className="h-12 w-full appearance-none rounded-full border border-[#E2E4EC] bg-[#F7F7FF] pr-10 pl-5 text-sm font-medium focus:border-[#064734] focus:bg-white focus:outline-none"
+                    >
+                      {BAN_DURATION_OPTIONS.map((opt) => (
+                        <option key={opt.label} value={opt.hours}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                    <ChevronDown className="pointer-events-none absolute top-1/2 right-4 h-4 w-4 -translate-y-1/2 text-[#52605A]" />
+                  </div>
+                  {banDurationHours === -1 && (
+                    <input
+                      type="number"
+                      min={1}
+                      max={87600}
+                      value={banCustomHours}
+                      onChange={(e) => setBanCustomHours(e.target.value)}
+                      placeholder="Jumlah jam"
+                      className="mt-2.5 h-11 w-full rounded-full border border-[#E2E4EC] bg-[#F7F7FF] px-4 font-mono text-sm focus:border-[#064734] focus:bg-white focus:outline-none"
+                    />
+                  )}
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="ban-reason-input"
+                    className="mb-1.5 block text-xs font-medium text-[#52605A]"
+                  >
+                    Alasan
+                  </label>
+                  <textarea
+                    id="ban-reason-input"
+                    rows={3}
+                    maxLength={240}
+                    required
+                    value={banReason}
+                    onChange={(e) => setBanReason(e.target.value)}
+                    placeholder="Contoh: Penyalahgunaan API atau spam request."
+                    className="w-full rounded-2xl border border-[#E2E4EC] bg-[#F7F7FF] px-4 py-3 text-sm focus:border-[#064734] focus:bg-white focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="mt-6 flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => setBanTarget(null)}
+                  className="h-11 flex-1 rounded-full border border-[#E2E4EC] bg-white text-sm font-medium text-[#0D1F18] hover:bg-[#F7F7FF]"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={banBusy}
+                  className="h-11 flex-1 rounded-full bg-red-600 text-sm font-semibold text-white hover:bg-red-700 disabled:opacity-60"
+                >
+                  {banBusy ? 'Memproses...' : 'Blokir Akun'}
+                </button>
+              </div>
+            </form>
+          </div>,
+          document.body
+        )}
     </div>
   );
 }
