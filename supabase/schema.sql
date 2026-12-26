@@ -21,6 +21,11 @@ create table if not exists public.users (
 create index if not exists idx_users_email on public.users (lower(email));
 create index if not exists idx_users_clerk_id on public.users (clerk_user_id);
 
+alter table public.users
+  add column if not exists username text,
+  add column if not exists language text not null default 'id',
+  add column if not exists theme text not null default 'light';
+
 -- 2. Password reset tokens (slug 20 karakter, sekali pakai, tanpa batas waktu)
 create table if not exists public.password_reset_tokens (
   slug text primary key,

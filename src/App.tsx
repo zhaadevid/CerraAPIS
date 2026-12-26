@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { Menu, Wallet } from 'lucide-react';
 import type {
   CerraModel,
@@ -12,15 +12,11 @@ import type {
   WalletSnapshot,
 } from './lib/types';
 import {
-  clearActiveUserPreference,
   createInitialState,
   deriveProfileFromEmail,
   estimateTokensFromBalance,
   formatIDR,
   getTodayDateKey,
-  loadState,
-  loadUserState,
-  saveState,
   syncDailySpendWindow,
 } from './lib/store';
 import { SidebarNav } from './components/SidebarNav';
@@ -71,15 +67,28 @@ const RESET_SLUG_PATH_RE = /^\/([A-Za-z0-9_-]{20})\/?$/;
 
 function isAdminPortalLocation(): boolean {
   try {
-    const path = window.location.pathname.toLowerCase();
-    if (path === '/role/admin' || path === '/role/admin/') return true;
-    if (path === '/sso-callback' && sessionStorage.getItem('cerra_admin_sso_pending') === '1') {
+    const path = window.location.pathname.toLowerCase().replace(/\/+$/, '') || '/';
+    if (path === '/role/admin') return true;
+    const hasAdminSsoCookie = document.cookie
+      .split(';')
+      .some((part) => part.trim() === 'cerra_admin_sso=1');
+    if (path === '/sso-callback' && hasAdminSsoCookie) {
       return true;
     }
   } catch {
     // Ignore URL errors
   }
   return false;
+}
+
+function isUserSsoCallbackPath(): boolean {
+  try {
+    if (!isClerkEnabled) return false;
+    const path = window.location.pathname.toLowerCase().replace(/\/+$/, '') || '/';
+    return path === '/sso-callback' && !isAdminPortalLocation();
+  } catch {
+    return false;
+  }
 }
 
 const TAB_PATHS: Record<TabKey, string> = {
@@ -202,8 +211,8 @@ function readInitialView(isAuthenticated: boolean): {
 }
 
 export default function App() {
-  const [state, setState] = useState<CerraState>(() => loadState());
-  const [initialRoute] = useState(() => readInitialView(Boolean(loadState().authenticated)));
+  const [state, setState] = useState<CerraState>(() => createInitialState());
+  const [initialRoute] = useState(() => readInitialView(false));
   const [appView, setAppView] = useState<AppView>(initialRoute.view);
   const [authMode, setAuthMode] = useState<'login' | 'signup'>(initialRoute.authMode);
   const [activeTab, setActiveTab] = useState<TabKey>(initialRoute.tab);
@@ -213,8 +222,11 @@ export default function App() {
   const [topupInitialTab, setTopupInitialTab] = useState<'summary' | 'add'>('summary');
   const [focusModel, setFocusModel] = useState<string | null>(null);
   const [clerkSignOutPending, setClerkSignOutPending] = useState(false);
+  const [ssoCallbackPending, setSsoCallbackPending] = useState<boolean>(() => isUserSsoCallbackPath());
   const [serverSessionChecked, setServerSessionChecked] = useState(false);
   const [serverSessionValid, setServerSessionValid] = useState(false);
+  const stateAuthenticatedRef = useRef(Boolean(state.authenticated));
+  stateAuthenticatedRef.current = Boolean(state.authenticated);
   const [notFoundPath, setNotFoundPath] = useState<string | null>(() => {
     try {
       const path = window.location.pathname;
@@ -229,14 +241,9 @@ export default function App() {
     return { token: slug, email: '', loading: true };
   });
 
-  useEffect(() => {
-    saveState(state);
-  }, [state]);
-
   const handleSessionExpired = useCallback(() => {
     setServerSessionChecked(true);
     setServerSessionValid(false);
-    clearActiveUserPreference();
     setState((prev) => ({
       ...createInitialState('', {
         language: prev.profile.language,
@@ -258,65 +265,152 @@ export default function App() {
     }
   }, []);
 
-  // Always verify server session cookie on mount/auth change (prevents stale localStorage login without cookie)
+  const fetchServerConversations = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const res = await fetch('/api/conversations', {
+        credentials: 'include',
+        cache: 'no-store',
+        signal,
+      });
+      if (res.status === 401) {
+        if (!isClerkEnabled && stateAuthenticatedRef.current) {
+          handleSessionExpired();
+        }
+        return;
+      }
+      if (!res.ok) return;
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        items?: ChatConversation[];
+      } | null;
+      if (json?.ok && Array.isArray(json.items)) {
+        setState((prev) => ({
+          ...prev,
+          conversations: json.items!,
+        }));
+      }
+    } catch {
+      // Ignore aborted/offline fetch
+    }
+  }, [handleSessionExpired]);
+
+  // Verify server session cookie & preferences on initial load — never re-fires mid-login
   useEffect(() => {
+    if (ssoCallbackPending) return;
     if (state.loggedOut) {
       setServerSessionChecked(true);
       setServerSessionValid(false);
       return;
     }
     let active = true;
-    fetch('/api/auth/me', { credentials: 'include', cache: 'no-store' })
+    const abortCtrl = new AbortController();
+    fetch('/api/auth/me', {
+      credentials: 'include',
+      cache: 'no-store',
+      signal: abortCtrl.signal,
+    })
       .then(async (res) => {
         if (!res.ok) return null;
         return (await res.json()) as {
           ok?: boolean;
           authenticated?: boolean;
+          preferences?: {
+            language?: Language;
+            theme?: ThemeMode;
+          };
           user?: {
             email?: string;
             name?: string;
+            username?: string;
+            language?: Language;
+            theme?: ThemeMode;
             avatarUrl?: string;
             passwordUpdatedAt?: string;
           } | null;
+          sessions?: CerraState['sessions'];
+          loginActivities?: CerraState['loginActivities'];
         };
       })
       .then((json) => {
         if (!active) return;
         setServerSessionChecked(true);
+
+        const prefLang: Language | undefined =
+          json?.user?.language === 'en' || json?.user?.language === 'id'
+            ? json.user.language
+            : json?.preferences?.language === 'en' || json?.preferences?.language === 'id'
+            ? json.preferences.language
+            : undefined;
+        const prefTheme: ThemeMode | undefined =
+          json?.user?.theme === 'dark' || json?.user?.theme === 'light'
+            ? json.user.theme
+            : json?.preferences?.theme === 'dark' || json?.preferences?.theme === 'light'
+            ? json.preferences.theme
+            : undefined;
+
         if (!json?.authenticated || !json.user?.email) {
           setServerSessionValid(false);
-          // If Clerk is not enabled, a missing server session means localStorage auth is stale -> redirect to login immediately
-          if (!isClerkEnabled && state.authenticated) {
+          if (prefLang || prefTheme) {
+            setState((prev) => ({
+              ...prev,
+              profile: {
+                ...prev.profile,
+                language: prefLang ?? prev.profile.language,
+                theme: prefTheme ?? prev.profile.theme,
+              },
+            }));
+          }
+          if (!isClerkEnabled && stateAuthenticatedRef.current) {
             handleSessionExpired();
+          } else if (!isClerkEnabled) {
+            const cleanPath = window.location.pathname.toLowerCase().replace(/\/+$/, '') || '/';
+            if (pathToTabKey(cleanPath)) {
+              try {
+                window.history.replaceState(null, '', '/login');
+              } catch {
+                // Ignore history restriction
+              }
+              setAppView('auth');
+              setAuthMode('login');
+            }
           }
           return;
         }
+
         setServerSessionValid(true);
         const cleanEmail = json.user.email.trim().toLowerCase();
         const derived = deriveProfileFromEmail(cleanEmail);
         setState((prev) => {
           if (prev.loggedOut) return prev;
-          const userState =
+          const base =
             prev.authenticated && prev.profile.email?.toLowerCase() === cleanEmail
               ? prev
-              : loadUserState(cleanEmail, {
-                  language: prev.profile.language,
-                  theme: prev.profile.theme,
+              : createInitialState(cleanEmail, {
+                  language: prefLang ?? prev.profile.language,
+                  theme: prefTheme ?? prev.profile.theme,
                 });
           return {
-            ...userState,
+            ...base,
             authenticated: true,
             loggedOut: false,
+            sessions: Array.isArray(json.sessions) ? json.sessions : base.sessions,
+            loginActivities: Array.isArray(json.loginActivities)
+              ? json.loginActivities
+              : base.loginActivities,
             profile: {
-              ...userState.profile,
+              ...base.profile,
               email: cleanEmail,
-              name: json.user?.name?.trim() || userState.profile.name || derived.name,
-              username: derived.username,
-              avatarUrl: json.user?.avatarUrl ?? userState.profile.avatarUrl,
-              passwordUpdatedAt: json.user?.passwordUpdatedAt || userState.profile.passwordUpdatedAt,
+              name: json.user?.name?.trim() || base.profile.name || derived.name,
+              username: json.user?.username?.trim() || base.profile.username || derived.username,
+              language: prefLang ?? base.profile.language,
+              theme: prefTheme ?? base.profile.theme,
+              avatarUrl: json.user?.avatarUrl ?? base.profile.avatarUrl,
+              passwordUpdatedAt: json.user?.passwordUpdatedAt || base.profile.passwordUpdatedAt,
             },
           };
         });
+        void fetchServerConversations(abortCtrl.signal);
+
         const cleanPath = window.location.pathname.toLowerCase().replace(/\/+$/, '') || '/';
         if (
           cleanPath === '/login' ||
@@ -340,8 +434,9 @@ export default function App() {
       });
     return () => {
       active = false;
+      abortCtrl.abort();
     };
-  }, [state.authenticated, state.loggedOut, handleSessionExpired]);
+  }, [state.loggedOut, ssoCallbackPending, handleSessionExpired, fetchServerConversations]);
 
   useEffect(() => {
     const mode: ThemeMode = state.profile.theme === 'dark' ? 'dark' : 'light';
@@ -633,11 +728,20 @@ export default function App() {
           : prev.telegramBotUrl,
       tokensRemaining: nextFreeRemaining + estimateTokensFromBalance(nextBalance),
       deposits: Array.isArray(wallet.deposits) ? wallet.deposits : prev.deposits,
+      dailySpend:
+        Array.isArray(wallet.dailySpend) && wallet.dailySpend.length > 0
+          ? syncDailySpendWindow(wallet.dailySpend, new Date())
+          : prev.dailySpend,
+      topModels: Array.isArray(wallet.topModels) ? wallet.topModels : prev.topModels,
+      sessions: Array.isArray(wallet.sessions) ? wallet.sessions : prev.sessions,
+      loginActivities: Array.isArray(wallet.loginActivities)
+        ? wallet.loginActivities
+        : prev.loginActivities,
     };
   }
 
   useEffect(() => {
-    if (!state.authenticated || !state.profile.email) return;
+    if (!state.authenticated || !state.profile.email || !serverSessionValid) return;
     let active = true;
     const syncWallet = () => {
       fetch('/api/wallet', { credentials: 'include', cache: 'no-store' })
@@ -787,13 +891,13 @@ export default function App() {
     setState((prev) => applyWalletSnapshot(prev, wallet));
   }
 
-  function handleUpdateProfile(patch: {
+  async function handleUpdateProfile(patch: {
     name?: string;
     username?: string;
     email?: string;
     language?: Language;
     theme?: ThemeMode;
-  }) {
+  }): Promise<boolean> {
     const { email: _ignoredEmail, ...safePatch } = patch;
     void _ignoredEmail;
     setState((prev) => ({
@@ -803,16 +907,103 @@ export default function App() {
         ...safePatch,
       },
     }));
+
+    if (!stateAuthenticatedRef.current) {
+      if (safePatch.language !== undefined || safePatch.theme !== undefined) {
+        try {
+          await fetch('/api/preferences', {
+            method: 'POST',
+            credentials: 'include',
+            cache: 'no-store',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              language: safePatch.language,
+              theme: safePatch.theme,
+            }),
+          });
+        } catch {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    try {
+      const res = await fetch('/api/user/profile', {
+        method: 'PATCH',
+        credentials: 'include',
+        cache: 'no-store',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(safePatch),
+      });
+      if (res.status === 401) {
+        handleSessionExpired();
+        return false;
+      }
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        user?: {
+          name?: string;
+          username?: string;
+          language?: Language;
+          theme?: ThemeMode;
+          avatarUrl?: string;
+          passwordUpdatedAt?: string;
+        };
+      };
+      if (!res.ok || !json.ok) {
+        return false;
+      }
+      if (json.user) {
+        setState((prev) => ({
+          ...prev,
+          profile: {
+            ...prev.profile,
+            name: json.user?.name || prev.profile.name,
+            username: json.user?.username || prev.profile.username,
+            language:
+              json.user?.language === 'en' || json.user?.language === 'id'
+                ? json.user.language
+                : prev.profile.language,
+            theme:
+              json.user?.theme === 'dark' || json.user?.theme === 'light'
+                ? json.user.theme
+                : prev.profile.theme,
+            avatarUrl: json.user?.avatarUrl ?? prev.profile.avatarUrl,
+            passwordUpdatedAt: json.user?.passwordUpdatedAt || prev.profile.passwordUpdatedAt,
+          },
+        }));
+      }
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   function handleToggleTheme() {
+    const nextTheme: ThemeMode = state.profile.theme === 'dark' ? 'light' : 'dark';
     setState((prev) => ({
       ...prev,
       profile: {
         ...prev.profile,
-        theme: prev.profile.theme === 'dark' ? 'light' : 'dark',
+        theme: nextTheme,
       },
     }));
+    const url = stateAuthenticatedRef.current ? '/api/user/profile' : '/api/preferences';
+    const method = stateAuthenticatedRef.current ? 'PATCH' : 'POST';
+    fetch(url, {
+      method,
+      credentials: 'include',
+      cache: 'no-store',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ theme: nextTheme }),
+    })
+      .then((res) => {
+        if (res.status === 401 && stateAuthenticatedRef.current) {
+          handleSessionExpired();
+        }
+      })
+      .catch(() => {});
   }
 
   function handleClearAllConversations() {
@@ -820,18 +1011,28 @@ export default function App() {
       ...prev,
       conversations: [],
     }));
+    fetch('/api/conversations', {
+      method: 'DELETE',
+      credentials: 'include',
+      cache: 'no-store',
+    })
+      .then((res) => {
+        if (res.status === 401) {
+          handleSessionExpired();
+        }
+      })
+      .catch(() => {});
   }
 
   const handleAuthSuccess = useCallback((payload: AuthSuccessPayload, opts?: { redirect?: boolean }) => {
     const shouldRedirect = opts?.redirect !== false;
     const cleanEmail = payload.email.trim().toLowerCase();
     const derived = deriveProfileFromEmail(cleanEmail);
-    const nowIso = new Date().toISOString();
+    setSsoCallbackPending(false);
     setServerSessionChecked(true);
     setServerSessionValid(true);
     setState((prev) => {
-      // Load strictly isolated workspace for this email (zero leftover data from another account!)
-      const userState = loadUserState(cleanEmail, {
+      const userState = createInitialState(cleanEmail, {
         language: prev.profile.language,
         theme: prev.profile.theme,
       });
@@ -847,21 +1048,55 @@ export default function App() {
           avatarUrl: payload.avatarUrl ?? userState.profile.avatarUrl,
           passwordUpdatedAt: payload.passwordUpdatedAt || userState.profile.passwordUpdatedAt,
         },
-        loginActivities: [
-          {
-            id: `act_${Date.now()}`,
-            timestamp: nowIso,
-            device: userState.sessions.find((s) => s.current)?.device ?? 'Browser Web',
-            location: window.location.hostname || 'cerrapi.web.id',
-            ip: userState.sessions.find((s) => s.current)?.browser ?? 'Browser Web',
-            method: 'Email',
-            status: 'success' as const,
-          },
-          ...userState.loginActivities,
-        ].slice(0, 12),
       };
     });
-    // Immediately pull authoritative server wallet & Telegram verification status for this account
+
+    // Hydrate full profile, preferences, sessions, loginActivities, wallet, 30d analytics, & conversations from server
+    fetch('/api/auth/me', { credentials: 'include', cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then(
+        (
+          me: {
+            authenticated?: boolean;
+            user?: {
+              name?: string;
+              username?: string;
+              language?: Language;
+              theme?: ThemeMode;
+              avatarUrl?: string;
+              passwordUpdatedAt?: string;
+            };
+            sessions?: CerraState['sessions'];
+            loginActivities?: CerraState['loginActivities'];
+          } | null
+        ) => {
+          if (!me?.authenticated || !me.user) return;
+          setState((prev) => ({
+            ...prev,
+            sessions: Array.isArray(me.sessions) ? me.sessions : prev.sessions,
+            loginActivities: Array.isArray(me.loginActivities)
+              ? me.loginActivities
+              : prev.loginActivities,
+            profile: {
+              ...prev.profile,
+              name: me.user?.name?.trim() || prev.profile.name,
+              username: me.user?.username?.trim() || prev.profile.username,
+              language:
+                me.user?.language === 'en' || me.user?.language === 'id'
+                  ? me.user.language
+                  : prev.profile.language,
+              theme:
+                me.user?.theme === 'dark' || me.user?.theme === 'light'
+                  ? me.user.theme
+                  : prev.profile.theme,
+              avatarUrl: me.user?.avatarUrl ?? prev.profile.avatarUrl,
+              passwordUpdatedAt: me.user?.passwordUpdatedAt || prev.profile.passwordUpdatedAt,
+            },
+          }));
+        }
+      )
+      .catch(() => {});
+
     fetch('/api/wallet', { credentials: 'include', cache: 'no-store' })
       .then((res) => (res.ok ? res.json() : null))
       .then((wallet: (WalletSnapshot & { email?: string; degraded?: boolean }) | null) => {
@@ -870,6 +1105,9 @@ export default function App() {
         }
       })
       .catch(() => {});
+
+    void fetchServerConversations();
+
     if (shouldRedirect) {
       setAppView('app');
       setActiveTab('dashboard');
@@ -881,16 +1119,18 @@ export default function App() {
       }
       window.scrollTo({ top: 0, behavior: 'auto' });
     }
-  }, []);
+  }, [fetchServerConversations]);
 
   function handleLogout() {
-    const logoutEmail = state.profile.email;
-    fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
+    fetch('/api/auth/logout', {
+      method: 'POST',
+      credentials: 'include',
+      cache: 'no-store',
+    }).catch(() => {});
     setServerSessionValid(false);
     if (isClerkEnabled) {
       setClerkSignOutPending(true);
     }
-    clearActiveUserPreference(logoutEmail);
     setState((prev) => ({
       ...createInitialState('', {
         language: prev.profile.language,
@@ -914,6 +1154,29 @@ export default function App() {
       ...prev,
       sessions: prev.sessions.filter((s) => s.id !== sessionId || s.current),
     }));
+    fetch(`/api/user/sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE',
+      credentials: 'include',
+      cache: 'no-store',
+    })
+      .then(async (res) => {
+        if (res.status === 401) {
+          handleSessionExpired();
+          return;
+        }
+        if (!res.ok) return;
+        const json = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          sessions?: CerraState['sessions'];
+        } | null;
+        if (json?.ok && Array.isArray(json.sessions)) {
+          setState((prev) => ({
+            ...prev,
+            sessions: json.sessions!,
+          }));
+        }
+      })
+      .catch(() => {});
   }
 
   function handlePasswordUpdated() {
@@ -947,6 +1210,26 @@ export default function App() {
         conversations: [conv, ...others].slice(0, 25),
       };
     });
+    fetch(`/api/conversations/${encodeURIComponent(conv.id)}`, {
+      method: 'PUT',
+      credentials: 'include',
+      cache: 'no-store',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: conv.title,
+        mode: conv.mode,
+        selectedModel: conv.selectedModel,
+        focusModel: conv.focusModel,
+        updatedAt: conv.updatedAt,
+        messages: conv.messages,
+      }),
+    })
+      .then((res) => {
+        if (res.status === 401) {
+          handleSessionExpired();
+        }
+      })
+      .catch(() => {});
   }
 
   function handleRecordUsage(
@@ -1024,7 +1307,16 @@ export default function App() {
     });
 
     fetch('/api/wallet', { credentials: 'include', cache: 'no-store' })
-      .then((res) => (res.ok ? res.json() : null))
+      .then((res) => {
+        if (res.status === 401) {
+          setServerSessionValid(false);
+          if (!isClerkEnabled) {
+            handleSessionExpired();
+          }
+          return null;
+        }
+        return res.ok ? res.json() : null;
+      })
       .then((wallet: WalletSnapshot | null) => {
         if (!wallet || typeof wallet.balance !== 'number') return;
         handleWalletSynced(wallet);
@@ -1071,31 +1363,39 @@ export default function App() {
     </div>
   );
 
-  const clerkSessionBridge =
-    isClerkEnabled && !state.loggedOut && !serverSessionValid ? (
-      <>
-        <ClerkSignOutListener
-          pending={clerkSignOutPending}
-          onHandled={() => setClerkSignOutPending(false)}
-        />
-        <ClerkAutoSessionSync
-          disabled={Boolean(state.loggedOut) || clerkSignOutPending || serverSessionValid}
-          onSessionRestored={(payload) =>
-            handleAuthSuccess(payload, { redirect: !state.authenticated && appView === 'auth' })
-          }
-          onNotSignedIn={() => {
-            if (state.authenticated && serverSessionChecked && !serverSessionValid) {
-              handleSessionExpired();
-            }
-          }}
-        />
-      </>
-    ) : isClerkEnabled && clerkSignOutPending ? (
+  const shouldMountAutoSync =
+    isClerkEnabled &&
+    !state.loggedOut &&
+    !ssoCallbackPending &&
+    appView !== 'auth' &&
+    serverSessionChecked &&
+    !serverSessionValid &&
+    !clerkSignOutPending;
+
+  const clerkSessionBridge = shouldMountAutoSync ? (
+    <>
       <ClerkSignOutListener
         pending={clerkSignOutPending}
         onHandled={() => setClerkSignOutPending(false)}
       />
-    ) : null;
+      <ClerkAutoSessionSync
+        disabled={false}
+        onSessionRestored={(payload) =>
+          handleAuthSuccess(payload, { redirect: false })
+        }
+        onNotSignedIn={() => {
+          if (stateAuthenticatedRef.current) {
+            handleSessionExpired();
+          }
+        }}
+      />
+    </>
+  ) : isClerkEnabled && clerkSignOutPending ? (
+    <ClerkSignOutListener
+      pending={clerkSignOutPending}
+      onHandled={() => setClerkSignOutPending(false)}
+    />
+  ) : null;
 
   // Full-screen password reset page accessed via 20-char slug URL from Resend email
   if (resetFlow) {
@@ -1154,6 +1454,22 @@ export default function App() {
     );
   }
 
+  // Dedicated /sso-callback handler always runs to completion and transitions straight into /dashboard
+  if (ssoCallbackPending) {
+    return (
+      <AuthPage
+        initialMode="login"
+        signingOut={clerkSignOutPending}
+        onSuccess={handleAuthSuccess}
+        onOpenLegal={(type) => navigateView(type)}
+        onBackToLanding={() => {
+          setSsoCallbackPending(false);
+          navigateView('landing');
+        }}
+      />
+    );
+  }
+
   // Full-screen separate standalone Terms of Service / Privacy Policy pages
   if (appView === 'terms' || appView === 'privacy') {
     return (
@@ -1185,35 +1501,34 @@ export default function App() {
     );
   }
 
+  // Hold protected/auth routes behind spinner while initial server session check completes (prevents /login flash on refresh)
+  if (!serverSessionChecked) {
+    return routeFallback;
+  }
+
   // Login / Sign Up page (skip immediately if already authenticated)
   if (!resetFlow && appView === 'auth' && !state.authenticated) {
     return (
-      <>
-        {clerkSessionBridge}
-        <AuthPage
-          initialMode={authMode}
-          signingOut={clerkSignOutPending}
-          onSuccess={handleAuthSuccess}
-          onOpenLegal={(type) => navigateView(type)}
-          onBackToLanding={() => navigateView('landing')}
-        />
-      </>
+      <AuthPage
+        initialMode={authMode}
+        signingOut={clerkSignOutPending}
+        onSuccess={handleAuthSuccess}
+        onOpenLegal={(type) => navigateView(type)}
+        onBackToLanding={() => navigateView('landing')}
+      />
     );
   }
 
   // Block any unauthenticated access to dashboard, chat, models, topup, profile, apikeys, docs (no demo mode)
   if (!resetFlow && !state.authenticated) {
     return (
-      <>
-        {clerkSessionBridge}
-        <AuthPage
-          initialMode={authMode}
-          signingOut={clerkSignOutPending}
-          onSuccess={handleAuthSuccess}
-          onOpenLegal={(type) => navigateView(type)}
-          onBackToLanding={() => navigateView('landing')}
-        />
-      </>
+      <AuthPage
+        initialMode={authMode}
+        signingOut={clerkSignOutPending}
+        onSuccess={handleAuthSuccess}
+        onOpenLegal={(type) => navigateView(type)}
+        onBackToLanding={() => navigateView('landing')}
+      />
     );
   }
 
@@ -1236,11 +1551,19 @@ export default function App() {
             onSaveConversation={handleSaveConversation}
             onClearAllConversations={handleClearAllConversations}
             onRecordUsage={handleRecordUsage}
-            onChangeLanguage={(lang) => handleUpdateProfile({ language: lang })}
+            onChangeLanguage={(lang) => {
+              void handleUpdateProfile({ language: lang });
+            }}
             onToggleTheme={handleToggleTheme}
             onExit={() => handleTabChange('dashboard')}
             onGoTopupAdd={openTopupAdd}
             onLogout={handleLogout}
+            onSessionExpired={() => {
+              setServerSessionValid(false);
+              if (!isClerkEnabled) {
+                handleSessionExpired();
+              }
+            }}
           />
         </Suspense>
       </>
@@ -1260,6 +1583,12 @@ export default function App() {
               setActiveTab('profile');
               syncTabPath('profile');
               window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+            onSessionExpired={() => {
+              setServerSessionValid(false);
+              if (!isClerkEnabled) {
+                handleSessionExpired();
+              }
             }}
           />
         </Suspense>
@@ -1398,6 +1727,12 @@ export default function App() {
                   state={state}
                   initialTab={topupInitialTab}
                   onWalletSynced={handleWalletSynced}
+                  onSessionExpired={() => {
+                    setServerSessionValid(false);
+                    if (!isClerkEnabled) {
+                      handleSessionExpired();
+                    }
+                  }}
                 />
               )}
               {activeTab === 'profile' && (
@@ -1407,6 +1742,12 @@ export default function App() {
                   onRevokeSession={handleRevokeSession}
                   onOpenApiKeys={openApiKeysPage}
                   onLogout={handleLogout}
+                  onSessionExpired={() => {
+                    setServerSessionValid(false);
+                    if (!isClerkEnabled) {
+                      handleSessionExpired();
+                    }
+                  }}
                 />
               )}
             </Suspense>

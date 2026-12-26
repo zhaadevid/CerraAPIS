@@ -110,6 +110,9 @@ export interface SupabaseUserRow {
   clerk_user_id: string | null;
   name: string;
   email: string;
+  username?: string | null;
+  language?: string | null;
+  theme?: string | null;
   password_salt: string | null;
   password_hash: string | null;
   avatar_url: string | null;
@@ -1615,6 +1618,240 @@ export async function recordSupabaseApiKeyUsage(
     })
     .eq('id', id);
 }
+
+export async function updateSupabaseUserProfile(
+  email: string,
+  patch: {
+    name?: string;
+    username?: string;
+    language?: 'id' | 'en';
+    theme?: 'light' | 'dark';
+  }
+): Promise<SupabaseUserRow | null> {
+  const client = getSupabaseAdmin();
+  if (!client || !isStrictEmail(email)) return null;
+
+  const cleanEmail = email.trim().toLowerCase();
+  const nowIso = new Date().toISOString();
+  const updateBody: Record<string, unknown> = {
+    updated_at: nowIso,
+  };
+  if (typeof patch.name === 'string' && patch.name.trim()) {
+    updateBody.name = patch.name.trim().slice(0, 120);
+  }
+  if (typeof patch.username === 'string' && patch.username.trim()) {
+    updateBody.username = patch.username.trim().slice(0, 80);
+  }
+  if (patch.language === 'id' || patch.language === 'en') {
+    updateBody.language = patch.language;
+  }
+  if (patch.theme === 'light' || patch.theme === 'dark') {
+    updateBody.theme = patch.theme;
+  }
+
+  const { data, error } = await client
+    .from('users')
+    .update(updateBody)
+    .eq('email', cleanEmail)
+    .select('*')
+    .maybeSingle();
+
+  if (error) {
+    // Gracefully fall back if older DB schema doesn't yet have username/language/theme columns
+    if ((error as { code?: string }).code === '42703') {
+      const fallbackBody: Record<string, unknown> = { updated_at: nowIso };
+      if (typeof updateBody.name === 'string') fallbackBody.name = updateBody.name;
+      const fallback = await client
+        .from('users')
+        .update(fallbackBody)
+        .eq('email', cleanEmail)
+        .select('*')
+        .maybeSingle();
+      return (fallback.data as SupabaseUserRow | null) ?? null;
+    }
+    return null;
+  }
+
+  return (data as SupabaseUserRow | null) ?? null;
+}
+
+export interface SupabaseConversationRow {
+  id: string;
+  user_id: string;
+  title: string;
+  mode: string;
+  selected_model: string | null;
+  focus_model: string | null;
+  messages: unknown[];
+  created_at: string;
+  updated_at: string;
+}
+
+export async function listSupabaseConversations(
+  userId: string
+): Promise<SupabaseConversationRow[]> {
+  const client = getSupabaseAdmin();
+  if (!client || !userId) return [];
+  const { data, error } = await client
+    .from('conversations')
+    .select('*')
+    .eq('user_id', userId)
+    .order('updated_at', { ascending: false })
+    .limit(25);
+  if (error || !Array.isArray(data)) return [];
+  return data as SupabaseConversationRow[];
+}
+
+export async function upsertSupabaseConversation(input: {
+  userId: string;
+  id: string;
+  title: string;
+  mode: string;
+  selectedModel?: string | null;
+  focusModel?: string | null;
+  messages: unknown[];
+  updatedAt?: string;
+}): Promise<boolean> {
+  const client = getSupabaseAdmin();
+  if (!client || !input.userId || !input.id) return false;
+  const nowIso = input.updatedAt || new Date().toISOString();
+  const { error } = await client.from('conversations').upsert(
+    {
+      id: input.id.slice(0, 80),
+      user_id: input.userId,
+      title: (input.title || 'New Chat').slice(0, 120),
+      mode: input.mode || 'balanced',
+      selected_model: input.selectedModel ? input.selectedModel.slice(0, 120) : null,
+      focus_model: input.focusModel ? input.focusModel.slice(0, 120) : null,
+      messages: Array.isArray(input.messages) ? input.messages.slice(-200) : [],
+      updated_at: nowIso,
+    },
+    { onConflict: 'id' }
+  );
+  return !error;
+}
+
+export async function deleteSupabaseConversation(
+  userId: string,
+  id: string
+): Promise<boolean> {
+  const client = getSupabaseAdmin();
+  if (!client || !userId || !id) return false;
+  const { error } = await client
+    .from('conversations')
+    .delete()
+    .eq('id', id)
+    .eq('user_id', userId);
+  return !error;
+}
+
+export async function clearSupabaseConversations(userId: string): Promise<boolean> {
+  const client = getSupabaseAdmin();
+  if (!client || !userId) return false;
+  const { error } = await client.from('conversations').delete().eq('user_id', userId);
+  return !error;
+}
+
+export interface SupabaseMemoryRow {
+  id: string;
+  user_id: string;
+  text: string;
+  created_at: string;
+}
+
+export async function listSupabaseMemories(
+  userId: string
+): Promise<SupabaseMemoryRow[]> {
+  const client = getSupabaseAdmin();
+  if (!client || !userId) return [];
+  const { data, error } = await client
+    .from('memories')
+    .select('*')
+    .eq('user_id', userId)
+    .order('created_at', { ascending: false })
+    .limit(40);
+  if (error || !Array.isArray(data)) return [];
+  return data as SupabaseMemoryRow[];
+}
+
+export async function insertSupabaseMemory(input: {
+  userId: string;
+  id: string;
+  text: string;
+  createdAt?: string;
+}): Promise<SupabaseMemoryRow | null> {
+  const client = getSupabaseAdmin();
+  if (!client || !input.userId || !input.id || !input.text.trim()) return null;
+
+  const cleanText = input.text.trim().slice(0, 260);
+  const existing = await listSupabaseMemories(input.userId);
+  const duplicate = existing.find(
+    (m) => m.text.trim().toLowerCase() === cleanText.toLowerCase()
+  );
+  if (duplicate) return duplicate;
+
+  const { data, error } = await client
+    .from('memories')
+    .insert({
+      id: input.id.slice(0, 80),
+      user_id: input.userId,
+      text: cleanText,
+      created_at: input.createdAt || new Date().toISOString(),
+    })
+    .select('*')
+    .single();
+  if (error || !data) return null;
+  return data as SupabaseMemoryRow;
+}
+
+export async function deleteSupabaseMemory(
+  userId: string,
+  id: string
+): Promise<boolean> {
+  const client = getSupabaseAdmin();
+  if (!client || !userId || !id) return false;
+  const { error } = await client
+    .from('memories')
+    .delete()
+    .eq('id', id)
+    .eq('user_id', userId);
+  return !error;
+}
+
+export async function getSupabaseUserAnalytics(
+  userId: string,
+  days = 30
+): Promise<{
+  logs: Array<{
+    modelId: string;
+    provider: string;
+    totalTokens: number;
+    costIdr: number;
+    createdAt: string;
+  }>;
+}> {
+  const client = getSupabaseAdmin();
+  if (!client || !userId) return { logs: [] };
+  const cutoffIso = new Date(Date.now() - Math.max(1, days) * 24 * 60 * 60 * 1000).toISOString();
+  const { data, error } = await client
+    .from('usage_logs')
+    .select('model_id, provider, total_tokens, cost_idr, created_at')
+    .eq('user_id', userId)
+    .gte('created_at', cutoffIso)
+    .order('created_at', { ascending: false })
+    .limit(5000);
+  if (error || !Array.isArray(data)) return { logs: [] };
+  return {
+    logs: data.map((row) => ({
+      modelId: String(row.model_id || 'cerra-ai'),
+      provider: String(row.provider || 'Cerra AI'),
+      totalTokens: Math.max(0, Number(row.total_tokens) || 0),
+      costIdr: Math.max(0, Number(row.cost_idr) || 0),
+      createdAt: String(row.created_at || new Date().toISOString()),
+    })),
+  };
+}
+
 
 
 

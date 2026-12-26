@@ -91,6 +91,7 @@ interface CerraAIViewProps {
   onExit: () => void;
   onGoTopupAdd: () => void;
   onLogout: () => void;
+  onSessionExpired?: () => void;
 }
 
 interface PendingAttachment {
@@ -101,14 +102,6 @@ interface PendingAttachment {
   data: string;
   previewUrl?: string;
   size: number;
-}
-
-const MEMORIES_STORAGE_PREFIX = 'cerra_ai_memories_v2:';
-const LEGACY_MEMORIES_STORAGE_KEY = 'cerra_ai_memories_v1';
-
-function getMemoriesStorageKey(email?: string): string {
-  const clean = (email || '').trim().toLowerCase();
-  return clean ? `${MEMORIES_STORAGE_PREFIX}${clean}` : '';
 }
 
 const CERRA_SUPPORT_URL = 'https://cerrapi.web.id/';
@@ -295,6 +288,7 @@ export function CerraAIView({
   onExit,
   onGoTopupAdd,
   onLogout,
+  onSessionExpired,
 }: CerraAIViewProps) {
   const t = getCopy(language).chat;
 
@@ -340,19 +334,8 @@ export function CerraAIView({
     Record<string, { assistantId: string; status: string }>
   >({});
 
-  // Persistent AI Memory state (isolated per account email)
-  const [memories, setMemories] = useState<AiMemoryItem[]>(() => {
-    try {
-      window.localStorage.removeItem(LEGACY_MEMORIES_STORAGE_KEY);
-      const key = getMemoriesStorageKey(profile.email);
-      if (!key) return [];
-      const raw = window.localStorage.getItem(key);
-      const parsed = raw ? JSON.parse(raw) : [];
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
-  });
+  // Persistent AI Memory state (loaded strictly from server per authenticated account)
+  const [memories, setMemories] = useState<AiMemoryItem[]>([]);
 
 
   // Composer + menu (File, Deep Research, Image, Video, Voice, Transcribe, Music)
@@ -473,24 +456,24 @@ export function CerraAIView({
 
   // Sync persistent AI memories from server (strictly scoped to signed-in account)
   const refreshMemories = useCallback(() => {
-    const key = getMemoriesStorageKey(profile.email);
-    if (!key) {
+    if (!profile.email) {
       setMemories([]);
       return;
     }
     fetch('/api/memories', { credentials: 'include', cache: 'no-store' })
-      .then((r) => (r.ok ? r.json() : null))
+      .then((r) => {
+        if (r.status === 401) {
+          onSessionExpired?.();
+          return null;
+        }
+        return r.ok ? r.json() : null;
+      })
       .then((json: { ok?: boolean; items?: AiMemoryItem[] } | null) => {
         if (!json || !Array.isArray(json.items)) return;
         setMemories(json.items);
-        try {
-          window.localStorage.setItem(key, JSON.stringify(json.items));
-        } catch {
-          // Ignore storage quota issues
-        }
       })
       .catch(() => {});
-  }, [profile.email]);
+  }, [profile.email, onSessionExpired]);
 
   useEffect(() => {
     refreshMemories();
@@ -1118,6 +1101,10 @@ export function CerraAIView({
           signal: controller.signal,
           body: JSON.stringify(bodyPayload),
         });
+        if (res.status === 401) {
+          onSessionExpired?.();
+          return;
+        }
         const json = (await res.json().catch(() => ({}))) as {
           ok?: boolean;
           code?: number;
@@ -1320,6 +1307,12 @@ export function CerraAIView({
           language,
         }),
       });
+
+      if (response.status === 401) {
+        stopConvRaf();
+        onSessionExpired?.();
+        return;
+      }
 
       if (response.status === 402) {
         stopConvRaf();

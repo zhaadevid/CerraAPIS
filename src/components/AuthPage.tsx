@@ -413,23 +413,33 @@ export function ClerkAutoSessionSync({
 }) {
   const { isLoaded, isSignedIn, getToken } = useAuth();
   const { user } = useUser();
-  const restoredRef = useRef<string | null>(null);
+  const attemptedRef = useRef<string | null>(null);
   const notSignedNotifiedRef = useRef(false);
+  const onRestoredRef = useRef(onSessionRestored);
+  const onNotSignedInRef = useRef(onNotSignedIn);
+
+  useEffect(() => {
+    onRestoredRef.current = onSessionRestored;
+  }, [onSessionRestored]);
+
+  useEffect(() => {
+    onNotSignedInRef.current = onNotSignedIn;
+  }, [onNotSignedIn]);
 
   useEffect(() => {
     if (disabled || !isLoaded) return;
     if (!isSignedIn) {
       if (!notSignedNotifiedRef.current) {
         notSignedNotifiedRef.current = true;
-        onNotSignedIn?.();
+        onNotSignedInRef.current?.();
       }
       return;
     }
     notSignedNotifiedRef.current = false;
     if (!user) return;
     const primaryEmail = user.primaryEmailAddress?.emailAddress?.trim().toLowerCase();
-    if (!primaryEmail || restoredRef.current === user.id) return;
-    restoredRef.current = user.id;
+    if (!primaryEmail || attemptedRef.current === user.id) return;
+    attemptedRef.current = user.id;
 
     const fullName =
       user.fullName?.trim() ||
@@ -438,13 +448,16 @@ export function ClerkAutoSessionSync({
 
     void (async () => {
       try {
-        const token = await getToken();
+        let token = await getToken();
         if (!token) {
-          restoredRef.current = null;
-          onNotSignedIn?.();
+          await new Promise((r) => setTimeout(r, 200));
+          token = await getToken({ skipCache: true });
+        }
+        if (!token) {
+          onNotSignedInRef.current?.();
           return;
         }
-        const res = await fetch('/api/auth/clerk-sync', {
+        let res = await fetch('/api/auth/clerk-sync', {
           method: 'POST',
           credentials: 'include',
           cache: 'no-store',
@@ -456,21 +469,37 @@ export function ClerkAutoSessionSync({
             name: fullName,
           }),
         });
+        if (res.status === 401) {
+          const freshToken = await getToken({ skipCache: true });
+          if (freshToken) {
+            res = await fetch('/api/auth/clerk-sync', {
+              method: 'POST',
+              credentials: 'include',
+              cache: 'no-store',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${freshToken}`,
+              },
+              body: JSON.stringify({
+                name: fullName,
+              }),
+            });
+          }
+        }
         if (!res.ok) {
-          restoredRef.current = null;
-          onNotSignedIn?.();
+          onNotSignedInRef.current?.();
           return;
         }
-        onSessionRestored({
+        onRestoredRef.current({
           email: primaryEmail,
           name: fullName,
           avatarUrl: user.imageUrl || undefined,
         });
       } catch {
-        restoredRef.current = null;
+        onNotSignedInRef.current?.();
       }
     })();
-  }, [disabled, isLoaded, isSignedIn, user, getToken, onSessionRestored, onNotSignedIn]);
+  }, [disabled, isLoaded, isSignedIn, user, getToken]);
 
   return null;
 }
@@ -508,9 +537,10 @@ function ClerkAuthFlow({
   onOpenLegal,
   onBackToLanding,
 }: AuthPageProps) {
+  const clerk = useClerk();
   const { signUp } = useSignUp();
   const { signIn } = useSignIn();
-  const { getToken, isSignedIn } = useAuth();
+  const { getToken, isLoaded, isSignedIn } = useAuth();
   const { user } = useUser();
 
   const [mode, setMode] = useState<'signup' | 'login'>(initialMode);
@@ -524,57 +554,198 @@ function ClerkAuthFlow({
   const [error, setError] = useState('');
   const [isSsoCallback, setIsSsoCallback] = useState<boolean>(() => {
     try {
-      return window.location.pathname === '/sso-callback';
+      return window.location.pathname.toLowerCase().replace(/\/+$/, '') === '/sso-callback';
     } catch {
       return false;
     }
   });
+  const [ssoCompletedInClerk, setSsoCompletedInClerk] = useState(false);
+  const [ssoTick, setSsoTick] = useState(0);
   const syncedUserRef = useRef<string | null>(null);
+  const isSignedInRef = useRef(Boolean(isSignedIn));
+  const onSuccessRef = useRef(onSuccess);
 
-  async function syncWithBackend(userEmail: string, userName?: string) {
+  useEffect(() => {
+    isSignedInRef.current = Boolean(isSignedIn || clerk.session);
+  }, [isSignedIn, clerk.session]);
+
+  useEffect(() => {
+    onSuccessRef.current = onSuccess;
+  }, [onSuccess]);
+
+  async function syncWithBackend(
+    userEmail: string,
+    userName?: string
+  ): Promise<{ ok: boolean; error?: string }> {
     try {
-      const token = await getToken();
-      await fetch('/api/auth/clerk-sync', {
+      let token = await getToken();
+      if (!token) {
+        await new Promise((r) => setTimeout(r, 250));
+        token = await getToken({ skipCache: true });
+      }
+      if (!token) {
+        return {
+          ok: false,
+          error: 'Token sesi Clerk belum tersedia. Silakan coba login kembali.',
+        };
+      }
+
+      let res = await fetch('/api/auth/clerk-sync', {
         method: 'POST',
         credentials: 'include',
+        cache: 'no-store',
         headers: {
           'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
           email: userEmail,
           name: userName,
         }),
       });
+
+      if (res.status === 401) {
+        const freshToken = await getToken({ skipCache: true });
+        if (freshToken) {
+          res = await fetch('/api/auth/clerk-sync', {
+            method: 'POST',
+            credentials: 'include',
+            cache: 'no-store',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${freshToken}`,
+            },
+            body: JSON.stringify({
+              email: userEmail,
+              name: userName,
+            }),
+          });
+        }
+      }
+
+      if (!res.ok) {
+        const json = (await res.json().catch(() => ({}))) as { error?: string };
+        return {
+          ok: false,
+          error: json.error || `Gagal menyinkronkan sesi dengan server (HTTP ${res.status}).`,
+        };
+      }
+
+      return { ok: true };
     } catch {
-      // Non-fatal; user still proceeds after Clerk verifies identity
+      return {
+        ok: false,
+        error: 'Tidak dapat terhubung ke server autentikasi. Silakan coba lagi.',
+      };
     }
   }
 
+  // If HandleSSOCallback finished activating session, wait briefly for clerk.user hydration before giving up
+  useEffect(() => {
+    if (!isSsoCallback || !ssoCompletedInClerk) return;
+    const activeUser = user || clerk.user;
+    if (activeUser) return;
+
+    let attempts = 0;
+    const timer = window.setInterval(() => {
+      attempts += 1;
+      if (clerk.user) {
+        window.clearInterval(timer);
+        setSsoTick((t) => t + 1);
+        return;
+      }
+      if (attempts >= 35) {
+        window.clearInterval(timer);
+        try {
+          window.history.replaceState({}, '', '/login');
+        } catch {
+          // Ignore history restriction
+        }
+        setIsSsoCallback(false);
+        setSsoCompletedInClerk(false);
+        setError('Sesi Google selesai diverifikasi, silakan muat ulang atau klik Login with Google kembali.');
+      }
+    }, 150);
+
+    return () => window.clearInterval(timer);
+  }, [isSsoCallback, ssoCompletedInClerk, user, clerk]);
+
   // Complete session handoff automatically after Google SSO redirect or existing Clerk sign-in
   useEffect(() => {
-    if (signingOut || !isSignedIn || !user) return;
-    const primaryEmail = user.primaryEmailAddress?.emailAddress?.trim().toLowerCase();
-    if (!primaryEmail || syncedUserRef.current === user.id) return;
-    syncedUserRef.current = user.id;
+    const activeUser = user || clerk.user;
+    const signedInReady = Boolean(isSignedIn || (ssoCompletedInClerk && clerk.session));
+    if (signingOut || !isLoaded || !signedInReady || !activeUser) return;
+
+    const primaryEmail = activeUser.primaryEmailAddress?.emailAddress?.trim().toLowerCase();
+    if (!primaryEmail || syncedUserRef.current === activeUser.id) return;
+    syncedUserRef.current = activeUser.id;
 
     const fullName =
-      user.fullName?.trim() ||
-      [user.firstName, user.lastName].filter(Boolean).join(' ').trim() ||
+      activeUser.fullName?.trim() ||
+      [activeUser.firstName, activeUser.lastName].filter(Boolean).join(' ').trim() ||
       undefined;
 
     void (async () => {
-      await syncWithBackend(primaryEmail, fullName);
-      onSuccess({
+      const result = await syncWithBackend(primaryEmail, fullName);
+      if (!result.ok) {
+        if (isSsoCallback) {
+          try {
+            window.history.replaceState({}, '', '/login');
+          } catch {
+            // Ignore history restriction
+          }
+          setIsSsoCallback(false);
+          setSsoCompletedInClerk(false);
+        }
+        setError(result.error || 'Gagal memverifikasi sesi akun dengan server.');
+        setLoading(false);
+        return;
+      }
+
+      onSuccessRef.current({
         email: primaryEmail,
         name: fullName,
-        avatarUrl: user.imageUrl || undefined,
+        avatarUrl: activeUser.imageUrl || undefined,
       });
     })();
-  }, [signingOut, isSignedIn, user]);
+  }, [signingOut, isLoaded, isSignedIn, user, clerk, ssoCompletedInClerk, ssoTick, isSsoCallback]);
 
   async function handleGoogleLogin() {
     setError('');
+    try {
+      const securePart =
+        typeof window !== 'undefined' && window.location.protocol === 'https:'
+          ? '; SameSite=None; Secure'
+          : '; SameSite=Lax';
+      document.cookie = `cerra_admin_sso=; Path=/; Max-Age=0${securePart}`;
+    } catch {
+      // Ignore cookie restrictions
+    }
+
+    const activeUser = user || clerk.user;
+    if (isSignedIn && activeUser) {
+      const primaryEmail = activeUser.primaryEmailAddress?.emailAddress?.trim().toLowerCase();
+      if (primaryEmail) {
+        setLoading(true);
+        const fullName =
+          activeUser.fullName?.trim() ||
+          [activeUser.firstName, activeUser.lastName].filter(Boolean).join(' ').trim() ||
+          undefined;
+        const result = await syncWithBackend(primaryEmail, fullName);
+        setLoading(false);
+        if (result.ok) {
+          onSuccessRef.current({
+            email: primaryEmail,
+            name: fullName,
+            avatarUrl: activeUser.imageUrl || undefined,
+          });
+          return;
+        }
+        setError(result.error || 'Gagal menyinkronkan sesi dengan server.');
+        return;
+      }
+    }
+
     if (!signIn) return;
     setLoading(true);
     try {
@@ -616,7 +787,11 @@ function ClerkAuthFlow({
             setError(extractClerkError(finErr, 'Unable to activate session.'));
             return;
           }
-          await syncWithBackend(cleanedEmail, name.trim());
+          const syncRes = await syncWithBackend(cleanedEmail, name.trim());
+          if (!syncRes.ok) {
+            setError(syncRes.error || 'Gagal menyinkronkan sesi dengan server.');
+            return;
+          }
           onSuccess({ email: cleanedEmail, name: name.trim() });
         } else {
           setError('Verification could not be completed. Please check your code.');
@@ -655,7 +830,11 @@ function ClerkAuthFlow({
             setError(extractClerkError(finErr, 'Unable to activate session.'));
             return;
           }
-          await syncWithBackend(cleanedEmail, name.trim());
+          const syncRes = await syncWithBackend(cleanedEmail, name.trim());
+          if (!syncRes.ok) {
+            setError(syncRes.error || 'Gagal menyinkronkan sesi dengan server.');
+            return;
+          }
           onSuccess({ email: cleanedEmail, name: name.trim() });
           return;
         }
@@ -691,7 +870,11 @@ function ClerkAuthFlow({
           setError(extractClerkError(finErr, 'Unable to activate session.'));
           return;
         }
-        await syncWithBackend(cleanedEmail);
+        const syncRes = await syncWithBackend(cleanedEmail);
+        if (!syncRes.ok) {
+          setError(syncRes.error || 'Gagal menyinkronkan sesi dengan server.');
+          return;
+        }
         onSuccess({ email: cleanedEmail });
       } else {
         setError('Additional sign-in verification is required.');
@@ -707,7 +890,9 @@ function ClerkAuthFlow({
     return (
       <div className="flex min-h-screen flex-col items-center justify-center bg-[#F7F7FF] px-6 text-center text-[#0D1F18]">
         <div className="h-8 w-8 animate-spin rounded-full border-2 border-[#064734]/20 border-t-[#064734]" />
-        <p className="mt-4 text-sm font-medium text-[#0D1F18]">Menyelesaikan login Google...</p>
+        <p className="mt-4 text-sm font-medium text-[#0D1F18]">
+          Menyelesaikan login Google &amp; masuk ke Dashboard...
+        </p>
         <HandleSSOCallback
           navigateToApp={() => {
             try {
@@ -715,24 +900,44 @@ function ClerkAuthFlow({
             } catch {
               // Ignore history errors
             }
-            setIsSsoCallback(false);
+            setSsoCompletedInClerk(true);
           }}
           navigateToSignIn={() => {
+            if (isSignedInRef.current || clerk.session) {
+              try {
+                window.history.replaceState({}, '', '/dashboard');
+              } catch {
+                // Ignore history errors
+              }
+              setSsoCompletedInClerk(true);
+              return;
+            }
             try {
               window.history.replaceState({}, '', '/login');
             } catch {
               // Ignore history errors
             }
             setIsSsoCallback(false);
+            setSsoCompletedInClerk(false);
             setMode('login');
           }}
           navigateToSignUp={() => {
+            if (isSignedInRef.current || clerk.session) {
+              try {
+                window.history.replaceState({}, '', '/dashboard');
+              } catch {
+                // Ignore history errors
+              }
+              setSsoCompletedInClerk(true);
+              return;
+            }
             try {
               window.history.replaceState({}, '', '/signup');
             } catch {
               // Ignore history errors
             }
             setIsSsoCallback(false);
+            setSsoCompletedInClerk(false);
             setMode('signup');
           }}
         />

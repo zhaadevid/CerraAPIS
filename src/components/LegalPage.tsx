@@ -171,10 +171,10 @@ export function LegalPage({ type, language, onBack }: LegalPageProps) {
         },
         {
           id: 'storage-security',
-          title: '4. Storage, Local Cache & Security Controls',
+          title: '4. Server Storage & Security Controls',
           body: [
-            'Core user, wallet, promo, Telegram verification, deposit, and usage records are stored server-side (Supabase PostgreSQL with Row-Level Security restricted to backend service access, or protected local JSON storage).',
-            'Your browser localStorage retains interface preferences (language, light/dark theme) and conversation snapshots for quick loading. Passwords are protected with per-user random salt scrypt hashing, and API keys are hashed with SHA-256.',
+            'Core user profiles, interface preferences, conversation histories, AI memories, wallets, promos, Telegram verification, deposits, active sessions, and usage logs are stored server-side (Supabase PostgreSQL with Row-Level Security restricted to backend service access, or protected server-side storage).',
+            'Your browser only retains essential signed HttpOnly session and preference cookies for seamless reloads across devices. Passwords are protected with per-user random salt scrypt hashing, and API keys are hashed with SHA-256.',
           ],
         },
         {
@@ -220,10 +220,10 @@ export function LegalPage({ type, language, onBack }: LegalPageProps) {
         },
         {
           id: 'penyimpanan-keamanan',
-          title: '4. Penyimpanan & Perlindungan Keamanan',
+          title: '4. Penyimpanan Server & Perlindungan Keamanan',
           body: [
-            'Data inti akun, dompet, deposit, verifikasi Telegram, kode promo, dan log penggunaan disimpan di sisi server (Supabase PostgreSQL dengan Row-Level Security tertutup dari akses browser langsung atau penyimpanan server terproteksi).',
-            'Peramban menyimpan preferensi bahasa, tema terang/gelap, dan salinan riwayat percakapan di localStorage. Kata sandi dilindungi scrypt dengan salt acak dan API Key disimpan dalam bentuk hash SHA-256.',
+            'Profil akun, preferensi bahasa/tema, riwayat obrolan, AI Memory, dompet, deposit, verifikasi Telegram, sesi aktif, kode promo, dan log penggunaan disimpan sepenuhnya di sisi server (Supabase PostgreSQL dengan Row-Level Security tertutup dari akses browser langsung atau penyimpanan server terproteksi).',
+            'Peramban hanya menyimpan cookie sesi HttpOnly dan preferensi bertanda tangan server agar sinkron saat muat ulang. Kata sandi dilindungi scrypt dengan salt acak dan API Key disimpan dalam bentuk hash SHA-256.',
           ],
         },
         {

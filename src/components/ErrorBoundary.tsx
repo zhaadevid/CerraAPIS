@@ -31,13 +31,8 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     window.location.reload();
   };
 
-  handleResetLocal = () => {
-    try {
-      window.localStorage.removeItem('cerra_api_state_v1');
-    } catch {
-      // Ignore storage failures
-    }
-    window.location.reload();
+  handleGoHome = () => {
+    window.location.assign('/');
   };
 
   render() {
@@ -68,10 +63,10 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
             </button>
             <button
               type="button"
-              onClick={this.handleResetLocal}
+              onClick={this.handleGoHome}
               className="inline-flex h-10 flex-1 items-center justify-center rounded-full border border-[#E2E4EC] bg-white px-4 text-xs font-medium text-[#0D1F18] transition-colors hover:border-[#064734]/40 hover:text-[#064734]"
             >
-              Reset Cache Lokal
+              Kembali ke Beranda
             </button>
           </div>
         </div>

@@ -182,6 +182,10 @@ export interface WalletSnapshot {
   email?: string;
   degraded?: boolean;
   deposits: DepositRecord[];
+  dailySpend?: DailySpendPoint[];
+  topModels?: TopModelUsage[];
+  sessions?: ActiveSession[];
+  loginActivities?: LoginActivity[];
 }
 
 export interface CerraState {

@@ -21,10 +21,11 @@ import { getCopy } from '../lib/i18n';
 
 interface ProfileViewProps {
   state: CerraState;
-  onUpdateProfile: (patch: { name?: string; username?: string; email?: string; language?: Language }) => void;
+  onUpdateProfile: (patch: { name?: string; username?: string; email?: string; language?: Language }) => Promise<boolean> | boolean;
   onRevokeSession: (sessionId: string) => void;
   onOpenApiKeys: () => void;
   onLogout: () => void;
+  onSessionExpired?: () => void;
 }
 
 export function ProfileView({
@@ -33,6 +34,7 @@ export function ProfileView({
   onRevokeSession,
   onOpenApiKeys,
   onLogout,
+  onSessionExpired,
 }: ProfileViewProps) {
   const { profile, sessions, loginActivities } = state;
   const lang = profile.language;
@@ -41,6 +43,8 @@ export function ProfileView({
   const derived = deriveProfileFromEmail(profile.email);
   const [name, setName] = useState(profile.name || derived.name);
   const [username, setUsername] = useState(profile.username || derived.username);
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [profileSaveError, setProfileSaveError] = useState('');
   const [savedNotice, setSavedNotice] = useState(false);
   const [avatarErr, setAvatarErr] = useState(false);
   const [langMenuOpen, setLangMenuOpen] = useState(false);
@@ -96,16 +100,32 @@ export function ProfileView({
   const currentLangLabel =
     langOptions.find((item) => item.code === profile.language)?.label || 'Bahasa Indonesia';
 
-  function handleSaveIdentity(e: React.FormEvent) {
+  async function handleSaveIdentity(e: React.FormEvent) {
     e.preventDefault();
+    if (savingProfile) return;
     const cleanName = name.trim() || derived.name;
     const cleanUser = username.trim().replace(/^@+/, '') || derived.username;
-    onUpdateProfile({
-      name: cleanName,
-      username: cleanUser,
-    });
-    setSavedNotice(true);
-    window.setTimeout(() => setSavedNotice(false), 2500);
+    setSavingProfile(true);
+    setProfileSaveError('');
+    setSavedNotice(false);
+    try {
+      const ok = await onUpdateProfile({
+        name: cleanName,
+        username: cleanUser,
+      });
+      if (!ok) {
+        setProfileSaveError(
+          lang === 'en'
+            ? 'Failed to save profile changes to server.'
+            : 'Gagal menyimpan perubahan profil ke server.'
+        );
+        return;
+      }
+      setSavedNotice(true);
+      window.setTimeout(() => setSavedNotice(false), 2500);
+    } finally {
+      setSavingProfile(false);
+    }
   }
 
   async function handleRequestReset() {
@@ -115,9 +135,15 @@ export function ProfileView({
     try {
       const res = await fetch('/api/auth/request-reset', {
         method: 'POST',
+        credentials: 'include',
+        cache: 'no-store',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: profile.email, language: lang }),
       });
+      if (res.status === 401) {
+        onSessionExpired?.();
+        return;
+      }
       const json = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         email?: string;
@@ -225,6 +251,9 @@ export function ProfileView({
           </div>
 
           <div className="flex flex-wrap items-center justify-end gap-3">
+            {profileSaveError && (
+              <span className="text-xs font-medium text-red-600">{profileSaveError}</span>
+            )}
             {savedNotice && (
               <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#064734]">
                 <Check className="h-4 w-4" />
@@ -233,9 +262,10 @@ export function ProfileView({
             )}
             <button
               type="submit"
-              className="h-11 rounded-full bg-[#064734] px-6 text-sm font-medium text-[#F7F7FF] transition-colors hover:bg-[#043627]"
+              disabled={savingProfile}
+              className="h-11 rounded-full bg-[#064734] px-6 text-sm font-medium text-[#F7F7FF] transition-colors hover:bg-[#043627] disabled:opacity-60"
             >
-              {t.saveProfile}
+              {savingProfile ? (lang === 'en' ? 'Saving...' : 'Menyimpan...') : t.saveProfile}
             </button>
           </div>
         </div>

@@ -462,7 +462,11 @@ function ClerkAdminAuthGate({
     if (!signIn) return;
     setLoading(true);
     try {
-      sessionStorage.setItem('cerra_admin_sso_pending', '1');
+      const securePart =
+        typeof window !== 'undefined' && window.location.protocol === 'https:'
+          ? '; SameSite=None; Secure'
+          : '; SameSite=Lax';
+      document.cookie = `cerra_admin_sso=1; Path=/; Max-Age=300${securePart}`;
       const targetRedirect = `${window.location.origin}/role/admin`;
       const { error: ssoErr } = await signIn.sso({
         strategy: 'oauth_google',
@@ -729,7 +733,7 @@ export function AdminDashboardView() {
   const fetchOverview = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
     try {
-      const res = await fetch('/api/admin/overview', { credentials: 'include' });
+      const res = await fetch('/api/admin/overview', { credentials: 'include', cache: 'no-store' });
       if (res.status === 401 || res.status === 403) {
         setAdminUser(null);
         return;

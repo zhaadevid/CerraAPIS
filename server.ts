@@ -13,11 +13,14 @@ import {
   TELEGRAM_BONUS_TOKENS,
   UNVERIFIED_FREE_TOKENS_LIMIT,
   VERIFIED_FREE_TOKENS_LIMIT,
+  clearSupabaseConversations,
   completeSupabaseTelegramVerification,
   consumeSupabaseResetSlug,
   createSupabaseApiKey,
   createSupabaseResetSlug,
   deleteSupabaseApiKey,
+  deleteSupabaseConversation,
+  deleteSupabaseMemory,
   deleteSupabasePromoCode,
   deleteSupabaseResetSlug,
   findSupabaseApiKeyByHash,
@@ -26,8 +29,10 @@ import {
   getOrCreateSupabaseWalletByEmail,
   getSupabaseAdminOverviewData,
   getSupabaseDiagnostics,
+  getSupabaseUserAnalytics,
   giftSupabaseTokensToUsers,
   incrementSupabasePromoCodeUsage,
+  insertSupabaseMemory,
   insertSupabaseUsageLog,
   getSupabasePublicLiveStats,
   isStrictEmail,
@@ -35,6 +40,8 @@ import {
   isSupabaseConfigured,
   listAllSupabaseApiKeys,
   listSupabaseApiKeysByEmail,
+  listSupabaseConversations,
+  listSupabaseMemories,
   listSupabasePromoCodes,
   markSupabaseApiKeyExpired,
   recordSupabaseApiKeyUsage,
@@ -42,7 +49,9 @@ import {
   startSupabaseTelegramVerification,
   toggleSupabaseApiKey,
   toggleSupabasePromoCode,
+  updateSupabaseUserProfile,
   updateSupabaseWalletRow,
+  upsertSupabaseConversation,
   upsertSupabasePromoCode,
   upsertSupabaseUser,
   type SupabaseApiKeyRow,
@@ -124,6 +133,9 @@ app.use((req, res, next) => {
     p.startsWith('/api/wallet') ||
     p.startsWith('/api/keys') ||
     p.startsWith('/api/memories') ||
+    p.startsWith('/api/conversations') ||
+    p.startsWith('/api/user') ||
+    p.startsWith('/api/preferences') ||
     p.startsWith('/api/chat') ||
     p.startsWith('/api/topup') ||
     p.startsWith('/api/telegram') ||
@@ -1070,6 +1082,291 @@ if (
   throw new Error('Invalid server data storage path.');
 }
 
+// ============================================================
+// Server-Side User Meta (Profile, Preferences, Sessions, Activities) & Conversations
+// ============================================================
+const USER_META_FILE = path.resolve(DATA_DIR, 'user-meta-by-user.json');
+const CONVERSATIONS_BY_USER_FILE = path.resolve(DATA_DIR, 'conversations-by-user.json');
+const PREFS_COOKIE_NAME = 'cerra_prefs';
+
+interface StoredSessionRecord {
+  id: string;
+  device: string;
+  browser: string;
+  location: string;
+  ip: string;
+  lastActive: string;
+}
+
+interface StoredLoginActivityRecord {
+  id: string;
+  timestamp: string;
+  device: string;
+  location: string;
+  ip: string;
+  method: string;
+  status: 'success' | 'reset';
+}
+
+interface StoredUserMetaRecord {
+  username?: string;
+  language?: 'id' | 'en';
+  theme?: 'light' | 'dark';
+  sessions: StoredSessionRecord[];
+  loginActivities: StoredLoginActivityRecord[];
+  revokedSessionIds: string[];
+}
+
+interface StoredConversationRecord {
+  id: string;
+  title: string;
+  mode: 'fast' | 'balanced' | 'deep';
+  focusModel?: string;
+  selectedModel?: string;
+  updatedAt: string;
+  messages: unknown[];
+}
+
+let userMetaByUserCache: Record<string, StoredUserMetaRecord> | null = null;
+let conversationsByUserCache: Record<string, StoredConversationRecord[]> | null = null;
+
+function deriveDefaultUsernameFromEmail(email: string): string {
+  const localRaw = (email || '').trim().toLowerCase().split('@')[0] || 'user';
+  return localRaw.replace(/[^a-z0-9._-]/g, '') || 'user';
+}
+
+function loadAllUserMeta(): Record<string, StoredUserMetaRecord> {
+  if (userMetaByUserCache) return userMetaByUserCache;
+  try {
+    if (fs.existsSync(USER_META_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(USER_META_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const clean: Record<string, StoredUserMetaRecord> = {};
+        for (const [k, v] of Object.entries(parsed)) {
+          const emailKey = k.trim().toLowerCase();
+          if (!emailKey || !v || typeof v !== 'object') continue;
+          const raw = v as Partial<StoredUserMetaRecord>;
+          clean[emailKey] = {
+            username: typeof raw.username === 'string' && raw.username.trim() ? raw.username.trim().slice(0, 80) : undefined,
+            language: raw.language === 'en' ? 'en' : raw.language === 'id' ? 'id' : undefined,
+            theme: raw.theme === 'dark' ? 'dark' : raw.theme === 'light' ? 'light' : undefined,
+            sessions: Array.isArray(raw.sessions) ? raw.sessions.slice(0, 15) : [],
+            loginActivities: Array.isArray(raw.loginActivities) ? raw.loginActivities.slice(0, 20) : [],
+            revokedSessionIds: Array.isArray(raw.revokedSessionIds) ? raw.revokedSessionIds.slice(0, 50) : [],
+          };
+        }
+        userMetaByUserCache = clean;
+        return clean;
+      }
+    }
+  } catch {
+    // Ignore corrupt file
+  }
+  userMetaByUserCache = {};
+  return userMetaByUserCache;
+}
+
+function saveAllUserMeta(map: Record<string, StoredUserMetaRecord>): void {
+  userMetaByUserCache = map;
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+    const tmp = path.resolve(DATA_DIR, `user-meta.${process.pid}.${Date.now()}.tmp`);
+    if (!tmp.startsWith(DATA_DIR + path.sep)) return;
+    fs.writeFileSync(tmp, JSON.stringify(map, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, USER_META_FILE);
+  } catch {
+    // Non-fatal fallback
+  }
+}
+
+function getUserMeta(email: string): StoredUserMetaRecord {
+  const clean = email.trim().toLowerCase();
+  const all = loadAllUserMeta();
+  return (
+    all[clean] || {
+      sessions: [],
+      loginActivities: [],
+      revokedSessionIds: [],
+    }
+  );
+}
+
+function updateUserMeta(
+  email: string,
+  updater: (prev: StoredUserMetaRecord) => StoredUserMetaRecord
+): StoredUserMetaRecord {
+  const clean = email.trim().toLowerCase();
+  const all = loadAllUserMeta();
+  const current = all[clean] || { sessions: [], loginActivities: [], revokedSessionIds: [] };
+  const next = updater(current);
+  all[clean] = next;
+  saveAllUserMeta(all);
+  return next;
+}
+
+function isSessionRevoked(email: string, sid?: string): boolean {
+  if (!sid || !email) return false;
+  const meta = getUserMeta(email);
+  return meta.revokedSessionIds.includes(sid);
+}
+
+function parseUserAgentDetails(req: express.Request): {
+  browser: string;
+  device: string;
+  location: string;
+  ip: string;
+} {
+  const ua = req.header('user-agent') || '';
+  let browser = 'Browser Web';
+  if (/Edg\//.test(ua)) browser = 'Microsoft Edge';
+  else if (/Chrome\//.test(ua) && !/Edg\//.test(ua)) browser = 'Google Chrome';
+  else if (/Firefox\//.test(ua)) browser = 'Mozilla Firefox';
+  else if (/Safari\//.test(ua) && !/Chrome\//.test(ua)) browser = 'Safari';
+  else if (/curl/i.test(ua)) browser = 'HTTP Client';
+
+  let device = 'Desktop';
+  if (/iPhone/i.test(ua)) device = 'iPhone · iOS';
+  else if (/iPad/i.test(ua)) device = 'iPad · iPadOS';
+  else if (/Android/i.test(ua)) device = 'Android Device';
+  else if (/Macintosh|Mac OS X/i.test(ua)) device = 'MacBook · macOS';
+  else if (/Windows/i.test(ua)) device = 'PC · Windows';
+  else if (/Linux/i.test(ua)) device = 'Workstation · Linux';
+
+  const rawHost = (req.header('x-forwarded-host') || req.header('host') || 'cerrapi.web.id')
+    .split(',')[0]
+    .trim()
+    .split(':')[0] || 'cerrapi.web.id';
+  const ip = normalizeClientIp(req);
+  return { browser, device, location: rawHost, ip };
+}
+
+function recordUserAuthEvent(
+  req: express.Request,
+  email: string,
+  method: string,
+  status: 'success' | 'reset',
+  sid?: string
+): string {
+  const sessionId = sid || `sess_${crypto.randomBytes(8).toString('hex')}`;
+  const info = parseUserAgentDetails(req);
+  const nowIso = new Date().toISOString();
+
+  updateUserMeta(email, (prev) => {
+    const nextSessions =
+      status === 'success'
+        ? [
+            {
+              id: sessionId,
+              device: info.device,
+              browser: info.browser,
+              location: info.location,
+              ip: info.ip,
+              lastActive: nowIso,
+            },
+            ...prev.sessions.filter((s) => s.id !== sessionId),
+          ].slice(0, 15)
+        : prev.sessions;
+
+    const nextActivities: StoredLoginActivityRecord[] = [
+      {
+        id: `act_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+        timestamp: nowIso,
+        device: info.device,
+        location: info.location,
+        ip: info.ip,
+        method,
+        status,
+      },
+      ...prev.loginActivities,
+    ].slice(0, 20);
+
+    return {
+      ...prev,
+      sessions: nextSessions,
+      loginActivities: nextActivities,
+    };
+  });
+
+  return sessionId;
+}
+
+function touchUserSession(req: express.Request, email: string, sid?: string): void {
+  if (!sid || !email) return;
+  const info = parseUserAgentDetails(req);
+  const nowIso = new Date().toISOString();
+  updateUserMeta(email, (prev) => {
+    const exists = prev.sessions.some((s) => s.id === sid);
+    const updatedSessions = exists
+      ? prev.sessions.map((s) =>
+          s.id === sid ? { ...s, lastActive: nowIso, ip: info.ip, location: info.location } : s
+        )
+      : [
+          {
+            id: sid,
+            device: info.device,
+            browser: info.browser,
+            location: info.location,
+            ip: info.ip,
+            lastActive: nowIso,
+          },
+          ...prev.sessions,
+        ].slice(0, 15);
+    return { ...prev, sessions: updatedSessions };
+  });
+}
+
+function loadAllLocalConversations(): Record<string, StoredConversationRecord[]> {
+  if (conversationsByUserCache) return conversationsByUserCache;
+  try {
+    if (fs.existsSync(CONVERSATIONS_BY_USER_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(CONVERSATIONS_BY_USER_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const clean: Record<string, StoredConversationRecord[]> = {};
+        for (const [k, list] of Object.entries(parsed)) {
+          const emailKey = k.trim().toLowerCase();
+          if (!emailKey || !Array.isArray(list)) continue;
+          clean[emailKey] = list
+            .filter(
+              (c): c is StoredConversationRecord =>
+                Boolean(c && typeof c === 'object' && typeof (c as StoredConversationRecord).id === 'string')
+            )
+            .slice(0, 25);
+        }
+        conversationsByUserCache = clean;
+        return clean;
+      }
+    }
+  } catch {
+    // Ignore malformed conversations file
+  }
+  conversationsByUserCache = {};
+  return conversationsByUserCache;
+}
+
+function loadLocalConversations(email: string): StoredConversationRecord[] {
+  const clean = email.trim().toLowerCase();
+  if (!clean) return [];
+  const all = loadAllLocalConversations();
+  return Array.isArray(all[clean]) ? all[clean] : [];
+}
+
+function saveLocalConversations(email: string, list: StoredConversationRecord[]): void {
+  const clean = email.trim().toLowerCase();
+  if (!clean) return;
+  const all = loadAllLocalConversations();
+  all[clean] = list.slice(0, 25);
+  conversationsByUserCache = all;
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+    const tmp = path.resolve(DATA_DIR, `conversations.${process.pid}.${Date.now()}.tmp`);
+    if (!tmp.startsWith(DATA_DIR + path.sep)) return;
+    fs.writeFileSync(tmp, JSON.stringify(all, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, CONVERSATIONS_BY_USER_FILE);
+  } catch {
+    // Non-fatal fallback
+  }
+}
+
 function createDefaultWalletState(): WalletState {
   return {
     balanceIdr: 0,
@@ -1342,14 +1639,16 @@ function supabaseRowToWalletState(
     telegramVerifyToken: row.telegram_verify_token,
     telegramVerifiedAt: row.telegram_verified_at,
     creditedTransactionIds: deposits.map((d) => d.reference),
-    deposits: deposits.map((d) => ({
-      id: d.id,
-      reference: d.reference,
-      date: d.created_at,
-      method: d.method,
-      amount: Number(d.amount_idr) || 0,
-      status: d.status === 'pending' ? 'pending' : 'completed',
-    })),
+    deposits: deposits
+      .filter((d) => d.status !== 'failed')
+      .map((d) => ({
+        id: d.id,
+        reference: d.reference,
+        date: d.created_at,
+        method: d.method,
+        amount: Number(d.amount_idr) || 0,
+        status: d.status === 'completed' ? 'completed' : 'pending',
+      })),
   }).wallet;
 }
 
@@ -1360,14 +1659,21 @@ interface ResolvedWalletContext {
   wallet: WalletState;
 }
 
-function getSessionEmailFromReq(req: express.Request): string | null {
+function getSessionPayloadFromReq(req: express.Request): SessionTokenPayload | null {
   try {
     const cookies = parseCookiesMap(req.header('cookie'));
     const session = verifySignedSessionToken(cookies[SESSION_COOKIE_NAME]);
-    return session?.email ? session.email.trim().toLowerCase() : null;
+    if (!session) return null;
+    if (isSessionRevoked(session.email, session.sid)) return null;
+    return session;
   } catch {
     return null;
   }
+}
+
+function getSessionEmailFromReq(req: express.Request): string | null {
+  const session = getSessionPayloadFromReq(req);
+  return session?.email ? session.email.trim().toLowerCase() : null;
 }
 
 async function resolveWalletContext(
@@ -1580,6 +1886,108 @@ function recordServerUsageEvent(input: {
       costIdr: input.costIdr,
     }).catch(() => {});
   }
+}
+
+const MONTH_SHORT_ID_SERVER = [
+  'Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun',
+  'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des',
+];
+
+function formatJakartaDateKey(date: Date): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Jakarta',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(date);
+  } catch {
+    return date.toISOString().slice(0, 10);
+  }
+}
+
+async function buildUserAnalytics30d(ctx: ResolvedWalletContext): Promise<{
+  dailySpend: Array<{ date: string; label: string; spend: number; requests: number }>;
+  topModels: Array<{ id: string; name: string; provider: string; spend: number; requests: number; tokens: number }>;
+}> {
+  let logs: Array<{
+    modelId: string;
+    provider: string;
+    totalTokens: number;
+    costIdr: number;
+    createdAt: string;
+  }> = [];
+
+  if (ctx.storage === 'supabase' && ctx.supabaseUserId) {
+    const res = await getSupabaseUserAnalytics(ctx.supabaseUserId, 30).catch(() => ({ logs: [] }));
+    logs = res.logs;
+  }
+
+  if (logs.length === 0 && ctx.email) {
+    const emailLower = ctx.email.trim().toLowerCase();
+    const cutoffMs = Date.now() - 30 * 24 * 60 * 60 * 1000;
+    logs = usageEventsCache
+      .filter((ev) => ev.email.trim().toLowerCase() === emailLower && Date.parse(ev.createdAt) >= cutoffMs)
+      .map((ev) => ({
+        modelId: ev.modelId,
+        provider: ev.provider,
+        totalTokens: ev.totalTokens,
+        costIdr: ev.costIdr,
+        createdAt: ev.createdAt,
+      }));
+  }
+
+  const dailyMap = new Map<string, { spend: number; requests: number }>();
+  const modelMap = new Map<string, { id: string; name: string; provider: string; spend: number; requests: number; tokens: number }>();
+
+  for (const log of logs) {
+    const d = new Date(log.createdAt);
+    const key = Number.isNaN(d.getTime()) ? formatJakartaDateKey(new Date()) : formatJakartaDateKey(d);
+    const prevDay = dailyMap.get(key) || { spend: 0, requests: 0 };
+    dailyMap.set(key, {
+      spend: prevDay.spend + Math.max(0, Math.round(log.costIdr)),
+      requests: prevDay.requests + 1,
+    });
+
+    const mId = log.modelId || 'cerra-ai';
+    const prevModel = modelMap.get(mId) || {
+      id: mId,
+      name: mId.includes('/') ? mId.split('/').pop() || mId : mId,
+      provider: log.provider || 'Cerra AI',
+      spend: 0,
+      requests: 0,
+      tokens: 0,
+    };
+    modelMap.set(mId, {
+      ...prevModel,
+      spend: prevModel.spend + Math.max(0, Math.round(log.costIdr)),
+      requests: prevModel.requests + 1,
+      tokens: prevModel.tokens + Math.max(0, Math.round(log.totalTokens)),
+    });
+  }
+
+  const now = new Date();
+  const dailySpend: Array<{ date: string; label: string; spend: number; requests: number }> = [];
+  for (let i = 29; i >= 0; i--) {
+    const dt = new Date(now.getTime() - i * 24 * 60 * 60 * 1000);
+    const dateKey = formatJakartaDateKey(dt);
+    const [, mmStr, ddStr] = dateKey.split('-');
+    const monthIdx = Math.max(0, Math.min(11, Number(mmStr) - 1));
+    const dayNum = Number(ddStr) || dt.getUTCDate();
+    const bucket = dailyMap.get(dateKey);
+    dailySpend.push({
+      date: dateKey,
+      label: `${dayNum} ${MONTH_SHORT_ID_SERVER[monthIdx]}`,
+      spend: bucket?.spend ?? 0,
+      requests: bucket?.requests ?? 0,
+    });
+  }
+
+  const topModels = Array.from(modelMap.values())
+    .sort((a, b) => b.requests - a.requests || b.tokens - a.tokens)
+    .slice(0, 10);
+
+  return { dailySpend, topModels };
 }
 
 async function deductTokensForContext(
@@ -3987,18 +4395,32 @@ app.post('/api/auth/request-reset', async (req, res) => {
 
 app.get('/api/wallet', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-  const sessionEmail = getSessionEmailFromReq(req);
-  if (!sessionEmail) {
+  const session = getSessionPayloadFromReq(req);
+  if (!session) {
     res.status(401).json({ ok: false, error: 'Silakan login terlebih dahulu.' });
     return;
   }
   await resolveTelegramBotUsername().catch(() => '');
   const ctx = await resolveWalletContext(req);
+  const analytics = await buildUserAnalytics30d(ctx).catch(() => ({
+    dailySpend: [],
+    topModels: [],
+  }));
+  const meta = ctx.email ? getUserMeta(ctx.email) : { sessions: [], loginActivities: [], revokedSessionIds: [] };
+  const mappedSessions = meta.sessions.map((s) => ({
+    ...s,
+    current: Boolean(session.sid && s.id === session.sid),
+  }));
+
   res.json({
     ...toPublicWallet(ctx.wallet),
     email: ctx.email || undefined,
     storage: ctx.storage,
     degraded: Boolean(ctx.degraded),
+    dailySpend: analytics.dailySpend,
+    topModels: analytics.topModels,
+    sessions: mappedSessions,
+    loginActivities: meta.loginActivities,
   });
 });
 
@@ -4599,6 +5021,7 @@ function getSessionSecret(): string {
 
 interface SessionTokenPayload {
   email: string;
+  sid?: string;
   name?: string;
   avatarUrl?: string;
   passwordUpdatedAt?: string;
@@ -4608,6 +5031,7 @@ interface SessionTokenPayload {
 
 function createSignedSessionToken(user: {
   email: string;
+  sid?: string;
   name?: string;
   avatarUrl?: string;
   passwordUpdatedAt?: string;
@@ -4615,6 +5039,7 @@ function createSignedSessionToken(user: {
 }): string {
   const payload: SessionTokenPayload = {
     email: user.email.trim().toLowerCase(),
+    sid: user.sid?.trim() || undefined,
     name: user.name?.trim() || undefined,
     avatarUrl: user.avatarUrl?.trim() || undefined,
     passwordUpdatedAt: user.passwordUpdatedAt?.trim() || undefined,
@@ -4693,11 +5118,70 @@ function shouldUseSecureCookie(req: express.Request): boolean {
   return process.env.NODE_ENV === 'production' && req.hostname !== 'localhost' && req.hostname !== '127.0.0.1';
 }
 
+function shouldUsePartitionedIframeCookie(req: express.Request): boolean {
+  const host = (req.header('x-forwarded-host') || req.header('host') || req.hostname || '')
+    .toLowerCase()
+    .split(':')[0];
+  return host.endsWith('.run.app') || host.endsWith('.aistudio.google.com');
+}
+
+function buildServerCookieString(
+  req: express.Request,
+  name: string,
+  value: string,
+  maxAgeSec: number,
+  httpOnly = true
+): string {
+  const secure = shouldUseSecureCookie(req);
+  const iframeCookie = secure && shouldUsePartitionedIframeCookie(req);
+  const parts = [
+    `${name}=${encodeURIComponent(value)}`,
+    'Path=/',
+    `Max-Age=${maxAgeSec}`,
+  ];
+  if (httpOnly) parts.push('HttpOnly');
+  parts.push(iframeCookie ? 'SameSite=None' : 'SameSite=Lax');
+  if (secure) {
+    parts.push('Secure');
+    if (iframeCookie) {
+      parts.push('Partitioned');
+    }
+  }
+  return parts.join('; ');
+}
+
+function parsePrefsCookie(req: express.Request): { language: 'id' | 'en'; theme: 'light' | 'dark' } {
+  try {
+    const cookies = parseCookiesMap(req.header('cookie'));
+    const raw = cookies[PREFS_COOKIE_NAME];
+    if (!raw) return { language: 'id', theme: 'light' };
+    const parsed = JSON.parse(raw) as { language?: string; theme?: string };
+    return {
+      language: parsed?.language === 'en' ? 'en' : 'id',
+      theme: parsed?.theme === 'dark' ? 'dark' : 'light',
+    };
+  } catch {
+    return { language: 'id', theme: 'light' };
+  }
+}
+
+function setPrefsCookie(
+  req: express.Request,
+  res: express.Response,
+  prefs: { language: 'id' | 'en'; theme: 'light' | 'dark' }
+): void {
+  res.append(
+    'Set-Cookie',
+    buildServerCookieString(req, PREFS_COOKIE_NAME, JSON.stringify(prefs), SESSION_TTL_SECONDS, true)
+  );
+}
+
 function setSessionCookie(
   req: express.Request,
   res: express.Response,
   user: {
     email: string;
+    sid?: string;
     name?: string;
     avatarUrl?: string;
     passwordUpdatedAt?: string;
@@ -4705,40 +5189,24 @@ function setSessionCookie(
   }
 ): void {
   const token = createSignedSessionToken(user);
-  const secure = shouldUseSecureCookie(req);
-  const parts = [
-    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
-    'Path=/',
-    `Max-Age=${SESSION_TTL_SECONDS}`,
-    'HttpOnly',
-    secure ? 'SameSite=None' : 'SameSite=Lax',
-  ];
-  if (secure) {
-    parts.push('Secure', 'Partitioned');
-  }
-  res.setHeader('Set-Cookie', parts.join('; '));
+  res.append(
+    'Set-Cookie',
+    buildServerCookieString(req, SESSION_COOKIE_NAME, token, SESSION_TTL_SECONDS, true)
+  );
 }
 
 function clearSessionCookie(req: express.Request, res: express.Response): void {
-  const secure = shouldUseSecureCookie(req);
-  const parts = [
-    `${SESSION_COOKIE_NAME}=`,
-    'Path=/',
-    'Max-Age=0',
-    'HttpOnly',
-    secure ? 'SameSite=None' : 'SameSite=Lax',
-  ];
-  if (secure) {
-    parts.push('Secure', 'Partitioned');
-  }
-  res.setHeader('Set-Cookie', parts.join('; '));
+  res.append(
+    'Set-Cookie',
+    buildServerCookieString(req, SESSION_COOKIE_NAME, '', 0, true)
+  );
 }
 
 app.get('/api/auth/me', async (req, res) => {
-  const cookies = parseCookiesMap(req.header('cookie'));
-  const session = verifySignedSessionToken(cookies[SESSION_COOKIE_NAME]);
+  const prefsCookie = parsePrefsCookie(req);
+  const session = getSessionPayloadFromReq(req);
   if (!session) {
-    res.json({ ok: true, authenticated: false, user: null });
+    res.json({ ok: true, authenticated: false, user: null, preferences: prefsCookie });
     return;
   }
   const activeBan = !isAdminEmail(session.email) ? getActiveUserBan(session.email) : null;
@@ -4750,13 +5218,19 @@ app.get('/api/auth/me', async (req, res) => {
       banned: true,
       error: formatBanMessage(activeBan),
       user: null,
+      preferences: prefsCookie,
     });
     return;
   }
 
+  const meta = getUserMeta(session.email);
   let resolvedUser = {
     email: session.email,
+    sid: session.sid,
     name: session.name,
+    username: meta.username || deriveDefaultUsernameFromEmail(session.email),
+    language: (meta.language || prefsCookie.language) as 'id' | 'en',
+    theme: (meta.theme || prefsCookie.theme) as 'light' | 'dark',
     avatarUrl: session.avatarUrl,
     passwordUpdatedAt: session.passwordUpdatedAt,
     authProvider: session.authProvider || ('password' as const),
@@ -4768,7 +5242,11 @@ app.get('/api/auth/me', async (req, res) => {
       if (dbUser) {
         resolvedUser = {
           email: dbUser.email,
+          sid: session.sid,
           name: dbUser.name || resolvedUser.name,
+          username: (dbUser.username || meta.username || deriveDefaultUsernameFromEmail(dbUser.email)).trim(),
+          language: (dbUser.language === 'en' ? 'en' : dbUser.language === 'id' ? 'id' : resolvedUser.language) as 'id' | 'en',
+          theme: (dbUser.theme === 'dark' ? 'dark' : dbUser.theme === 'light' ? 'light' : resolvedUser.theme) as 'light' | 'dark',
           avatarUrl: dbUser.avatar_url || resolvedUser.avatarUrl,
           passwordUpdatedAt: dbUser.updated_at || resolvedUser.passwordUpdatedAt,
           authProvider: resolvedUser.authProvider,
@@ -4781,30 +5259,53 @@ app.get('/api/auth/me', async (req, res) => {
     const localUser = loadLocalUsers().find((u) => u.email.toLowerCase() === session.email.toLowerCase());
     if (localUser) {
       resolvedUser = {
+        ...resolvedUser,
         email: localUser.email,
         name: localUser.name || resolvedUser.name,
-        avatarUrl: resolvedUser.avatarUrl,
         passwordUpdatedAt: localUser.updatedAt || resolvedUser.passwordUpdatedAt,
-        authProvider: resolvedUser.authProvider,
       };
     }
   }
 
-  // Refresh sliding 30-day session cookie
+  touchUserSession(req, resolvedUser.email, session.sid);
+  const refreshedMeta = getUserMeta(resolvedUser.email);
+  const mappedSessions = refreshedMeta.sessions.map((s) => ({
+    ...s,
+    current: Boolean(session.sid && s.id === session.sid),
+  }));
+
+  // Refresh sliding 30-day session cookie & preferences cookie
   setSessionCookie(req, res, resolvedUser);
+  setPrefsCookie(req, res, { language: resolvedUser.language, theme: resolvedUser.theme });
+
   res.json({
     ok: true,
     authenticated: true,
+    preferences: { language: resolvedUser.language, theme: resolvedUser.theme },
     user: {
       email: resolvedUser.email,
       name: resolvedUser.name,
+      username: resolvedUser.username,
+      language: resolvedUser.language,
+      theme: resolvedUser.theme,
       avatarUrl: resolvedUser.avatarUrl,
       passwordUpdatedAt: resolvedUser.passwordUpdatedAt,
     },
+    sessions: mappedSessions,
+    loginActivities: refreshedMeta.loginActivities,
   });
 });
 
 app.post('/api/auth/logout', (req, res) => {
+  if (!assertSameOriginAdminRequest(req, res)) return;
+  const session = getSessionPayloadFromReq(req);
+  if (session?.email && session.sid) {
+    updateUserMeta(session.email, (prev) => ({
+      ...prev,
+      sessions: prev.sessions.filter((s) => s.id !== session.sid),
+      revokedSessionIds: [session.sid!, ...prev.revokedSessionIds].slice(0, 50),
+    }));
+  }
   clearSessionCookie(req, res);
   res.json({ ok: true });
 });
@@ -4863,8 +5364,10 @@ app.post('/api/auth/register', async (req, res) => {
         res.status(500).json({ error: 'Gagal membuat akun di Supabase.' });
         return;
       }
+      const regSid = recordUserAuthEvent(req, created.email, 'Pendaftaran Email', 'success');
       setSessionCookie(req, res, {
         email: created.email,
+        sid: regSid,
         name: created.name,
         passwordUpdatedAt: created.updated_at,
       });
@@ -4920,8 +5423,10 @@ app.post('/api/auth/register', async (req, res) => {
     return;
   }
 
+  const localRegSid = recordUserAuthEvent(req, entry.email, 'Pendaftaran Email', 'success');
   setSessionCookie(req, res, {
     email: entry.email,
+    sid: localRegSid,
     name: entry.name,
     passwordUpdatedAt: entry.updatedAt,
   });
@@ -4995,8 +5500,10 @@ app.post('/api/auth/login', async (req, res) => {
         return;
       }
       loginFailureBuckets.delete(loginFailKey);
+      const sbLoginSid = recordUserAuthEvent(req, user.email, 'Email', 'success');
       setSessionCookie(req, res, {
         email: user.email,
+        sid: sbLoginSid,
         name: user.name,
         avatarUrl: user.avatar_url || undefined,
         passwordUpdatedAt: user.updated_at,
@@ -5033,8 +5540,10 @@ app.post('/api/auth/login', async (req, res) => {
       return;
     }
     loginFailureBuckets.delete(loginFailKey);
+    const localLoginSid = recordUserAuthEvent(req, matchedLocal.email, 'Email', 'success');
     setSessionCookie(req, res, {
       email: matchedLocal.email,
+      sid: localLoginSid,
       name: matchedLocal.name,
       passwordUpdatedAt: matchedLocal.updatedAt,
     });
@@ -5070,8 +5579,10 @@ app.post('/api/auth/login', async (req, res) => {
   }
   loginFailureBuckets.delete(loginFailKey);
 
+  const fallbackLoginSid = recordUserAuthEvent(req, accountAuthStore.email, 'Email', 'success');
   setSessionCookie(req, res, {
     email: accountAuthStore.email,
+    sid: fallbackLoginSid,
     passwordUpdatedAt: accountAuthStore.passwordUpdatedAt,
   });
   res.json({
@@ -5102,6 +5613,35 @@ function getExpectedClerkIssuerHostname(): string | null {
   } catch {
     return null;
   }
+}
+
+const CLERK_JWKS_CACHE_TTL_MS = 10 * 60_000;
+let cachedClerkJwks: {
+  keys: Array<{ kid?: string; kty?: string; n?: string; e?: string }>;
+  fetchedAt: number;
+} | null = null;
+
+async function getClerkJwksKeys(
+  clerkSecret: string,
+  forceRefresh = false
+): Promise<Array<{ kid?: string; kty?: string; n?: string; e?: string }> | null> {
+  const now = Date.now();
+  if (!forceRefresh && cachedClerkJwks && now - cachedClerkJwks.fetchedAt < CLERK_JWKS_CACHE_TTL_MS) {
+    return cachedClerkJwks.keys;
+  }
+  const jwksRes = await fetch('https://api.clerk.com/v1/jwks', {
+    headers: { Authorization: `Bearer ${clerkSecret}` },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!jwksRes.ok) return cachedClerkJwks?.keys ?? null;
+  const jwks = (await jwksRes.json()) as {
+    keys?: Array<{ kid?: string; kty?: string; n?: string; e?: string }>;
+  };
+  if (Array.isArray(jwks.keys)) {
+    cachedClerkJwks = { keys: jwks.keys, fetchedAt: now };
+    return jwks.keys;
+  }
+  return cachedClerkJwks?.keys ?? null;
 }
 
 async function verifyClerkJwtAndFetchUser(
@@ -5142,7 +5682,7 @@ async function verifyClerkJwtAndFetchUser(
   }
 
   const nowSec = Math.floor(Date.now() / 1000);
-  if ((payloadJson.exp && payloadJson.exp <= nowSec) || (payloadJson.nbf && payloadJson.nbf > nowSec + 30)) {
+  if ((payloadJson.exp && payloadJson.exp <= nowSec - 10) || (payloadJson.nbf && payloadJson.nbf > nowSec + 30)) {
     return { ok: false, status: 401, error: 'Sesi Clerk tidak valid atau kedaluwarsa.' };
   }
 
@@ -5183,16 +5723,15 @@ async function verifyClerkJwtAndFetchUser(
     }
   }
 
-  const jwksRes = await fetch('https://api.clerk.com/v1/jwks', {
-    headers: { Authorization: `Bearer ${clerkSecret}` },
-  });
-  if (!jwksRes.ok) {
+  let keys = await getClerkJwksKeys(clerkSecret, false);
+  let matchedJwk = keys?.find((k) => k.kid === headerJson.kid && k.kty === 'RSA');
+  if (!matchedJwk) {
+    keys = await getClerkJwksKeys(clerkSecret, true);
+    matchedJwk = keys?.find((k) => k.kid === headerJson.kid && k.kty === 'RSA');
+  }
+  if (!keys) {
     return { ok: false, status: 401, error: 'Gagal memverifikasi kunci publik Clerk.' };
   }
-  const jwks = (await jwksRes.json()) as {
-    keys?: Array<{ kid?: string; kty?: string; n?: string; e?: string }>;
-  };
-  const matchedJwk = jwks.keys?.find((k) => k.kid === headerJson.kid && k.kty === 'RSA');
   if (!matchedJwk || !matchedJwk.n || !matchedJwk.e) {
     return { ok: false, status: 401, error: 'Kunci penandatangan Clerk tidak ditemukan.' };
   }
@@ -5211,6 +5750,7 @@ async function verifyClerkJwtAndFetchUser(
 
   const clerkRes = await fetch(`https://api.clerk.com/v1/users/${encodeURIComponent(payloadJson.sub)}`, {
     headers: { Authorization: `Bearer ${clerkSecret}` },
+    signal: AbortSignal.timeout(8000),
   });
   if (!clerkRes.ok) {
     return { ok: false, status: 401, error: 'Gagal memverifikasi pengguna Clerk.' };
@@ -5305,8 +5845,15 @@ app.post('/api/auth/clerk-sync', async (req, res) => {
         clerkUserId: verifiedClerkId,
         avatarUrl: verifiedAvatar,
       });
+      const clerkSbSid = recordUserAuthEvent(
+        req,
+        user?.email || verifiedEmail,
+        verifiedClerkHasGoogle ? 'Google SSO' : 'Clerk SSO',
+        'success'
+      );
       setSessionCookie(req, res, {
         email: user?.email || verifiedEmail,
+        sid: clerkSbSid,
         name: user?.name || verifiedName || verifiedEmail.split('@')[0],
         avatarUrl: user?.avatar_url || verifiedAvatar || undefined,
         passwordUpdatedAt: user?.updated_at,
@@ -5333,8 +5880,15 @@ app.post('/api/auth/clerk-sync', async (req, res) => {
     }
   }
 
+  const clerkLocalSid = recordUserAuthEvent(
+    req,
+    verifiedEmail,
+    verifiedClerkHasGoogle ? 'Google SSO' : 'Clerk SSO',
+    'success'
+  );
   setSessionCookie(req, res, {
     email: verifiedEmail,
+    sid: clerkLocalSid,
     name: verifiedName || verifiedEmail.split('@')[0],
     avatarUrl: verifiedAvatar || undefined,
     authProvider: verifiedClerkHasGoogle ? 'clerk_google' : 'password',
@@ -5459,11 +6013,322 @@ app.post('/api/auth/confirm-reset', async (req, res) => {
     }
   }
 
+  recordUserAuthEvent(req, normalizedEmail, 'Reset Sandi Email', 'reset');
   res.json({
     ok: true,
     passwordUpdatedAt: updated.passwordUpdatedAt,
     message: 'Kata sandi berhasil diperbarui.',
   });
+});
+
+// ============================================================
+// Server-Backed Preferences, User Profile, Sessions & Conversations
+// ============================================================
+app.post('/api/preferences', async (req, res) => {
+  if (!assertSameOriginAdminRequest(req, res)) return;
+  const currentPrefs = parsePrefsCookie(req);
+  const nextLanguage: 'id' | 'en' =
+    req.body?.language === 'en' ? 'en' : req.body?.language === 'id' ? 'id' : currentPrefs.language;
+  const nextTheme: 'light' | 'dark' =
+    req.body?.theme === 'dark' ? 'dark' : req.body?.theme === 'light' ? 'light' : currentPrefs.theme;
+
+  setPrefsCookie(req, res, { language: nextLanguage, theme: nextTheme });
+
+  const session = getSessionPayloadFromReq(req);
+  if (session?.email) {
+    updateUserMeta(session.email, (prev) => ({
+      ...prev,
+      language: nextLanguage,
+      theme: nextTheme,
+    }));
+    if (isSupabaseConfigured()) {
+      await updateSupabaseUserProfile(session.email, {
+        language: nextLanguage,
+        theme: nextTheme,
+      }).catch(() => {});
+    }
+  }
+
+  res.json({ ok: true, preferences: { language: nextLanguage, theme: nextTheme } });
+});
+
+app.patch('/api/user/profile', async (req, res) => {
+  if (!assertSameOriginAdminRequest(req, res)) return;
+  const session = getSessionPayloadFromReq(req);
+  if (!session) {
+    res.status(401).json({ ok: false, error: 'Silakan login terlebih dahulu.' });
+    return;
+  }
+
+  const rawName = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 120) : undefined;
+  const rawUsername =
+    typeof req.body?.username === 'string'
+      ? req.body.username.trim().replace(/^@+/, '').replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 80)
+      : undefined;
+  const nextLanguage =
+    req.body?.language === 'en' ? 'en' : req.body?.language === 'id' ? 'id' : undefined;
+  const nextTheme =
+    req.body?.theme === 'dark' ? 'dark' : req.body?.theme === 'light' ? 'light' : undefined;
+
+  if (rawName !== undefined && rawName.length < 1) {
+    res.status(400).json({ ok: false, error: 'Nama profil tidak boleh kosong.' });
+    return;
+  }
+  if (rawUsername !== undefined && rawUsername.length < 1) {
+    res.status(400).json({ ok: false, error: 'Username tidak boleh kosong.' });
+    return;
+  }
+
+  const meta = updateUserMeta(session.email, (prev) => ({
+    ...prev,
+    username: rawUsername ?? prev.username,
+    language: nextLanguage ?? prev.language,
+    theme: nextTheme ?? prev.theme,
+  }));
+
+  if (rawName) {
+    try {
+      const users = loadLocalUsers();
+      const idx = users.findIndex((u) => u.email.toLowerCase() === session.email.toLowerCase());
+      if (idx >= 0) {
+        users[idx] = { ...users[idx], name: rawName };
+        saveLocalUsers(users);
+      }
+    } catch {
+      // Ignore local user sync error
+    }
+  }
+
+  let finalName = rawName || session.name || session.email.split('@')[0];
+  let finalUsername = meta.username || deriveDefaultUsernameFromEmail(session.email);
+  let finalLanguage: 'id' | 'en' = (meta.language || parsePrefsCookie(req).language) as 'id' | 'en';
+  let finalTheme: 'light' | 'dark' = (meta.theme || parsePrefsCookie(req).theme) as 'light' | 'dark';
+
+  if (isSupabaseConfigured()) {
+    try {
+      const updatedDb = await updateSupabaseUserProfile(session.email, {
+        name: rawName,
+        username: rawUsername,
+        language: nextLanguage,
+        theme: nextTheme,
+      });
+      if (updatedDb) {
+        finalName = updatedDb.name || finalName;
+        if (updatedDb.username) finalUsername = updatedDb.username;
+        if (updatedDb.language === 'en' || updatedDb.language === 'id') finalLanguage = updatedDb.language;
+        if (updatedDb.theme === 'dark' || updatedDb.theme === 'light') finalTheme = updatedDb.theme;
+      }
+    } catch {
+      // Keep local meta if DB update temporarily failed
+    }
+  }
+
+  setSessionCookie(req, res, {
+    email: session.email,
+    sid: session.sid,
+    name: finalName,
+    avatarUrl: session.avatarUrl,
+    passwordUpdatedAt: session.passwordUpdatedAt,
+    authProvider: session.authProvider,
+  });
+  setPrefsCookie(req, res, { language: finalLanguage, theme: finalTheme });
+
+  res.json({
+    ok: true,
+    user: {
+      email: session.email,
+      name: finalName,
+      username: finalUsername,
+      language: finalLanguage,
+      theme: finalTheme,
+      avatarUrl: session.avatarUrl,
+      passwordUpdatedAt: session.passwordUpdatedAt,
+    },
+  });
+});
+
+app.delete('/api/user/sessions/:id', (req, res) => {
+  if (!assertSameOriginAdminRequest(req, res)) return;
+  const session = getSessionPayloadFromReq(req);
+  if (!session) {
+    res.status(401).json({ ok: false, error: 'Silakan login terlebih dahulu.' });
+    return;
+  }
+  const targetId = String(req.params.id || '').trim();
+  if (!targetId || !/^[A-Za-z0-9_-]{3,80}$/.test(targetId)) {
+    res.status(400).json({ ok: false, error: 'ID sesi tidak valid.' });
+    return;
+  }
+  if (session.sid && targetId === session.sid) {
+    res.status(400).json({ ok: false, error: 'Gunakan Log Out untuk mengakhiri sesi perangkat ini.' });
+    return;
+  }
+
+  const nextMeta = updateUserMeta(session.email, (prev) => ({
+    ...prev,
+    sessions: prev.sessions.filter((s) => s.id !== targetId),
+    revokedSessionIds: prev.revokedSessionIds.includes(targetId)
+      ? prev.revokedSessionIds
+      : [targetId, ...prev.revokedSessionIds].slice(0, 50),
+  }));
+
+  res.json({
+    ok: true,
+    sessions: nextMeta.sessions.map((s) => ({
+      ...s,
+      current: Boolean(session.sid && s.id === session.sid),
+    })),
+  });
+});
+
+app.get('/api/conversations', async (req, res) => {
+  const session = getSessionPayloadFromReq(req);
+  if (!session) {
+    res.status(401).json({ ok: false, error: 'Silakan login terlebih dahulu.' });
+    return;
+  }
+
+  if (isSupabaseConfigured()) {
+    try {
+      const dbUser = await findSupabaseUserByEmail(session.email);
+      if (dbUser) {
+        const rows = await listSupabaseConversations(dbUser.id);
+        const mapped: StoredConversationRecord[] = rows.map((r) => ({
+          id: r.id,
+          title: r.title,
+          mode: r.mode === 'fast' ? 'fast' : r.mode === 'deep' ? 'deep' : 'balanced',
+          selectedModel: r.selected_model || undefined,
+          focusModel: r.focus_model || undefined,
+          updatedAt: r.updated_at,
+          messages: Array.isArray(r.messages) ? r.messages : [],
+        }));
+        res.json({ ok: true, items: mapped });
+        return;
+      }
+    } catch {
+      // Fall back to local cache
+    }
+  }
+
+  res.json({ ok: true, items: loadLocalConversations(session.email) });
+});
+
+app.put('/api/conversations/:id', async (req, res) => {
+  if (!assertSameOriginAdminRequest(req, res)) return;
+  const session = getSessionPayloadFromReq(req);
+  if (!session) {
+    res.status(401).json({ ok: false, error: 'Silakan login terlebih dahulu.' });
+    return;
+  }
+
+  const convId = String(req.params.id || '').trim();
+  if (!convId || !/^[A-Za-z0-9_-]{3,80}$/.test(convId)) {
+    res.status(400).json({ ok: false, error: 'ID percakapan tidak valid.' });
+    return;
+  }
+
+  const title = typeof req.body?.title === 'string' && req.body.title.trim()
+    ? req.body.title.trim().slice(0, 120)
+    : 'Topik Baru';
+  const mode: 'fast' | 'balanced' | 'deep' =
+    req.body?.mode === 'fast' ? 'fast' : req.body?.mode === 'deep' ? 'deep' : 'balanced';
+  const selectedModel = typeof req.body?.selectedModel === 'string' ? req.body.selectedModel.trim().slice(0, 120) : undefined;
+  const focusModel = typeof req.body?.focusModel === 'string' ? req.body.focusModel.trim().slice(0, 120) : undefined;
+  const updatedAt =
+    typeof req.body?.updatedAt === 'string' && !Number.isNaN(Date.parse(req.body.updatedAt))
+      ? new Date(req.body.updatedAt).toISOString()
+      : new Date().toISOString();
+  const messages = Array.isArray(req.body?.messages) ? req.body.messages.slice(-200) : [];
+
+  const convRecord: StoredConversationRecord = {
+    id: convId,
+    title,
+    mode,
+    selectedModel,
+    focusModel,
+    updatedAt,
+    messages,
+  };
+
+  const prevList = loadLocalConversations(session.email);
+  const nextList = [convRecord, ...prevList.filter((c) => c.id !== convId)].slice(0, 25);
+  saveLocalConversations(session.email, nextList);
+
+  if (isSupabaseConfigured()) {
+    try {
+      const dbUser = await findSupabaseUserByEmail(session.email);
+      if (dbUser) {
+        await upsertSupabaseConversation({
+          userId: dbUser.id,
+          id: convId,
+          title,
+          mode,
+          selectedModel: selectedModel ?? null,
+          focusModel: focusModel ?? null,
+          messages,
+          updatedAt,
+        });
+      }
+    } catch {
+      // Non-fatal fallback stored locally on server
+    }
+  }
+
+  res.json({ ok: true, item: convRecord });
+});
+
+app.delete('/api/conversations/:id', async (req, res) => {
+  if (!assertSameOriginAdminRequest(req, res)) return;
+  const session = getSessionPayloadFromReq(req);
+  if (!session) {
+    res.status(401).json({ ok: false, error: 'Silakan login terlebih dahulu.' });
+    return;
+  }
+  const convId = String(req.params.id || '').trim();
+  if (!convId || !/^[A-Za-z0-9_-]{3,80}$/.test(convId)) {
+    res.status(400).json({ ok: false, error: 'ID percakapan tidak valid.' });
+    return;
+  }
+
+  const nextList = loadLocalConversations(session.email).filter((c) => c.id !== convId);
+  saveLocalConversations(session.email, nextList);
+
+  if (isSupabaseConfigured()) {
+    try {
+      const dbUser = await findSupabaseUserByEmail(session.email);
+      if (dbUser) {
+        await deleteSupabaseConversation(dbUser.id, convId);
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  res.json({ ok: true });
+});
+
+app.delete('/api/conversations', async (req, res) => {
+  if (!assertSameOriginAdminRequest(req, res)) return;
+  const session = getSessionPayloadFromReq(req);
+  if (!session) {
+    res.status(401).json({ ok: false, error: 'Silakan login terlebih dahulu.' });
+    return;
+  }
+
+  saveLocalConversations(session.email, []);
+
+  if (isSupabaseConfigured()) {
+    try {
+      const dbUser = await findSupabaseUserByEmail(session.email);
+      if (dbUser) {
+        await clearSupabaseConversations(dbUser.id);
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  res.json({ ok: true });
 });
 
 // Enforce real Pay-As-You-Go balance verification on gateway and chat endpoints
@@ -5529,8 +6394,7 @@ function requireAdminSession(req: express.Request, res: express.Response): Sessi
     });
     return null;
   }
-  const cookies = parseCookiesMap(req.header('cookie'));
-  const session = verifySignedSessionToken(cookies[SESSION_COOKIE_NAME]);
+  const session = getSessionPayloadFromReq(req);
   if (!session) {
     res.status(401).json({ ok: false, error: 'Autentikasi Google Admin diperlukan.' });
     return null;
@@ -5631,8 +6495,10 @@ app.post('/api/admin/auth/clerk-sync', async (req, res) => {
     }
   }
 
+  const adminSid = recordUserAuthEvent(req, verifiedEmail, 'Admin Google SSO', 'success');
   setSessionCookie(req, res, {
     email: verifiedEmail,
+    sid: adminSid,
     name: verifiedName || 'Admin Cerra',
     avatarUrl: verifiedAvatar || undefined,
     authProvider: 'clerk_google',
@@ -8186,6 +9052,7 @@ app.post('/api/topup/create-qris', async (req, res) => {
 
 // POST /api/topup/check-status — Check QRIS transaction status via buatqris.site & credit server wallet once verified
 app.post('/api/topup/check-status', async (req, res) => {
+  if (!assertSameOriginAdminRequest(req, res)) return;
   const sessionEmail = getSessionEmailFromReq(req);
   if (!sessionEmail) {
     res.status(401).json({ error: 'Silakan login terlebih dahulu.' });
@@ -8405,17 +9272,67 @@ function addAiMemory(rawText: string, ownerEmail?: string | null): StoredAiMemor
   return entry;
 }
 
-app.get('/api/memories', (req, res) => {
+async function loadAiMemoriesAsync(ownerEmail?: string | null): Promise<StoredAiMemory[]> {
+  const emailKey = (ownerEmail || '').trim().toLowerCase();
+  if (!emailKey) return [];
+  if (isSupabaseConfigured()) {
+    try {
+      const dbUser = await findSupabaseUserByEmail(emailKey);
+      if (dbUser) {
+        const rows = await listSupabaseMemories(dbUser.id);
+        return rows.map((r) => ({
+          id: r.id,
+          text: r.text,
+          createdAt: r.created_at,
+        }));
+      }
+    } catch {
+      // Fall back to local disk store
+    }
+  }
+  return loadAiMemories(emailKey);
+}
+
+async function addAiMemoryAsync(rawText: string, ownerEmail?: string | null): Promise<StoredAiMemory | null> {
+  const emailKey = (ownerEmail || '').trim().toLowerCase();
+  if (!emailKey) return null;
+  const entry = addAiMemory(rawText, emailKey);
+  if (!entry) return null;
+
+  if (isSupabaseConfigured()) {
+    try {
+      const dbUser = await findSupabaseUserByEmail(emailKey);
+      if (dbUser) {
+        const saved = await insertSupabaseMemory({
+          userId: dbUser.id,
+          id: entry.id,
+          text: entry.text,
+          createdAt: entry.createdAt,
+        });
+        if (saved) {
+          return { id: saved.id, text: saved.text, createdAt: saved.created_at };
+        }
+      }
+    } catch {
+      // Non-fatal fallback stored locally on server
+    }
+  }
+  return entry;
+}
+
+app.get('/api/memories', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   const sessionEmail = getSessionEmailFromReq(req);
   if (!sessionEmail) {
     res.status(401).json({ ok: false, error: 'Silakan login terlebih dahulu.' });
     return;
   }
-  res.json({ ok: true, items: loadAiMemories(sessionEmail) });
+  const items = await loadAiMemoriesAsync(sessionEmail);
+  res.json({ ok: true, items });
 });
 
-app.post('/api/memories', (req, res) => {
+app.post('/api/memories', async (req, res) => {
+  if (!assertSameOriginAdminRequest(req, res)) return;
   const sessionEmail = getSessionEmailFromReq(req);
   if (!sessionEmail) {
     res.status(401).json({ ok: false, error: 'Silakan login terlebih dahulu.' });
@@ -8426,20 +9343,39 @@ app.post('/api/memories', (req, res) => {
     res.status(400).json({ ok: false, error: 'Isi memori harus antara 2 hingga 260 karakter.' });
     return;
   }
-  const item = addAiMemory(text, sessionEmail);
-  res.json({ ok: true, item, items: loadAiMemories(sessionEmail) });
+  const item = await addAiMemoryAsync(text, sessionEmail);
+  const items = await loadAiMemoriesAsync(sessionEmail);
+  res.json({ ok: true, item, items });
 });
 
-app.delete('/api/memories/:id', (req, res) => {
+app.delete('/api/memories/:id', async (req, res) => {
+  if (!assertSameOriginAdminRequest(req, res)) return;
   const sessionEmail = getSessionEmailFromReq(req);
   if (!sessionEmail) {
     res.status(401).json({ ok: false, error: 'Silakan login terlebih dahulu.' });
     return;
   }
   const id = String(req.params.id || '').trim();
-  const next = loadAiMemories(sessionEmail).filter((m) => m.id !== id);
-  saveAiMemories(sessionEmail, next);
-  res.json({ ok: true, items: next });
+  if (!id || !/^[A-Za-z0-9_-]{3,80}$/.test(id)) {
+    res.status(400).json({ ok: false, error: 'ID memori tidak valid.' });
+    return;
+  }
+  const nextLocal = loadAiMemories(sessionEmail).filter((m) => m.id !== id);
+  saveAiMemories(sessionEmail, nextLocal);
+
+  if (isSupabaseConfigured()) {
+    try {
+      const dbUser = await findSupabaseUserByEmail(sessionEmail);
+      if (dbUser) {
+        await deleteSupabaseMemory(dbUser.id, id);
+      }
+    } catch {
+      // Non-fatal fallback
+    }
+  }
+
+  const items = await loadAiMemoriesAsync(sessionEmail);
+  res.json({ ok: true, items });
 });
 
 // ============================================================
@@ -9542,7 +10478,7 @@ app.post('/api/chat', async (req, res) => {
       : 'Bantu secara menyeluruh untuk berbagai kebutuhan: pemrograman, debugging, arsitektur sistem, penulisan, terjemahan, matematika, analisis data, pembacaan file/gambar, brainstorming, dan penjelasan bertahap.';
 
   // Inject persistent AI memory (strictly scoped to this account)
-  const serverMemories = loadAiMemories(walletCtx.email);
+  const serverMemories = await loadAiMemoriesAsync(walletCtx.email);
   const reqMemoriesRaw = Array.isArray(req.body?.memories) ? req.body.memories : [];
   const memoryTexts: string[] = [];
   const seenMem = new Set<string>();
@@ -9578,7 +10514,7 @@ app.post('/api/chat', async (req, res) => {
   if (memMatch?.[1]) {
     const fact = memMatch[1].replace(/[.\s]+$/, '').trim();
     if (fact.length >= 4) {
-      addAiMemory(fact, walletCtx.email);
+      await addAiMemoryAsync(fact, walletCtx.email).catch(() => {});
     }
   }
 

@@ -11,6 +11,7 @@ interface TopupViewProps {
   state: CerraState;
   initialTab?: 'summary' | 'add';
   onWalletSynced: (wallet: WalletSnapshot) => void;
+  onSessionExpired?: () => void;
 }
 
 interface QrisInvoice {
@@ -38,6 +39,7 @@ export function TopupView({
   state,
   initialTab = 'summary',
   onWalletSynced,
+  onSessionExpired,
 }: TopupViewProps) {
   const lang = state.profile.language;
   const t = getCopy(lang).topup;
@@ -150,6 +152,11 @@ export function TopupView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ code, amount: effectiveAmount }),
       });
+      if (res.status === 401) {
+        setPromoApplyState('idle');
+        onSessionExpired?.();
+        return;
+      }
       const json = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         error?: string;
@@ -211,6 +218,7 @@ export function TopupView({
       const res = await fetch('/api/topup/create-qris', {
         method: 'POST',
         credentials: 'include',
+        cache: 'no-store',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           amount: effectiveAmount,
@@ -218,6 +226,10 @@ export function TopupView({
           description: `Topup Cerra API - ${state.profile.username}`,
         }),
       });
+      if (res.status === 401) {
+        onSessionExpired?.();
+        return;
+      }
       const json = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         error?: string;
@@ -268,9 +280,14 @@ export function TopupView({
       const res = await fetch('/api/topup/check-status', {
         method: 'POST',
         credentials: 'include',
+        cache: 'no-store',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ transaction_id: activeInvoice.transactionId }),
       });
+      if (res.status === 401) {
+        onSessionExpired?.();
+        return;
+      }
       const json = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         error?: string;

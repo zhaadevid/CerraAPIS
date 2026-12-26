@@ -22,6 +22,7 @@ import { formatRelativeDate } from '../lib/store';
 interface ApiKeysViewProps {
   language: Language;
   onBack: () => void;
+  onSessionExpired?: () => void;
 }
 
 type RatePreset = 'unlimited' | '30' | '60' | '120' | '300' | '1000' | 'custom';
@@ -46,7 +47,7 @@ function computeExpiresAt(preset: ExpiryPreset, customDate: string): string | nu
   return new Date(now + map[preset]).toISOString();
 }
 
-export function ApiKeysView({ language, onBack }: ApiKeysViewProps) {
+export function ApiKeysView({ language, onBack, onSessionExpired }: ApiKeysViewProps) {
   const isEn = language === 'en';
 
   const [keys, setKeys] = useState<ApiKeyRecord[]>([]);
@@ -86,6 +87,10 @@ export function ApiKeysView({ language, onBack }: ApiKeysViewProps) {
         credentials: 'include',
         cache: 'no-store',
       });
+      if (res.status === 401) {
+        onSessionExpired?.();
+        return;
+      }
       const json = (await res.json().catch(() => ({}))) as {
         items?: ApiKeyRecord[];
         error?: string;
@@ -97,7 +102,7 @@ export function ApiKeysView({ language, onBack }: ApiKeysViewProps) {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [onSessionExpired]);
 
   useEffect(() => {
     void loadKeys();
@@ -220,6 +225,7 @@ export function ApiKeysView({ language, onBack }: ApiKeysViewProps) {
       const res = await fetch('/api/keys', {
         method: 'POST',
         credentials: 'include',
+        cache: 'no-store',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: cleanName,
@@ -227,6 +233,10 @@ export function ApiKeysView({ language, onBack }: ApiKeysViewProps) {
           expiresAt,
         }),
       });
+      if (res.status === 401) {
+        onSessionExpired?.();
+        return;
+      }
       const json = (await res.json().catch(() => ({}))) as {
         item?: ApiKeyRecord;
         secretKey?: string;
@@ -265,7 +275,12 @@ export function ApiKeysView({ language, onBack }: ApiKeysViewProps) {
       const res = await fetch(`/api/keys/${encodeURIComponent(key.id)}/toggle`, {
         method: 'POST',
         credentials: 'include',
+        cache: 'no-store',
       });
+      if (res.status === 401) {
+        onSessionExpired?.();
+        return;
+      }
       const json = (await res.json().catch(() => ({}))) as {
         item?: ApiKeyRecord;
         error?: string;
@@ -282,7 +297,12 @@ export function ApiKeysView({ language, onBack }: ApiKeysViewProps) {
       const res = await fetch(`/api/keys/${encodeURIComponent(id)}`, {
         method: 'DELETE',
         credentials: 'include',
+        cache: 'no-store',
       });
+      if (res.status === 401) {
+        onSessionExpired?.();
+        return;
+      }
       if (!res.ok) {
         const json = (await res.json().catch(() => ({}))) as { error?: string };
         throw new Error(json.error || 'Gagal menghapus API key.');
