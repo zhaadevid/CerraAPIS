@@ -16,6 +16,7 @@ import {
   LogOut,
   Menu,
   Pause,
+  Pencil,
   Play,
   Plus,
   Power,
@@ -224,10 +225,24 @@ interface AdminTrafficMonitor {
   blocked1m: number;
   errors1m: number;
   alerts: string[];
-  timeline: Array<{ label: string; requests: number; blocked: number; errors: number }>;
+  timeline: Array<{ ts?: number; label: string; requests: number; blocked: number; errors: number }>;
   topSources: AdminTrafficSource[];
   topEndpoints: Array<{ path: string; count: number; blocked: number; errors: number }>;
   blockedIps: AdminTrafficBlockedIp[];
+}
+
+function formatClockLabel(ts?: number, fallback?: string): string {
+  if (typeof ts === 'number' && Number.isFinite(ts) && ts > 0) {
+    return new Date(ts)
+      .toLocaleTimeString('id-ID', {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false,
+      })
+      .replace(/\./g, ':');
+  }
+  return fallback || '';
 }
 
 interface AdminOverviewResponse {
@@ -645,6 +660,10 @@ export function AdminDashboardView() {
   const [provSubmitting, setProvSubmitting] = useState(false);
   const [provBusyId, setProvBusyId] = useState<string | null>(null);
   const [expandedProvId, setExpandedProvId] = useState<string | null>(null);
+  const [editingProvId, setEditingProvId] = useState<string | null>(null);
+  const [editProvName, setEditProvName] = useState('');
+  const [editProvBaseUrl, setEditProvBaseUrl] = useState('');
+  const [editProvApiKey, setEditProvApiKey] = useState('');
 
   const showToast = useCallback((kind: 'ok' | 'err', msg: string) => {
     setToast({ kind, msg });
@@ -1126,7 +1145,7 @@ export function AdminDashboardView() {
 
   async function handlePatchProvider(
     prov: AdminProviderRow,
-    patch: { enabled?: boolean; tier?: 'paid' | 'free' }
+    patch: { enabled?: boolean; tier?: 'paid' | 'free'; name?: string; baseUrl?: string; apiKey?: string }
   ) {
     setProvBusyId(prov.id);
     try {
@@ -1138,6 +1157,8 @@ export function AdminDashboardView() {
       });
       const json = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
+        syncOk?: boolean;
+        syncError?: string | null;
         error?: string;
         skippedDuplicates?: number;
         skippedTier?: number;
@@ -1145,23 +1166,63 @@ export function AdminDashboardView() {
       };
       if (!res.ok || !json.ok) {
         showToast('err', json.error || 'Gagal memperbarui provider.');
-        return;
+        return false;
       }
-      if (patch.tier) {
+      if (json.syncOk === false && json.syncError) {
+        showToast('err', json.syncError);
+      } else if (patch.tier) {
         const dup = json.skippedDuplicates ?? 0;
         const suffix = dup > 0 ? ` (${dup} duplikat dilewati)` : '';
         showToast(
           'ok',
           `Diubah ke ${patch.tier === 'free' ? 'Free' : 'Paid'} · ${json.provider?.modelCount ?? 0} model baru${suffix}.`
         );
+      } else if (patch.apiKey || patch.baseUrl) {
+        showToast('ok', `Provider ${json.provider?.name || prov.name} diperbarui & disinkronkan (${json.provider?.modelCount ?? 0} model).`);
       } else {
         showToast('ok', 'Provider diperbarui.');
       }
       void fetchOverview(true);
+      return true;
     } catch {
       showToast('err', 'Gagal memperbarui provider.');
+      return false;
     } finally {
       setProvBusyId(null);
+    }
+  }
+
+  function startEditProvider(prov: AdminProviderRow) {
+    if (editingProvId === prov.id) {
+      setEditingProvId(null);
+      return;
+    }
+    setEditingProvId(prov.id);
+    setEditProvName(prov.name);
+    setEditProvBaseUrl(prov.baseUrl);
+    setEditProvApiKey('');
+  }
+
+  async function handleSaveEditProvider(e: FormEvent, prov: AdminProviderRow) {
+    e.preventDefault();
+    const patch: { name?: string; baseUrl?: string; apiKey?: string } = {};
+    if (editProvName.trim() && editProvName.trim() !== prov.name) {
+      patch.name = editProvName.trim();
+    }
+    if (editProvBaseUrl.trim() && editProvBaseUrl.trim() !== prov.baseUrl) {
+      patch.baseUrl = editProvBaseUrl.trim();
+    }
+    if (editProvApiKey.trim()) {
+      patch.apiKey = editProvApiKey.trim();
+    }
+    if (!patch.name && !patch.baseUrl && !patch.apiKey) {
+      setEditingProvId(null);
+      return;
+    }
+    const ok = await handlePatchProvider(prov, patch);
+    if (ok) {
+      setEditingProvId(null);
+      setEditProvApiKey('');
     }
   }
 
@@ -1568,22 +1629,22 @@ export function AdminDashboardView() {
 
                 <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
                   <div className="rounded-2xl bg-[#F7F7FF] p-3.5">
-                    <p className="text-[11px] font-medium text-[#52605A]">Req / Detik (RPS)</p>
+                    <p className="text-[11px] font-medium text-[#52605A]">Request / Detik</p>
                     <p className="mt-1 font-mono text-xl font-bold tabular-nums text-[#0D1F18]">
                       {traffic?.rpsNow ?? 0}
                     </p>
                     <p className="mt-0.5 font-mono text-[10px] text-[#52605A]">
-                      Peak {traffic?.peakRps ?? 0}/dtk
+                      Puncak {traffic?.peakRps ?? 0}/detik
                     </p>
                   </div>
 
                   <div className="rounded-2xl bg-[#F7F7FF] p-3.5">
-                    <p className="text-[11px] font-medium text-[#52605A]">Req / Menit</p>
+                    <p className="text-[11px] font-medium text-[#52605A]">Request / Menit</p>
                     <p className="mt-1 font-mono text-xl font-bold tabular-nums text-[#0D1F18]">
                       {traffic?.rpm1m ?? 0}
                     </p>
                     <p className="mt-0.5 font-mono text-[10px] text-[#52605A]">
-                      {traffic?.total5m ?? 0} dlm 5 mnt
+                      {traffic?.total5m ?? 0} dalam 5 menit
                     </p>
                   </div>
 
@@ -1593,7 +1654,7 @@ export function AdminDashboardView() {
                       {traffic?.uniqueIps1m ?? 0}
                     </p>
                     <p className="mt-0.5 font-mono text-[10px] text-[#52605A]">
-                      {traffic?.uniqueUsers1m ?? 0} akun login
+                      {traffic?.uniqueUsers1m ?? 0} akun aktif
                     </p>
                   </div>
 
@@ -1607,51 +1668,111 @@ export function AdminDashboardView() {
                       {traffic?.blocked1m ?? 0}
                     </p>
                     <p className="mt-0.5 font-mono text-[10px] text-[#52605A]">
-                      {traffic?.errors1m ?? 0} error 4xx/5xx
+                      {traffic?.errors1m ?? 0} error (4xx/5xx)
                     </p>
                   </div>
                 </div>
 
                 {/* Live 60s Burst Chart */}
-                <div className="mt-4">
-                  <div className="mb-2 flex items-center justify-between">
-                    <p className="text-xs font-semibold text-[#0D1F18]">
-                      Grafik Lonjakan (60 Detik Terakhir)
-                    </p>
-                    <div className="flex items-center gap-3 text-[10px] text-[#52605A]">
-                      <span className="inline-flex items-center gap-1">
-                        <span className="h-2 w-2 rounded-full bg-[#064734]" /> Request
+                <div className="mt-5">
+                  <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="text-xs font-semibold text-[#0D1F18]">
+                        Grafik Lonjakan (60 Detik Terakhir)
+                      </p>
+                      <p className="text-[10px] text-[#52605A]">
+                        Interval real-time per 3 detik berdasarkan waktu lokal server
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-3 text-[11px] font-medium text-[#52605A]">
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="h-2.5 w-2.5 rounded-full bg-[#064734]" /> Request
                       </span>
-                      <span className="inline-flex items-center gap-1">
-                        <span className="h-2 w-2 rounded-full bg-red-500" /> Ditolak
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="h-2.5 w-2.5 rounded-full bg-red-500" /> Ditolak
                       </span>
                     </div>
                   </div>
-                  <div className="h-44 w-full">
+                  <div className="h-48 w-full">
                     <ResponsiveContainer width="100%" height="100%">
-                      <AreaChart data={traffic?.timeline || []}>
+                      <AreaChart
+                        data={(traffic?.timeline || []).map((pt, idx, arr) => ({
+                          ...pt,
+                          requests: Math.max(0, Number(pt.requests) || 0),
+                          blocked: Math.max(0, Number(pt.blocked) || 0),
+                          errors: Math.max(0, Number(pt.errors) || 0),
+                          clockLabel:
+                            idx === arr.length - 1
+                              ? 'Sekarang'
+                              : formatClockLabel(pt.ts, pt.label),
+                        }))}
+                        margin={{ top: 8, right: 8, left: 0, bottom: 2 }}
+                      >
                         <defs>
                           <linearGradient id="trafficReqGrad" x1="0" y1="0" x2="0" y2="1">
-                            <stop offset="5%" stopColor="#064734" stopOpacity={0.28} />
-                            <stop offset="95%" stopColor="#064734" stopOpacity={0.02} />
+                            <stop offset="0%" stopColor="#064734" stopOpacity={0.28} />
+                            <stop offset="100%" stopColor="#064734" stopOpacity={0.02} />
                           </linearGradient>
                           <linearGradient id="trafficBlkGrad" x1="0" y1="0" x2="0" y2="1">
-                            <stop offset="5%" stopColor="#ef4444" stopOpacity={0.3} />
-                            <stop offset="95%" stopColor="#ef4444" stopOpacity={0.02} />
+                            <stop offset="0%" stopColor="#ef4444" stopOpacity={0.28} />
+                            <stop offset="100%" stopColor="#ef4444" stopOpacity={0.02} />
                           </linearGradient>
                         </defs>
-                        <CartesianGrid strokeDasharray="3 3" stroke="#ECEEF3" />
-                        <XAxis dataKey="label" tick={{ fontSize: 10, fill: '#52605A' }} />
-                        <YAxis allowDecimals={false} tick={{ fontSize: 10, fill: '#52605A' }} width={30} />
+                        <CartesianGrid strokeDasharray="3 3" stroke="#ECEEF3" vertical={false} />
+                        <XAxis
+                          dataKey="clockLabel"
+                          minTickGap={34}
+                          tickLine={false}
+                          axisLine={{ stroke: '#E2E4EC' }}
+                          tick={{ fontSize: 10, fill: '#52605A' }}
+                        />
+                        <YAxis
+                          allowDecimals={false}
+                          domain={[0, (dataMax: number) => Math.max(4, Math.ceil((dataMax || 0) * 1.2))]}
+                          tickLine={false}
+                          axisLine={false}
+                          tick={{ fontSize: 10, fill: '#52605A' }}
+                          width={30}
+                        />
                         <Tooltip
-                          contentStyle={{
-                            borderRadius: '14px',
-                            border: '1px solid #E2E4EC',
-                            fontSize: '12px',
+                          content={({ active, payload }) => {
+                            if (!active || !payload?.length) return null;
+                            const row = payload[0]?.payload as {
+                              ts?: number;
+                              clockLabel?: string;
+                              requests?: number;
+                              blocked?: number;
+                              errors?: number;
+                            };
+                            const fullTime = row.ts
+                              ? formatClockLabel(row.ts, row.clockLabel)
+                              : row.clockLabel;
+                            return (
+                              <div className="rounded-xl border border-[#E2E4EC] bg-white px-3 py-2 text-xs shadow-lg">
+                                <p className="font-mono text-[11px] font-semibold text-[#0D1F18]">
+                                  {fullTime}
+                                </p>
+                                <div className="mt-1 space-y-0.5 font-mono text-[11px]">
+                                  <p className="text-[#064734]">
+                                    Request: <span className="font-bold">{row.requests ?? 0}</span>
+                                  </p>
+                                  <p className="text-red-600">
+                                    Ditolak: <span className="font-bold">{row.blocked ?? 0}</span>
+                                  </p>
+                                  <p className="text-[#52605A]">
+                                    Error: <span className="font-bold">{row.errors ?? 0}</span>
+                                  </p>
+                                </div>
+                              </div>
+                            );
                           }}
                         />
                         <Area
-                          type="monotone"
+                          type="linear"
+                          baseValue={0}
+                          isAnimationActive={false}
+                          dot={false}
+                          activeDot={{ r: 4, strokeWidth: 0 }}
                           dataKey="requests"
                           name="Request"
                           stroke="#064734"
@@ -1659,7 +1780,11 @@ export function AdminDashboardView() {
                           fill="url(#trafficReqGrad)"
                         />
                         <Area
-                          type="monotone"
+                          type="linear"
+                          baseValue={0}
+                          isAnimationActive={false}
+                          dot={false}
+                          activeDot={{ r: 4, strokeWidth: 0 }}
                           dataKey="blocked"
                           name="Ditolak (403/429)"
                           stroke="#ef4444"
@@ -1674,23 +1799,23 @@ export function AdminDashboardView() {
                 {/* Top Sources & Endpoints */}
                 <div className="mt-5 grid grid-cols-1 gap-4 lg:grid-cols-3">
                   <div className="lg:col-span-2">
-                    <div className="mb-2 flex items-center justify-between">
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                       <h3 className="text-xs font-semibold text-[#0D1F18]">
                         Sumber Trafik Teratas (IP / User)
                       </h3>
                       <span className="text-[10px] text-[#52605A]">
-                        Urutan request 1 mnt terakhir
+                        Diurutkan dari 1 menit terakhir
                       </span>
                     </div>
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-left text-xs">
+                    <div className="overflow-x-auto pb-1">
+                      <table className="w-full min-w-[540px] text-left text-xs">
                         <thead className="border-b border-[#ECEEF3] text-[#52605A]">
                           <tr>
-                            <th className="pb-2 font-medium">IP / Akun</th>
-                            <th className="pb-2 text-right font-medium">1 mnt</th>
-                            <th className="pb-2 text-right font-medium">Ditolak</th>
-                            <th className="pb-2 font-medium">Status</th>
-                            <th className="pb-2 text-right font-medium">Aksi</th>
+                            <th className="px-2 py-2 pl-0 font-medium">IP / Akun</th>
+                            <th className="whitespace-nowrap px-3 py-2 text-right font-medium">1 Menit</th>
+                            <th className="whitespace-nowrap px-3 py-2 text-right font-medium">Ditolak</th>
+                            <th className="whitespace-nowrap px-3 py-2 font-medium">Status</th>
+                            <th className="whitespace-nowrap px-2 py-2 pr-0 text-right font-medium">Aksi</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-[#ECEEF3]">
@@ -1704,22 +1829,22 @@ export function AdminDashboardView() {
                               src.email?.toLowerCase() === ADMIN_ALLOWED_EMAIL;
                             return (
                               <tr key={src.ip}>
-                                <td className="py-2.5 pr-2">
+                                <td className="py-2.5 pr-3">
                                   <p className="font-mono text-[11px] font-semibold text-[#0D1F18]">
                                     {src.ip}
                                   </p>
-                                  <p className="max-w-[200px] truncate text-[10px] text-[#52605A]">
+                                  <p className="max-w-[210px] truncate text-[10px] text-[#52605A]">
                                     {src.email ? `${src.email} · ` : ''}
                                     {src.lastPath}
                                   </p>
                                 </td>
-                                <td className="py-2.5 text-right font-mono tabular-nums font-semibold">
+                                <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono font-semibold tabular-nums">
                                   {src.req1m}
                                   <span className="block text-[10px] font-normal text-[#52605A]">
-                                    {src.req5m}/5m
+                                    {src.req5m} / 5m
                                   </span>
                                 </td>
-                                <td className="py-2.5 text-right font-mono tabular-nums">
+                                <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono tabular-nums">
                                   <span
                                     className={
                                       src.blocked1m > 0 ? 'font-semibold text-red-600' : 'text-[#52605A]'
@@ -1728,26 +1853,26 @@ export function AdminDashboardView() {
                                     {src.blocked1m}
                                   </span>
                                 </td>
-                                <td className="py-2.5">
+                                <td className="whitespace-nowrap px-3 py-2.5">
                                   {src.ipBlocked ? (
-                                    <span className="rounded-full bg-red-100 px-2 py-0.5 text-[10px] font-semibold text-red-700">
+                                    <span className="rounded-full bg-red-100 px-2.5 py-0.5 text-[10px] font-semibold text-red-700">
                                       Diblokir
                                     </span>
                                   ) : src.status === 'attack' ? (
-                                    <span className="rounded-full bg-red-50 px-2 py-0.5 text-[10px] font-semibold text-red-700">
+                                    <span className="rounded-full bg-red-50 px-2.5 py-0.5 text-[10px] font-semibold text-red-700">
                                       Serangan
                                     </span>
                                   ) : src.status === 'suspect' ? (
-                                    <span className="rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
+                                    <span className="rounded-full bg-amber-50 px-2.5 py-0.5 text-[10px] font-semibold text-amber-800">
                                       Waspada
                                     </span>
                                   ) : (
-                                    <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
+                                    <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-700">
                                       Normal
                                     </span>
                                   )}
                                 </td>
-                                <td className="py-2.5 text-right">
+                                <td className="whitespace-nowrap py-2.5 pl-2 text-right">
                                   <div className="inline-flex items-center gap-1">
                                     {src.ipBlocked ? (
                                       <button
@@ -1796,7 +1921,7 @@ export function AdminDashboardView() {
                   <div className="space-y-4">
                     <div>
                       <h3 className="mb-2 text-xs font-semibold text-[#0D1F18]">
-                        Endpoint Terpadat (1 Mnt)
+                        Endpoint Terpadat (1 Menit)
                       </h3>
                       <div className="space-y-1.5 text-[11px]">
                         {(traffic?.topEndpoints || []).map((ep) => (
@@ -1860,21 +1985,43 @@ export function AdminDashboardView() {
               <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
                 <section className="rounded-3xl border border-[#E2E4EC] bg-white p-5">
                   <div className="mb-4 flex items-center justify-between">
-                    <h2 className="text-sm font-semibold">Trafik Request (12 Jam)</h2>
+                    <div>
+                      <h2 className="text-sm font-semibold">Trafik Request (12 Jam)</h2>
+                      <p className="text-[11px] text-[#52605A]">Agregasi pemakaian API per jam</p>
+                    </div>
                     <span className="text-[11px] text-[#52605A]">Auto-update</span>
                   </div>
                   <div className="h-56 w-full">
                     <ResponsiveContainer width="100%" height="100%">
-                      <AreaChart data={overview?.realtimeSeries || []}>
+                      <AreaChart
+                        data={(overview?.realtimeSeries || []).map((pt) => ({
+                          ...pt,
+                          requests: Math.max(0, Number(pt.requests) || 0),
+                        }))}
+                        margin={{ top: 8, right: 8, left: 0, bottom: 2 }}
+                      >
                         <defs>
                           <linearGradient id="adminReqGrad" x1="0" y1="0" x2="0" y2="1">
-                            <stop offset="5%" stopColor="#064734" stopOpacity={0.25} />
-                            <stop offset="95%" stopColor="#064734" stopOpacity={0.02} />
+                            <stop offset="0%" stopColor="#064734" stopOpacity={0.25} />
+                            <stop offset="100%" stopColor="#064734" stopOpacity={0.02} />
                           </linearGradient>
                         </defs>
-                        <CartesianGrid strokeDasharray="3 3" stroke="#ECEEF3" />
-                        <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#52605A' }} />
-                        <YAxis allowDecimals={false} tick={{ fontSize: 11, fill: '#52605A' }} width={34} />
+                        <CartesianGrid strokeDasharray="3 3" stroke="#ECEEF3" vertical={false} />
+                        <XAxis
+                          dataKey="label"
+                          minTickGap={24}
+                          tickLine={false}
+                          axisLine={{ stroke: '#E2E4EC' }}
+                          tick={{ fontSize: 11, fill: '#52605A' }}
+                        />
+                        <YAxis
+                          allowDecimals={false}
+                          domain={[0, (m: number) => Math.max(4, Math.ceil((m || 0) * 1.2))]}
+                          tickLine={false}
+                          axisLine={false}
+                          tick={{ fontSize: 11, fill: '#52605A' }}
+                          width={34}
+                        />
                         <Tooltip
                           contentStyle={{
                             borderRadius: '14px',
@@ -1883,7 +2030,11 @@ export function AdminDashboardView() {
                           }}
                         />
                         <Area
-                          type="monotone"
+                          type="linear"
+                          baseValue={0}
+                          isAnimationActive={false}
+                          dot={false}
+                          activeDot={{ r: 4, strokeWidth: 0 }}
                           dataKey="requests"
                           name="Request"
                           stroke="#064734"
@@ -1897,15 +2048,39 @@ export function AdminDashboardView() {
 
                 <section className="rounded-3xl border border-[#E2E4EC] bg-white p-5">
                   <div className="mb-4 flex items-center justify-between">
-                    <h2 className="text-sm font-semibold">Revenue Topup (12 Jam)</h2>
+                    <div>
+                      <h2 className="text-sm font-semibold">Revenue Topup (12 Jam)</h2>
+                      <p className="text-[11px] text-[#52605A]">Deposit berhasil dalam Rupiah</p>
+                    </div>
                     <span className="text-[11px] text-[#52605A]">IDR</span>
                   </div>
                   <div className="h-56 w-full">
                     <ResponsiveContainer width="100%" height="100%">
-                      <BarChart data={overview?.realtimeSeries || []}>
-                        <CartesianGrid strokeDasharray="3 3" stroke="#ECEEF3" />
-                        <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#52605A' }} />
-                        <YAxis tick={{ fontSize: 11, fill: '#52605A' }} width={46} />
+                      <BarChart
+                        data={overview?.realtimeSeries || []}
+                        margin={{ top: 8, right: 8, left: 0, bottom: 2 }}
+                      >
+                        <CartesianGrid strokeDasharray="3 3" stroke="#ECEEF3" vertical={false} />
+                        <XAxis
+                          dataKey="label"
+                          minTickGap={24}
+                          tickLine={false}
+                          axisLine={{ stroke: '#E2E4EC' }}
+                          tick={{ fontSize: 11, fill: '#52605A' }}
+                        />
+                        <YAxis
+                          tickLine={false}
+                          axisLine={false}
+                          tick={{ fontSize: 11, fill: '#52605A' }}
+                          tickFormatter={(val: number) =>
+                            val >= 1_000_000
+                              ? `${Math.round(val / 1_000_000)}M`
+                              : val >= 1000
+                              ? `${Math.round(val / 1000)}K`
+                              : String(val)
+                          }
+                          width={42}
+                        />
                         <Tooltip
                           formatter={(val: unknown) => formatIDR(Number(val) || 0)}
                           contentStyle={{
@@ -2967,6 +3142,15 @@ export function AdminDashboardView() {
                             <button
                               type="button"
                               disabled={provBusyId === prov.id}
+                              onClick={() => startEditProvider(prov)}
+                              className="inline-flex items-center gap-1 rounded-full border border-[#E2E4EC] bg-white px-3 py-1.5 text-[11px] font-semibold text-[#0D1F18] hover:border-[#064734]"
+                            >
+                              <Pencil className="h-3 w-3" />
+                              <span>{editingProvId === prov.id ? 'Tutup' : 'Edit'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={provBusyId === prov.id}
                               onClick={() =>
                                 void handlePatchProvider(prov, {
                                   tier: prov.tier === 'paid' ? 'free' : 'paid',
@@ -3008,6 +3192,67 @@ export function AdminDashboardView() {
                             </button>
                           </div>
                         </div>
+
+                        {editingProvId === prov.id && (
+                          <form
+                            onSubmit={(e) => void handleSaveEditProvider(e, prov)}
+                            className="mt-3 space-y-2.5 rounded-xl border border-[#E2E4EC] bg-white p-3.5"
+                          >
+                            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                              <div>
+                                <label className="mb-1 block text-[10px] font-medium text-[#52605A]">
+                                  Nama Provider
+                                </label>
+                                <input
+                                  type="text"
+                                  value={editProvName}
+                                  onChange={(e) => setEditProvName(e.target.value)}
+                                  className="h-9 w-full rounded-xl border border-[#E2E4EC] bg-[#F7F7FF] px-3 text-xs focus:border-[#064734] focus:bg-white focus:outline-none"
+                                />
+                              </div>
+                              <div>
+                                <label className="mb-1 block text-[10px] font-medium text-[#52605A]">
+                                  Base URL
+                                </label>
+                                <input
+                                  type="url"
+                                  required
+                                  value={editProvBaseUrl}
+                                  onChange={(e) => setEditProvBaseUrl(e.target.value)}
+                                  className="h-9 w-full rounded-xl border border-[#E2E4EC] bg-[#F7F7FF] px-3 font-mono text-xs focus:border-[#064734] focus:bg-white focus:outline-none"
+                                />
+                              </div>
+                            </div>
+                            <div>
+                              <label className="mb-1 block text-[10px] font-medium text-[#52605A]">
+                                API Key Baru (opsional — kosongkan jika tidak ingin ubah)
+                              </label>
+                              <input
+                                type="password"
+                                value={editProvApiKey}
+                                onChange={(e) => setEditProvApiKey(e.target.value)}
+                                placeholder="sk-..."
+                                className="h-9 w-full rounded-xl border border-[#E2E4EC] bg-[#F7F7FF] px-3 font-mono text-xs focus:border-[#064734] focus:bg-white focus:outline-none"
+                              />
+                            </div>
+                            <div className="flex items-center justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setEditingProvId(null)}
+                                className="h-8 rounded-full px-3 text-[11px] font-medium text-[#52605A] hover:bg-[#F7F7FF]"
+                              >
+                                Batal
+                              </button>
+                              <button
+                                type="submit"
+                                disabled={provBusyId === prov.id}
+                                className="h-8 rounded-full bg-[#064734] px-4 text-[11px] font-semibold text-white hover:bg-[#043627] disabled:opacity-55"
+                              >
+                                Simpan &amp; Sync
+                              </button>
+                            </div>
+                          </form>
+                        )}
 
                         {prov.lastError && (
                           <p className="mt-2.5 flex items-center gap-1.5 rounded-xl bg-red-50 px-3 py-2 text-[11px] text-red-700">

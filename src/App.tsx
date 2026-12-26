@@ -12,11 +12,14 @@ import type {
   WalletSnapshot,
 } from './lib/types';
 import {
+  clearActiveUserPreference,
+  createInitialState,
   deriveProfileFromEmail,
   estimateTokensFromBalance,
   formatIDR,
   getTodayDateKey,
   loadState,
+  loadUserState,
   saveState,
   syncDailySpendWindow,
 } from './lib/store';
@@ -235,22 +238,31 @@ export default function App() {
         const derived = deriveProfileFromEmail(cleanEmail);
         setState((prev) => {
           if (prev.authenticated || prev.loggedOut) return prev;
+          const userState = loadUserState(cleanEmail, {
+            language: prev.profile.language,
+            theme: prev.profile.theme,
+          });
           return {
-            ...prev,
+            ...userState,
             authenticated: true,
             loggedOut: false,
             profile: {
-              ...prev.profile,
+              ...userState.profile,
               email: cleanEmail,
-              name: json.user?.name?.trim() || derived.name,
+              name: json.user?.name?.trim() || userState.profile.name || derived.name,
               username: derived.username,
-              avatarUrl: json.user?.avatarUrl ?? prev.profile.avatarUrl,
-              passwordUpdatedAt: json.user?.passwordUpdatedAt || prev.profile.passwordUpdatedAt,
+              avatarUrl: json.user?.avatarUrl ?? userState.profile.avatarUrl,
+              passwordUpdatedAt: json.user?.passwordUpdatedAt || userState.profile.passwordUpdatedAt,
             },
           };
         });
         const cleanPath = window.location.pathname.toLowerCase().replace(/\/+$/, '') || '/';
-        if (cleanPath === '/login' || cleanPath === '/signup' || cleanPath === '/register') {
+        if (
+          cleanPath === '/login' ||
+          cleanPath === '/signup' ||
+          cleanPath === '/register' ||
+          cleanPath === '/sso-callback'
+        ) {
           window.history.replaceState({}, '', '/dashboard');
           setAppView('app');
           setActiveTab('dashboard');
@@ -556,6 +568,7 @@ export default function App() {
   }
 
   useEffect(() => {
+    if (!state.authenticated || !state.profile.email) return;
     let active = true;
     const syncWallet = () => {
       fetch('/api/wallet', { credentials: 'include', cache: 'no-store' })
@@ -583,20 +596,44 @@ export default function App() {
     if (state.telegramVerified || state.telegramStatus !== 'pending') return;
     let active = true;
     const poll = () => {
-      fetch('/api/wallet', { credentials: 'include' })
+      fetch('/api/telegram/status', { credentials: 'include', cache: 'no-store' })
         .then((res) => (res.ok ? res.json() : null))
-        .then((wallet: WalletSnapshot | null) => {
-          if (!active || !wallet || typeof wallet.balance !== 'number') return;
-          setState((prev) => applyWalletSnapshot(prev, wallet));
-        })
+        .then(
+          (
+            data: {
+              ok?: boolean;
+              botUrl?: string | null;
+              email?: string;
+              degraded?: boolean;
+              wallet?: WalletSnapshot & { email?: string; degraded?: boolean };
+            } | null
+          ) => {
+            if (!active || !data?.ok || !data.wallet || typeof data.wallet.balance !== 'number') {
+              return;
+            }
+            const mergedWallet = {
+              ...data.wallet,
+              telegramBotUrl: data.wallet.telegramBotUrl || data.botUrl || undefined,
+              email: data.wallet.email || data.email,
+              degraded: Boolean(data.degraded || data.wallet.degraded),
+            };
+            setState((prev) => applyWalletSnapshot(prev, mergedWallet));
+          }
+        )
         .catch(() => {});
     };
+    poll();
     const interval = window.setInterval(poll, 4000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') poll();
+    };
     window.addEventListener('focus', poll);
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       active = false;
       window.clearInterval(interval);
       window.removeEventListener('focus', poll);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [state.telegramVerified, state.telegramStatus]);
 
@@ -697,32 +734,39 @@ export default function App() {
     const cleanEmail = payload.email.trim().toLowerCase();
     const derived = deriveProfileFromEmail(cleanEmail);
     const nowIso = new Date().toISOString();
-    setState((prev) => ({
-      ...prev,
-      authenticated: true,
-      loggedOut: false,
-      profile: {
-        ...prev.profile,
-        email: cleanEmail,
-        name: payload.name?.trim() || derived.name,
-        username: derived.username,
-        avatarUrl: payload.avatarUrl ?? prev.profile.avatarUrl,
-        passwordUpdatedAt: payload.passwordUpdatedAt || prev.profile.passwordUpdatedAt,
-      },
-      loginActivities: [
-        {
-          id: `act_${Date.now()}`,
-          timestamp: nowIso,
-          device: prev.sessions.find((s) => s.current)?.device ?? 'Browser Web',
-          location: window.location.hostname || 'cerrapi.web.id',
-          ip: prev.sessions.find((s) => s.current)?.browser ?? 'Browser Web',
-          method: 'Email',
-          status: 'success' as const,
+    setState((prev) => {
+      // Load strictly isolated workspace for this email (zero leftover data from another account!)
+      const userState = loadUserState(cleanEmail, {
+        language: prev.profile.language,
+        theme: prev.profile.theme,
+      });
+      return {
+        ...userState,
+        authenticated: true,
+        loggedOut: false,
+        profile: {
+          ...userState.profile,
+          email: cleanEmail,
+          name: payload.name?.trim() || userState.profile.name || derived.name,
+          username: derived.username,
+          avatarUrl: payload.avatarUrl ?? userState.profile.avatarUrl,
+          passwordUpdatedAt: payload.passwordUpdatedAt || userState.profile.passwordUpdatedAt,
         },
-        ...prev.loginActivities,
-      ].slice(0, 12),
-    }));
-    // Immediately pull authoritative server wallet & Telegram verification status
+        loginActivities: [
+          {
+            id: `act_${Date.now()}`,
+            timestamp: nowIso,
+            device: userState.sessions.find((s) => s.current)?.device ?? 'Browser Web',
+            location: window.location.hostname || 'cerrapi.web.id',
+            ip: userState.sessions.find((s) => s.current)?.browser ?? 'Browser Web',
+            method: 'Email',
+            status: 'success' as const,
+          },
+          ...userState.loginActivities,
+        ].slice(0, 12),
+      };
+    });
+    // Immediately pull authoritative server wallet & Telegram verification status for this account
     fetch('/api/wallet', { credentials: 'include', cache: 'no-store' })
       .then((res) => (res.ok ? res.json() : null))
       .then((wallet: (WalletSnapshot & { email?: string; degraded?: boolean }) | null) => {
@@ -734,8 +778,9 @@ export default function App() {
     if (shouldRedirect) {
       setAppView('app');
       setActiveTab('dashboard');
+      setPageDir('up');
       try {
-        window.history.pushState(null, '', '/dashboard');
+        window.history.replaceState(null, '', '/dashboard');
       } catch {
         // Ignore history restriction
       }
@@ -748,15 +793,20 @@ export default function App() {
     if (isClerkEnabled) {
       setClerkSignOutPending(true);
     }
+    clearActiveUserPreference();
     setState((prev) => ({
-      ...prev,
+      ...createInitialState('', {
+        language: prev.profile.language,
+        theme: prev.profile.theme,
+      }),
       authenticated: false,
       loggedOut: true,
     }));
+    setFocusModel(null);
     setAppView('auth');
     setAuthMode('login');
     try {
-      window.history.pushState(null, '', '/login');
+      window.history.replaceState(null, '', '/login');
     } catch {
       // Ignore history restriction
     }
@@ -876,7 +926,7 @@ export default function App() {
       };
     });
 
-    fetch('/api/wallet', { credentials: 'include' })
+    fetch('/api/wallet', { credentials: 'include', cache: 'no-store' })
       .then((res) => (res.ok ? res.json() : null))
       .then((wallet: WalletSnapshot | null) => {
         if (!wallet || typeof wallet.balance !== 'number') return;
@@ -1028,10 +1078,38 @@ export default function App() {
     );
   }
 
+  // Block any unauthenticated access to dashboard, chat, models, topup, profile, apikeys, docs (no demo mode)
+  if (!resetFlow && !state.authenticated) {
+    return (
+      <>
+        {isClerkEnabled && (
+          <>
+            <ClerkSignOutListener
+              pending={clerkSignOutPending}
+              onHandled={() => setClerkSignOutPending(false)}
+            />
+            <ClerkAutoSessionSync
+              disabled={Boolean(state.loggedOut) || clerkSignOutPending}
+              onSessionRestored={handleAuthSuccess}
+            />
+          </>
+        )}
+        <AuthPage
+          initialMode={authMode}
+          signingOut={clerkSignOutPending}
+          onSuccess={handleAuthSuccess}
+          onOpenLegal={(type) => navigateView(type)}
+          onBackToLanding={() => navigateView('landing')}
+        />
+      </>
+    );
+  }
+
   // Dedicated full-screen Cerra AI page without header or bottom floating pill
   if (!resetFlow && activeTab === 'chat') {
     return (
       <CerraAIView
+        key={state.profile.email || 'auth-chat'}
         language={state.profile.language}
         theme={state.profile.theme || 'light'}
         profile={state.profile}

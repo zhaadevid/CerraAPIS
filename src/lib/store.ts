@@ -1,12 +1,63 @@
 import type { CerraState, DailySpendPoint, ActiveSession } from './types';
 
-// Current client workspace preferences & conversation storage key
-const STORAGE_KEY = 'cerra_api_state_v2';
-const DEFAULT_ACCOUNT_EMAIL = 'azhapranaja47@gmail.com';
+// Per-account isolated client workspace storage + global UI preferences
+const LEGACY_STORAGE_KEY = 'cerra_api_state_v2';
+const LEGACY_MEMORIES_KEY = 'cerra_ai_memories_v1';
+const PREFS_STORAGE_KEY = 'cerra_api_prefs_v3';
+const USER_STATE_PREFIX = 'cerra_api_user_v3:';
 export const PAYG_AVG_RATE_PER_1K_IDR = 67.5;
 export const UNVERIFIED_FREE_TOKENS_LIMIT = 500_000;
 export const VERIFIED_FREE_TOKENS_LIMIT = 1_000_000;
 export const TELEGRAM_BONUS_TOKENS_LIMIT = 20_000_000;
+
+interface UiPrefs {
+  language: 'id' | 'en';
+  theme: 'light' | 'dark';
+  activeEmail?: string;
+}
+
+function normalizeEmailKey(email: string | null | undefined): string {
+  return (email || '').trim().toLowerCase();
+}
+
+function userStorageKey(email: string): string {
+  return `${USER_STATE_PREFIX}${normalizeEmailKey(email)}`;
+}
+
+function loadUiPrefs(): UiPrefs {
+  try {
+    const raw = localStorage.getItem(PREFS_STORAGE_KEY);
+    if (!raw) return { language: 'id', theme: 'light' };
+    const parsed = JSON.parse(raw) as Partial<UiPrefs>;
+    return {
+      language: parsed.language === 'en' ? 'en' : 'id',
+      theme: parsed.theme === 'dark' ? 'dark' : 'light',
+      activeEmail:
+        typeof parsed.activeEmail === 'string' && parsed.activeEmail.trim()
+          ? normalizeEmailKey(parsed.activeEmail)
+          : undefined,
+    };
+  } catch {
+    return { language: 'id', theme: 'light' };
+  }
+}
+
+function saveUiPrefs(prefs: UiPrefs): void {
+  try {
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // Ignore storage quota errors gracefully
+  }
+}
+
+function purgeLegacySharedStorage(): void {
+  try {
+    localStorage.removeItem(LEGACY_STORAGE_KEY);
+    localStorage.removeItem(LEGACY_MEMORIES_KEY);
+  } catch {
+    // Ignore storage restriction
+  }
+}
 
 export function estimateTokensFromBalance(balanceIdr: number): number {
   if (!Number.isFinite(balanceIdr) || balanceIdr <= 0) return 0;
@@ -18,7 +69,10 @@ export function deriveProfileFromEmail(email: string): {
   username: string;
   initials: string;
 } {
-  const safeEmail = (email || DEFAULT_ACCOUNT_EMAIL).trim().toLowerCase();
+  const safeEmail = normalizeEmailKey(email);
+  if (!safeEmail) {
+    return { name: 'User', username: 'user', initials: 'U' };
+  }
   const localRaw = safeEmail.split('@')[0] || 'user';
   const username = localRaw.replace(/[^a-z0-9._-]/g, '') || 'user';
 
@@ -117,10 +171,11 @@ function buildEmptyDailySpend(): DailySpendPoint[] {
   return syncDailySpendWindow([], new Date());
 }
 
-export function createInitialState(): CerraState {
+export function createInitialState(email = '', prefsOverride?: Partial<UiPrefs>): CerraState {
   const currentSession = detectCurrentSession();
-  const email = DEFAULT_ACCOUNT_EMAIL;
-  const derived = deriveProfileFromEmail(email);
+  const cleanEmail = normalizeEmailKey(email);
+  const derived = deriveProfileFromEmail(cleanEmail);
+  const prefs = loadUiPrefs();
 
   return {
     balance: 0,
@@ -146,64 +201,72 @@ export function createInitialState(): CerraState {
     authenticated: false,
     loggedOut: false,
     profile: {
-      name: derived.name,
-      username: derived.username,
-      email,
-      language: 'id',
-      theme: 'light',
+      name: cleanEmail ? derived.name : '',
+      username: cleanEmail ? derived.username : '',
+      email: cleanEmail,
+      language: prefsOverride?.language ?? prefs.language,
+      theme: prefsOverride?.theme ?? prefs.theme,
       avatarUrl: '',
       passwordUpdatedAt: '',
     },
   };
 }
 
-export function loadState(): CerraState {
+export function loadUserState(email: string, prefsOverride?: Partial<UiPrefs>): CerraState {
+  const cleanEmail = normalizeEmailKey(email);
+  const base = createInitialState(cleanEmail, prefsOverride);
+  if (!cleanEmail) return base;
+
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return createInitialState();
+    const raw = localStorage.getItem(userStorageKey(cleanEmail));
+    if (!raw) return base;
     const parsed = JSON.parse(raw) as Partial<CerraState>;
-    const fallback = createInitialState();
+    const savedEmail = normalizeEmailKey(parsed.profile?.email);
+    if (savedEmail && savedEmail !== cleanEmail) {
+      return base;
+    }
+
     const safeBalance =
       typeof parsed.balance === 'number' && Number.isFinite(parsed.balance)
         ? Math.max(0, parsed.balance)
         : 0;
-    const lockedEmail =
-      typeof parsed.profile?.email === 'string' && parsed.profile.email.trim()
-        ? parsed.profile.email.trim()
-        : fallback.profile.email;
-    const derived = deriveProfileFromEmail(lockedEmail);
+    const derived = deriveProfileFromEmail(cleanEmail);
     const savedAvatar = parsed.profile?.avatarUrl || '';
     const avatarUrl =
       savedAvatar && !/profile_avatar_cerra/i.test(savedAvatar) ? savedAvatar : '';
     const savedName = (parsed.profile?.name || '').trim();
     const savedUser = (parsed.profile?.username || '').trim();
+    const nextFreeRemaining =
+      typeof parsed.freeTokensRemaining === 'number' && Number.isFinite(parsed.freeTokensRemaining)
+        ? Math.max(0, parsed.freeTokensRemaining)
+        : UNVERIFIED_FREE_TOKENS_LIMIT;
 
     return {
-      ...fallback,
+      ...base,
       ...parsed,
       authenticated: Boolean(parsed.authenticated) && !parsed.loggedOut,
       loggedOut: Boolean(parsed.loggedOut),
       balance: safeBalance,
-      totalSpend: typeof parsed.totalSpend === 'number' && Number.isFinite(parsed.totalSpend) ? parsed.totalSpend : 0,
-      totalRequests: typeof parsed.totalRequests === 'number' && Number.isFinite(parsed.totalRequests) ? parsed.totalRequests : 0,
+      totalSpend:
+        typeof parsed.totalSpend === 'number' && Number.isFinite(parsed.totalSpend)
+          ? Math.max(0, parsed.totalSpend)
+          : 0,
+      totalRequests:
+        typeof parsed.totalRequests === 'number' && Number.isFinite(parsed.totalRequests)
+          ? Math.max(0, parsed.totalRequests)
+          : 0,
       totalOutputTokens:
         typeof parsed.totalOutputTokens === 'number' && Number.isFinite(parsed.totalOutputTokens)
-          ? parsed.totalOutputTokens
+          ? Math.max(0, parsed.totalOutputTokens)
           : 0,
-      tokensRemaining:
-        (typeof parsed.freeTokensRemaining === 'number' && Number.isFinite(parsed.freeTokensRemaining)
-          ? Math.max(0, parsed.freeTokensRemaining)
-          : UNVERIFIED_FREE_TOKENS_LIMIT) + estimateTokensFromBalance(safeBalance),
+      tokensRemaining: nextFreeRemaining + estimateTokensFromBalance(safeBalance),
       freeTokensLimit:
         typeof parsed.freeTokensLimit === 'number' && parsed.freeTokensLimit > 0
           ? parsed.freeTokensLimit
           : parsed.telegramVerified
           ? VERIFIED_FREE_TOKENS_LIMIT
           : UNVERIFIED_FREE_TOKENS_LIMIT,
-      freeTokensRemaining:
-        typeof parsed.freeTokensRemaining === 'number' && Number.isFinite(parsed.freeTokensRemaining)
-          ? Math.max(0, parsed.freeTokensRemaining)
-          : UNVERIFIED_FREE_TOKENS_LIMIT,
+      freeTokensRemaining: nextFreeRemaining,
       freeTokensResetAt: typeof parsed.freeTokensResetAt === 'string' ? parsed.freeTokensResetAt : '',
       bonusTokensRemaining:
         typeof parsed.bonusTokensRemaining === 'number' && Number.isFinite(parsed.bonusTokensRemaining)
@@ -219,20 +282,19 @@ export function loadState(): CerraState {
         : 'unverified',
       telegramBotUrl: typeof parsed.telegramBotUrl === 'string' ? parsed.telegramBotUrl : '',
       profile: {
-        ...fallback.profile,
+        ...base.profile,
         ...(parsed.profile ?? {}),
-        email: lockedEmail,
-        name:
-          !savedName || savedName === 'Azha Pranaja' ? derived.name : savedName,
-        username:
-          !savedUser || savedUser === 'azhapranaja' ? derived.username : savedUser,
-        theme: parsed.profile?.theme === 'dark' ? 'dark' : 'light',
+        email: cleanEmail,
+        name: savedName || derived.name,
+        username: savedUser || derived.username,
+        language: prefsOverride?.language ?? (parsed.profile?.language === 'en' ? 'en' : base.profile.language),
+        theme: prefsOverride?.theme ?? (parsed.profile?.theme === 'dark' ? 'dark' : base.profile.theme),
         avatarUrl,
       },
       sessions:
         Array.isArray(parsed.sessions) && parsed.sessions.length > 0
           ? parsed.sessions
-          : fallback.sessions,
+          : base.sessions,
       dailySpend: syncDailySpendWindow(
         Array.isArray(parsed.dailySpend) ? parsed.dailySpend : [],
         new Date()
@@ -242,21 +304,48 @@ export function loadState(): CerraState {
       loginActivities: Array.isArray(parsed.loginActivities)
         ? parsed.loginActivities.filter((act) => act?.id !== 'act_initial')
         : [],
-      conversations: Array.isArray(parsed.conversations)
-        ? parsed.conversations
-        : [],
+      conversations: Array.isArray(parsed.conversations) ? parsed.conversations : [],
     };
   } catch {
-    return createInitialState();
+    return base;
   }
 }
 
+export function loadState(): CerraState {
+  purgeLegacySharedStorage();
+  const prefs = loadUiPrefs();
+  if (!prefs.activeEmail) {
+    return createInitialState('', prefs);
+  }
+  const userState = loadUserState(prefs.activeEmail, prefs);
+  if (!userState.authenticated || userState.loggedOut) {
+    return createInitialState('', prefs);
+  }
+  return userState;
+}
+
 export function saveState(state: CerraState): void {
+  const cleanEmail = normalizeEmailKey(state.profile?.email);
+  const prefs: UiPrefs = {
+    language: state.profile?.language === 'en' ? 'en' : 'id',
+    theme: state.profile?.theme === 'dark' ? 'dark' : 'light',
+    activeEmail: state.authenticated && !state.loggedOut && cleanEmail ? cleanEmail : undefined,
+  };
+  saveUiPrefs(prefs);
+
+  if (!cleanEmail || !state.authenticated || state.loggedOut) {
+    return;
+  }
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    localStorage.setItem(userStorageKey(cleanEmail), JSON.stringify(state));
   } catch {
     // Ignore storage quota errors gracefully
   }
+}
+
+export function clearActiveUserPreference(): void {
+  const prefs = loadUiPrefs();
+  saveUiPrefs({ language: prefs.language, theme: prefs.theme });
 }
 
 export function formatIDR(amount: number): string {

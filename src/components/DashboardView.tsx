@@ -74,7 +74,10 @@ export function DashboardView({
 }: DashboardViewProps) {
   const lang = state.profile.language;
   const [verifyingTg, setVerifyingTg] = useState(false);
+  const [checkingTg, setCheckingTg] = useState(false);
   const [tgBotUrl, setTgBotUrl] = useState<string>(state.telegramBotUrl || '');
+  const [tgError, setTgError] = useState<string>('');
+  const [tgNotice, setTgNotice] = useState<string>('');
   const [, setClockTick] = useState(0);
 
   useEffect(() => {
@@ -111,26 +114,73 @@ export function DashboardView({
   const totalRemainingTokens = freeRemaining + paidTokens;
   const freeProgressPct = Math.min(100, Math.max(0, Math.round((freeRemaining / Math.max(1, freeLimit)) * 100)));
 
-  async function handleStartTelegramVerify() {
-    if (verifyingTg || telegramPending || telegramVerified) return;
+  async function handleStartTelegramVerify(forceNew = false) {
+    if (verifyingTg || telegramVerified) return;
+    if (!forceNew && telegramPending && tgBotUrl) return;
     setVerifyingTg(true);
+    setTgError('');
+    setTgNotice('');
     try {
       const res = await fetch('/api/telegram/start-verification', {
         method: 'POST',
         credentials: 'include',
+        cache: 'no-store',
         headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ forceNew }),
       });
       const json = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
+        error?: string;
+        alreadyVerified?: boolean;
+        email?: string;
         botUrl?: string | null;
-        wallet?: WalletSnapshot;
+        wallet?: WalletSnapshot & { email?: string; degraded?: boolean };
       };
-      if (json.wallet) {
-        onWalletSynced(json.wallet);
+
+      if (!res.ok || !json.ok) {
+        setTgError(
+          json.error ||
+            (lang === 'en'
+              ? 'Failed to start Telegram verification. Please try again.'
+              : 'Gagal memulai verifikasi Telegram. Silakan coba lagi.')
+        );
+        return;
       }
+
+      if (json.wallet) {
+        onWalletSynced({
+          ...json.wallet,
+          email: json.wallet.email || json.email || state.profile.email || undefined,
+          degraded: Boolean(json.wallet.degraded),
+        });
+      }
+
+      if (json.alreadyVerified) {
+        setTgNotice(
+          lang === 'en'
+            ? 'Your account is already verified.'
+            : 'Akun Anda sudah terverifikasi.'
+        );
+        return;
+      }
+
       const nextUrl = json.botUrl || json.wallet?.telegramBotUrl || '';
-      if (nextUrl) {
-        setTgBotUrl(nextUrl);
+      if (!nextUrl) {
+        setTgError(
+          lang === 'en'
+            ? 'Telegram bot link is unavailable right now. Please contact support.'
+            : 'Tautan bot Telegram belum tersedia saat ini. Pastikan bot sudah dikonfigurasi di server.'
+        );
+        return;
+      }
+
+      setTgBotUrl(nextUrl);
+      setTgNotice(
+        lang === 'en'
+          ? 'Open the Telegram bot and press Start, then return here.'
+          : 'Buka bot Telegram lalu tekan Start, setelah itu kembali ke halaman ini.'
+      );
+      try {
         const link = document.createElement('a');
         link.href = nextUrl;
         link.target = '_blank';
@@ -138,11 +188,72 @@ export function DashboardView({
         document.body.appendChild(link);
         link.click();
         link.remove();
+      } catch {
+        // Mobile browsers may block async popups; user can tap "Buka Bot Telegram" directly.
       }
     } catch {
-      // Keep current state gracefully
+      setTgError(
+        lang === 'en'
+          ? 'Network error. Please check your connection and try again.'
+          : 'Koneksi bermasalah. Periksa jaringan Anda lalu coba lagi.'
+      );
     } finally {
       setVerifyingTg(false);
+    }
+  }
+
+  async function handleCheckTelegramStatus() {
+    if (checkingTg || verifyingTg) return;
+    setCheckingTg(true);
+    setTgError('');
+    setTgNotice('');
+    try {
+      const res = await fetch('/api/telegram/status', {
+        method: 'GET',
+        credentials: 'include',
+        cache: 'no-store',
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        botUrl?: string | null;
+        telegramVerified?: boolean;
+        email?: string;
+        degraded?: boolean;
+        wallet?: WalletSnapshot & { email?: string; degraded?: boolean };
+      };
+      if (!res.ok || !json.ok) {
+        setTgError(
+          lang === 'en'
+            ? 'Could not check verification status.'
+            : 'Gagal memeriksa status verifikasi.'
+        );
+        return;
+      }
+      if (json.botUrl) {
+        setTgBotUrl(json.botUrl);
+      }
+      if (json.wallet) {
+        onWalletSynced({
+          ...json.wallet,
+          email: json.wallet.email || json.email || state.profile.email || undefined,
+          degraded: Boolean(json.degraded || json.wallet.degraded),
+        });
+      }
+      if (!json.telegramVerified) {
+        setTgNotice(
+          lang === 'en'
+            ? 'Not verified yet. Make sure you pressed Start in the Telegram bot.'
+            : 'Belum terverifikasi. Pastikan Anda sudah menekan tombol Start di bot Telegram.'
+        );
+      }
+    } catch {
+      setTgError(
+        lang === 'en'
+          ? 'Network error while checking status.'
+          : 'Koneksi bermasalah saat memeriksa status.'
+      );
+    } finally {
+      setCheckingTg(false);
     }
   }
 
@@ -303,36 +414,82 @@ export function DashboardView({
                   Verifikasi Telegram
                 </h2>
                 <p className="mt-0.5 text-xs text-[#52605A] sm:text-sm">
-                  Verifikasi Telegram Untuk mendapatkan 20.000.000 Token Bonus
+                  {lang === 'en'
+                    ? 'Verify Telegram to receive 20,000,000 Bonus Tokens and 1M/12h free quota'
+                    : 'Verifikasi Telegram Untuk mendapatkan 20.000.000 Token Bonus & kuota 1M/12 jam'}
                 </p>
-                {telegramPending && (
-                  <p className="mt-1.5 text-xs font-medium text-[#52605A]">
-                    {tgBotUrl ? (
-                      <a
-                        href={tgBotUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="underline decoration-[#064734]/35 underline-offset-2 hover:text-[#064734]"
-                      >
-                        menunggu verifikasi
-                      </a>
-                    ) : (
-                      'menunggu verifikasi'
-                    )}
+                {telegramPending && !tgNotice && !tgError && (
+                  <p className="mt-1.5 text-xs font-medium text-[#064734]">
+                    {lang === 'en'
+                      ? 'Waiting for confirmation in Telegram bot...'
+                      : 'Menunggu konfirmasi di bot Telegram...'}
                   </p>
+                )}
+                {tgNotice && !tgError && (
+                  <p className="mt-1.5 text-xs font-medium text-[#064734]">{tgNotice}</p>
+                )}
+                {tgError && (
+                  <p className="mt-1.5 text-xs font-medium text-red-600">{tgError}</p>
                 )}
               </div>
             </div>
 
-            {!telegramPending && (
+            {!telegramPending ? (
               <button
                 type="button"
                 disabled={verifyingTg}
-                onClick={() => void handleStartTelegramVerify()}
+                onClick={() => void handleStartTelegramVerify(false)}
                 className="inline-flex h-10 shrink-0 items-center justify-center rounded-full bg-[#064734] px-6 text-xs font-semibold text-[#F7F7FF] shadow-[0_6px_18px_-8px_rgba(6,71,52,0.5)] transition-all duration-150 hover:bg-[#043627] active:scale-[0.98] disabled:opacity-60 sm:text-sm"
               >
-                {verifyingTg ? 'Memuat...' : 'Verifikasi'}
+                {verifyingTg
+                  ? lang === 'en'
+                    ? 'Loading...'
+                    : 'Memuat...'
+                  : lang === 'en'
+                  ? 'Verify'
+                  : 'Verifikasi'}
               </button>
+            ) : (
+              <div className="flex flex-wrap items-center gap-2 sm:shrink-0">
+                {tgBotUrl && (
+                  <a
+                    href={tgBotUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex h-10 items-center justify-center rounded-full bg-[#064734] px-5 text-xs font-semibold text-[#F7F7FF] shadow-[0_6px_18px_-8px_rgba(6,71,52,0.5)] transition-all duration-150 hover:bg-[#043627] active:scale-[0.98] sm:text-sm"
+                  >
+                    {lang === 'en' ? 'Open Bot' : 'Buka Bot Telegram'}
+                  </a>
+                )}
+                <button
+                  type="button"
+                  disabled={checkingTg || verifyingTg}
+                  onClick={() => void handleCheckTelegramStatus()}
+                  className="inline-flex h-10 items-center justify-center rounded-full border border-[#E2E4EC] bg-white px-4 text-xs font-semibold text-[#0D1F18] transition-all duration-150 hover:border-[#064734]/40 hover:bg-[#E6F0EC]/50 hover:text-[#064734] active:scale-[0.98] disabled:opacity-60 sm:text-sm"
+                >
+                  {checkingTg
+                    ? lang === 'en'
+                      ? 'Checking...'
+                      : 'Memeriksa...'
+                    : lang === 'en'
+                    ? 'Check Status'
+                    : 'Cek Status'}
+                </button>
+                <button
+                  type="button"
+                  disabled={verifyingTg || checkingTg}
+                  onClick={() => void handleStartTelegramVerify(true)}
+                  className="inline-flex h-10 items-center justify-center rounded-full border border-[#E2E4EC] bg-white px-4 text-xs font-semibold text-[#52605A] transition-all duration-150 hover:border-[#064734]/30 hover:text-[#0D1F18] active:scale-[0.98] disabled:opacity-60 sm:text-sm"
+                >
+                  {verifyingTg
+                    ? lang === 'en'
+                      ? 'Refreshing...'
+                      : 'Memuat...'
+                    : lang === 'en'
+                    ? 'New Link'
+                    : 'Buat Ulang'}
+                </button>
+              </div>
             )}
           </div>
         </section>
@@ -578,9 +735,9 @@ export function DashboardView({
                   <p className="font-mono text-xs font-semibold text-[#064734] tabular-nums sm:text-sm">
                     {item.costIdr > 0
                       ? formatIDR(item.costIdr)
-                      : /(deepseek|gpt|openai|anthropic|claude|amazon|ergo|kimi|moonshot|minimax|gemini|glm|z-ai|zhipu|mimo|xiaomi)/i.test(
+                      : /(gpt|openai|anthropic|claude|amazon|ergo|kimi|moonshot|minimax|gemini|glm|z-ai|zhipu|mimo|xiaomi)/i.test(
                           `${item.modelId} ${item.modelName} ${item.provider}`
-                        )
+                        ) && !/(deepseek|gemma|nemotron)/i.test(`${item.modelId} ${item.modelName} ${item.provider}`)
                       ? formatIDR(0)
                       : lang === 'id'
                       ? 'Gratis'

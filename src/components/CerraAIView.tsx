@@ -103,7 +103,13 @@ interface PendingAttachment {
   size: number;
 }
 
-const MEMORIES_STORAGE_KEY = 'cerra_ai_memories_v1';
+const MEMORIES_STORAGE_PREFIX = 'cerra_ai_memories_v2:';
+const LEGACY_MEMORIES_STORAGE_KEY = 'cerra_ai_memories_v1';
+
+function getMemoriesStorageKey(email?: string): string {
+  const clean = (email || '').trim().toLowerCase();
+  return clean ? `${MEMORIES_STORAGE_PREFIX}${clean}` : '';
+}
 
 const CERRA_SUPPORT_URL = 'https://cerrapi.web.id/';
 
@@ -334,10 +340,13 @@ export function CerraAIView({
     Record<string, { assistantId: string; status: string }>
   >({});
 
-  // Persistent AI Memory state (kept silently in background)
+  // Persistent AI Memory state (isolated per account email)
   const [memories, setMemories] = useState<AiMemoryItem[]>(() => {
     try {
-      const raw = window.localStorage.getItem(MEMORIES_STORAGE_KEY);
+      window.localStorage.removeItem(LEGACY_MEMORIES_STORAGE_KEY);
+      const key = getMemoriesStorageKey(profile.email);
+      if (!key) return [];
+      const raw = window.localStorage.getItem(key);
       const parsed = raw ? JSON.parse(raw) : [];
       return Array.isArray(parsed) ? parsed : [];
     } catch {
@@ -420,10 +429,18 @@ export function CerraAIView({
             )
             .map((m) => {
               const group = normalizeGroupSlug(m.group || m.provider, m.id);
-              const strictTier: 'free' | 'paid' = m.tier === 'paid' ? 'paid' : 'free';
+              const strictTier: 'free' | 'paid' = /deepseek|gemma|nemotron/i.test(
+                `${m.id} ${m.name} ${m.provider || ''} ${m.group || ''}`
+              )
+                ? 'free'
+                : m.tier === 'paid'
+                ? 'paid'
+                : 'free';
               return {
                 ...m,
                 tier: strictTier,
+                inputPrice: strictTier === 'free' ? '0' : m.inputPrice,
+                outputPrice: strictTier === 'free' ? '0' : m.outputPrice,
                 provider: group,
                 group,
                 name: cleanModelName(m.name || m.id) || m.id,
@@ -454,21 +471,26 @@ export function CerraAIView({
     };
   }, []);
 
-  // Sync persistent AI memories from server
+  // Sync persistent AI memories from server (strictly scoped to signed-in account)
   const refreshMemories = useCallback(() => {
-    fetch('/api/memories')
+    const key = getMemoriesStorageKey(profile.email);
+    if (!key) {
+      setMemories([]);
+      return;
+    }
+    fetch('/api/memories', { credentials: 'include', cache: 'no-store' })
       .then((r) => (r.ok ? r.json() : null))
       .then((json: { ok?: boolean; items?: AiMemoryItem[] } | null) => {
         if (!json || !Array.isArray(json.items)) return;
         setMemories(json.items);
         try {
-          window.localStorage.setItem(MEMORIES_STORAGE_KEY, JSON.stringify(json.items));
+          window.localStorage.setItem(key, JSON.stringify(json.items));
         } catch {
           // Ignore storage quota issues
         }
       })
       .catch(() => {});
-  }, []);
+  }, [profile.email]);
 
   useEffect(() => {
     refreshMemories();

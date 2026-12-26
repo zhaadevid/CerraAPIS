@@ -69,6 +69,9 @@ interface ModelsViewProps {
 const MODELS_PER_PAGE = 20;
 
 function isPaidCatalogModel(model: CerraModel): boolean {
+  if (/deepseek|gemma|nemotron/i.test(`${model.id} ${model.name} ${model.provider || ''} ${model.group || ''}`)) {
+    return false;
+  }
   return model.tier === 'paid';
 }
 

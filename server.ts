@@ -15,9 +15,12 @@ import {
   VERIFIED_FREE_TOKENS_LIMIT,
   completeSupabaseTelegramVerification,
   consumeSupabaseResetSlug,
+  createSupabaseApiKey,
   createSupabaseResetSlug,
+  deleteSupabaseApiKey,
   deleteSupabasePromoCode,
   deleteSupabaseResetSlug,
+  findSupabaseApiKeyByHash,
   findSupabaseResetSlug,
   findSupabaseUserByEmail,
   getOrCreateSupabaseWalletByEmail,
@@ -29,13 +32,19 @@ import {
   isStrictEmail,
   isStrictResetSlug,
   isSupabaseConfigured,
+  listAllSupabaseApiKeys,
+  listSupabaseApiKeysByEmail,
   listSupabasePromoCodes,
+  markSupabaseApiKeyExpired,
+  recordSupabaseApiKeyUsage,
   recordSupabaseDeposit,
   startSupabaseTelegramVerification,
+  toggleSupabaseApiKey,
   toggleSupabasePromoCode,
   updateSupabaseWalletRow,
   upsertSupabasePromoCode,
   upsertSupabaseUser,
+  type SupabaseApiKeyRow,
   type SupabaseDepositRow,
   type SupabasePromoCodeRow,
   type SupabaseWalletRow,
@@ -228,16 +237,23 @@ function buildTrafficMonitorSnapshot(nowMs = Date.now()) {
 
   const perSecond1m = new Map<number, number>();
   // 20 buckets of 3s each = last 60s
+  const slotStart = nowMs - 60_000;
   const timelineBuckets: Array<{
+    ts: number;
     label: string;
     requests: number;
     blocked: number;
     errors: number;
   }> = [];
-  for (let i = 19; i >= 0; i--) {
-    const secAgo = i * 3;
+  for (let i = 0; i < 20; i++) {
+    const bucketTs = slotStart + (i + 1) * 3000;
+    const d = new Date(bucketTs);
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    const ss = String(d.getSeconds()).padStart(2, '0');
     timelineBuckets.push({
-      label: secAgo === 0 ? 'Skrg' : `-${secAgo}d`,
+      ts: bucketTs,
+      label: i === 19 ? 'Skrg' : `${hh}:${mm}:${ss}`,
       requests: 0,
       blocked: 0,
       errors: 0,
@@ -301,8 +317,8 @@ function buildTrafficMonitorSnapshot(nowMs = Date.now()) {
       const secIdx = Math.floor(ev.ts / 1000);
       perSecond1m.set(secIdx, (perSecond1m.get(secIdx) || 0) + 1);
 
-      const ageMs = Math.max(0, nowMs - ev.ts);
-      const bucketIdx = 19 - Math.min(19, Math.floor(ageMs / 3000));
+      const elapsedMs = Math.max(0, Math.min(59_999, ev.ts - slotStart));
+      const bucketIdx = Math.min(19, Math.max(0, Math.floor(elapsedMs / 3000)));
       const b = timelineBuckets[bucketIdx];
       if (b) {
         b.requests += 1;
@@ -768,7 +784,25 @@ export interface CerraModel {
 
 function isBlockedModel(id?: string, name?: string): boolean {
   const combined = `${id || ''} ${name || ''}`.toLowerCase();
-  return combined.includes('iceman');
+  if (combined.includes('iceman')) return true;
+  if (
+    combined.includes('gemini-3.1-flash-lite-image') ||
+    combined.includes('gemini-nano-banana-3') ||
+    combined.includes('gemini-3-pro-image') ||
+    combined.includes('gemini-3.8-flash-lite-tts') ||
+    combined.includes('gemini-3.8-flash-tts') ||
+    combined.includes('nano banana') ||
+    combined.includes('nano-banana') ||
+    combined.includes('gemini flash image') ||
+    combined.includes('gemini pro image') ||
+    combined.includes('gemini image') ||
+    combined.includes('gemini flash lite tts') ||
+    combined.includes('gemini flash tts') ||
+    combined.includes('gemini tts')
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function deriveCapabilities(opts: {
@@ -1124,7 +1158,14 @@ let walletStore: WalletState = loadWalletState();
 let walletsByEmailStore: Record<string, WalletState> = loadWalletsByEmail();
 const pendingQrisInvoices = new Map<
   string,
-  { amount: number; creditedAmount: number; promoCode?: string; discount?: number; createdAt: number }
+  {
+    amount: number;
+    creditedAmount: number;
+    promoCode?: string;
+    discount?: number;
+    ownerEmail?: string;
+    createdAt: number;
+  }
 >();
 
 let cachedTelegramBotUsername =
@@ -1140,14 +1181,20 @@ async function resolveTelegramBotUsername(): Promise<string> {
     });
     const j = (await r.json().catch(() => null)) as {
       ok?: boolean;
+      description?: string;
       result?: { username?: string };
     } | null;
     if (j?.ok && j.result?.username) {
       cachedTelegramBotUsername = j.result.username.replace(/^@/, '').trim();
       return cachedTelegramBotUsername;
     }
-  } catch {
-    // Non-fatal fallback
+    console.warn(
+      'Telegram getMe failed:',
+      r.status,
+      j?.description || 'Unable to resolve bot username.'
+    );
+  } catch (err) {
+    console.warn('Telegram getMe network error:', err instanceof Error ? err.message : 'unknown');
   }
   return '';
 }
@@ -2224,6 +2271,7 @@ async function fetchYuianaiModels(): Promise<CerraModel[]> {
 
         const inNum = Number(m.inputPrice ?? 0);
         const outNum = Number(m.outputPrice ?? 0);
+        const forcedFree = isAlwaysFreeFamily(modelId, displayName, group);
 
         return {
           id: modelId,
@@ -2241,13 +2289,13 @@ async function fetchYuianaiModels(): Promise<CerraModel[]> {
             reasoning: hasReasoning,
             tools: hasTools,
             modality: 'chat',
-            isPaid: true,
+            isPaid: !forcedFree,
           }),
           contextLength: ctxLen,
           maxOutputTokens: maxOut,
-          inputPrice: Number.isFinite(inNum) && inNum > 0 ? String(inNum) : '0',
-          outputPrice: Number.isFinite(outNum) && outNum > 0 ? String(outNum) : '0',
-          tier: 'paid',
+          inputPrice: forcedFree ? '0' : Number.isFinite(inNum) && inNum > 0 ? String(inNum) : '0',
+          outputPrice: forcedFree ? '0' : Number.isFinite(outNum) && outNum > 0 ? String(outNum) : '0',
+          tier: forcedFree ? 'free' : 'paid',
           status: inMaintenance ? 'maintenance' : 'active',
           maintenanceUntil: runtimeUntil ?? null,
           inputModalities: inputMods,
@@ -2259,6 +2307,10 @@ async function fetchYuianaiModels(): Promise<CerraModel[]> {
   } finally {
     clearTimeout(timeout);
   }
+}
+
+function isAlwaysFreeFamily(modelId: string, name?: string, group?: string): boolean {
+  return /deepseek|gemma|nemotron/i.test(`${modelId || ''} ${name || ''} ${group || ''}`);
 }
 
 function isDisallowedNonXKiroQwen(m: CerraModel): boolean {
@@ -2281,7 +2333,12 @@ async function fetchAllFreeModels(): Promise<CerraModel[]> {
           (m.tier === 'free' || m.tier === 'paid')
       )
       .map((m) => {
-        const strictTier: 'free' | 'paid' = m.tier === 'paid' ? 'paid' : 'free';
+        const forcedFree = isAlwaysFreeFamily(m.id, m.name, m.group);
+        const strictTier: 'free' | 'paid' = forcedFree
+          ? 'free'
+          : m.tier === 'paid'
+          ? 'paid'
+          : 'free';
         const rt = getRuntimeMaintenanceUntil(m.id);
         return {
           ...m,
@@ -2331,7 +2388,12 @@ async function fetchAllFreeModels(): Promise<CerraModel[]> {
     if (m.source !== 'custom' && isBlockedModel(m.id, m.name)) continue;
     if (m.source !== 'custom' && isDisallowedNonXKiroQwen(m)) continue;
     if (m.source !== 'custom' && m.source !== 'yuianai' && m.tier !== 'free') continue;
-    const strictTier: 'free' | 'paid' = m.tier === 'paid' ? 'paid' : 'free';
+    const forcedFree = isAlwaysFreeFamily(m.id, m.name, m.group);
+    const strictTier: 'free' | 'paid' = forcedFree
+      ? 'free'
+      : m.tier === 'paid'
+      ? 'paid'
+      : 'free';
     const canon = canonicalModelKey(m.id);
     if (seenIds.has(m.id) || (m.source !== 'custom' && seenCanonical.has(canon))) continue;
     seenIds.add(m.id);
@@ -2486,7 +2548,8 @@ if (!API_KEYS_FILE.startsWith(API_KEYS_DIR + path.sep)) {
   throw new Error('Invalid API keys storage path.');
 }
 
-const API_KEY_ID_PATTERN = /^key_[a-f0-9]{12,32}$/;
+const API_KEY_ID_PATTERN =
+  /^(?:key_[a-f0-9]{12,32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 const RATE_WINDOW_MS = 60_000;
 const rateLimitBuckets = new Map<string, number[]>();
 
@@ -2517,6 +2580,64 @@ function saveStoredApiKeys(keys: StoredApiKey[]): void {
 
 let apiKeysStore: StoredApiKey[] = loadStoredApiKeys();
 
+function mapSupabaseApiKeyToStored(
+  row: SupabaseApiKeyRow,
+  ownerEmail: string | null
+): StoredApiKey {
+  return {
+    id: row.id,
+    name: row.name,
+    prefix: row.key_prefix,
+    last4: row.key_last4,
+    keyHash: row.key_hash,
+    ownerEmail: ownerEmail ? ownerEmail.trim().toLowerCase() : null,
+    rateLimitPerMin: row.rate_limit_per_min ?? null,
+    expiresAt: row.expires_at ?? null,
+    createdAt: row.created_at,
+    lastUsedAt: row.last_used_at ?? null,
+    requestCount: Math.max(0, Number(row.request_count) || 0),
+    revoked: Boolean(row.revoked),
+  };
+}
+
+function mergeStoredApiKeys(incoming: StoredApiKey[]): void {
+  const byId = new Map<string, StoredApiKey>();
+  for (const k of apiKeysStore) byId.set(k.id, k);
+  for (const k of incoming) byId.set(k.id, k);
+  apiKeysStore = Array.from(byId.values()).sort(
+    (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)
+  );
+  try {
+    saveStoredApiKeys(apiKeysStore);
+  } catch {
+    // Non-fatal mirror write
+  }
+}
+
+async function hydrateApiKeysFromSupabase(): Promise<void> {
+  if (!isSupabaseConfigured()) return;
+  try {
+    const rows = await listAllSupabaseApiKeys();
+    if (rows.length === 0) return;
+    const mapped = rows.map((r) => mapSupabaseApiKeyToStored(r, r.owner_email));
+    // Replace matching IDs & keep any local-only keys not yet pushed
+    const mappedIds = new Set(mapped.map((m) => m.id));
+    const localOnly = apiKeysStore.filter((k) => !mappedIds.has(k.id));
+    apiKeysStore = [...mapped, ...localOnly].sort(
+      (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)
+    );
+    try {
+      saveStoredApiKeys(apiKeysStore);
+    } catch {
+      // Non-fatal cache write
+    }
+  } catch {
+    // Keep existing store if Supabase query fails
+  }
+}
+
+void hydrateApiKeysFromSupabase();
+
 function isKeyExpired(k: StoredApiKey, nowMs = Date.now()): boolean {
   if (!k.expiresAt) return false;
   const ts = Date.parse(k.expiresAt);
@@ -2526,10 +2647,12 @@ function isKeyExpired(k: StoredApiKey, nowMs = Date.now()): boolean {
 function sweepExpiredApiKeys(): boolean {
   const nowMs = Date.now();
   let changed = false;
+  const expiredIds: string[] = [];
   for (const k of apiKeysStore) {
     if (!k.revoked && isKeyExpired(k, nowMs)) {
       k.revoked = true;
       changed = true;
+      expiredIds.push(k.id);
     }
   }
   if (changed) {
@@ -2537,6 +2660,11 @@ function sweepExpiredApiKeys(): boolean {
       saveStoredApiKeys(apiKeysStore);
     } catch {
       // Best-effort flush; in-memory state remains revoked
+    }
+    if (isSupabaseConfigured()) {
+      for (const id of expiredIds) {
+        void markSupabaseApiKeyExpired(id).catch(() => {});
+      }
     }
   }
   return changed;
@@ -2579,7 +2707,7 @@ function extractRequestApiKey(req: express.Request): string {
   return '';
 }
 
-function authenticateGatewayRequest(req: express.Request): {
+async function authenticateGatewayRequest(req: express.Request): Promise<{
   ok: boolean;
   status?: number;
   code?: string;
@@ -2589,7 +2717,7 @@ function authenticateGatewayRequest(req: express.Request): {
   rateRemaining?: number | null;
   ownerEmail?: string | null;
   keyId?: string;
-} {
+}> {
   sweepExpiredApiKeys();
   const token = extractRequestApiKey(req);
 
@@ -2637,8 +2765,9 @@ function authenticateGatewayRequest(req: express.Request): {
       };
     }
 
-    const candidateHash = Buffer.from(hashApiKey(token), 'hex');
-    const match = apiKeysStore.find((k) => {
+    const candidateHashHex = hashApiKey(token);
+    const candidateHash = Buffer.from(candidateHashHex, 'hex');
+    let match = apiKeysStore.find((k) => {
       try {
         const storedHash = Buffer.from(k.keyHash, 'hex');
         return (
@@ -2649,6 +2778,14 @@ function authenticateGatewayRequest(req: express.Request): {
         return false;
       }
     });
+
+    if (!match && isSupabaseConfigured()) {
+      const dbRow = await findSupabaseApiKeyByHash(candidateHashHex).catch(() => null);
+      if (dbRow) {
+        match = mapSupabaseApiKeyToStored(dbRow, dbRow.owner_email);
+        mergeStoredApiKeys([match]);
+      }
+    }
 
     if (!match) {
       const guard = recordInvalidApiKeyAttempt(clientIp);
@@ -2676,6 +2813,9 @@ function authenticateGatewayRequest(req: express.Request): {
           saveStoredApiKeys(apiKeysStore);
         } catch {
           // Keep disabled in memory
+        }
+        if (isSupabaseConfigured()) {
+          void markSupabaseApiKeyExpired(match.id).catch(() => {});
         }
       }
       return {
@@ -2778,6 +2918,9 @@ function recordSuccessfulApiKeyUsage(keyId?: string): void {
   } catch {
     // Non-fatal usage counter persistence error
   }
+  if (isSupabaseConfigured()) {
+    void recordSupabaseApiKeyUsage(match.id, match.requestCount, match.lastUsedAt).catch(() => {});
+  }
 }
 
 function applyGatewayAuthHeaders(
@@ -2816,27 +2959,45 @@ app.use('/api/v1', (req, res, next) => {
   next();
 });
 
-// API Key management routes (server stores SHA-256 hash only, scoped per user session)
-app.get('/api/keys', (req, res) => {
+// API Key management routes (server stores SHA-256 hash only, strictly scoped per logged-in user + synced with Supabase)
+app.get('/api/keys', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
   sweepExpiredApiKeys();
   const sessionEmail = getSessionEmailFromReq(req);
-  const visibleKeys = sessionEmail
-    ? apiKeysStore.filter((k) => k.ownerEmail === sessionEmail)
-    : apiKeysStore.filter((k) => !k.ownerEmail);
+  if (!sessionEmail) {
+    res.status(401).json({ error: 'Silakan login terlebih dahulu untuk melihat API key Anda.' });
+    return;
+  }
+
+  let visibleKeys = apiKeysStore.filter((k) => k.ownerEmail === sessionEmail);
+  if (isSupabaseConfigured()) {
+    try {
+      const dbRows = await listSupabaseApiKeysByEmail(sessionEmail);
+      const dbMapped = dbRows.map((r) => mapSupabaseApiKeyToStored(r, sessionEmail));
+      if (dbMapped.length > 0) {
+        mergeStoredApiKeys(dbMapped);
+        const dbIds = new Set(dbMapped.map((k) => k.id));
+        const extraLocal = apiKeysStore.filter(
+          (k) => k.ownerEmail === sessionEmail && !dbIds.has(k.id)
+        );
+        visibleKeys = [...dbMapped, ...extraLocal];
+      }
+    } catch {
+      // Fall back to cached local store for this account
+    }
+  }
+
   res.json({
     items: visibleKeys.map(toPublicApiKey),
   });
 });
 
-app.post('/api/keys', (req, res) => {
+app.post('/api/keys', async (req, res) => {
   if (!assertSameOriginAdminRequest(req, res)) return;
   const sessionEmail = getSessionEmailFromReq(req);
   if (!sessionEmail) {
-    const guestCount = apiKeysStore.filter((k) => !k.ownerEmail).length;
-    if (guestCount >= 3) {
-      res.status(401).json({ error: 'Silakan login terlebih dahulu untuk membuat API key baru.' });
-      return;
-    }
+    res.status(401).json({ error: 'Silakan login terlebih dahulu untuk membuat API key baru.' });
+    return;
   }
   const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
   const rawRateInput = req.body?.rateLimitPerMin;
@@ -2879,27 +3040,60 @@ app.post('/api/keys', (req, res) => {
   }
   const secretKey = `${prefix}${randomSuffix}`;
   const last4 = secretKey.slice(-4);
-  const record: StoredApiKey = {
-    id: `key_${crypto.randomBytes(8).toString('hex')}`,
+  const keyHash = hashApiKey(secretKey);
+  const createdAt = new Date().toISOString();
+  const keyId = crypto.randomUUID();
+
+  let record: StoredApiKey = {
+    id: keyId,
     name: rawName,
     prefix,
     last4,
-    keyHash: hashApiKey(secretKey),
-    ownerEmail: getSessionEmailFromReq(req),
+    keyHash,
+    ownerEmail: sessionEmail,
     rateLimitPerMin,
     expiresAt,
-    createdAt: new Date().toISOString(),
+    createdAt,
     lastUsedAt: null,
     requestCount: 0,
     revoked: false,
   };
 
-  apiKeysStore = [record, ...apiKeysStore];
+  if (isSupabaseConfigured()) {
+    try {
+      const createdDb = await createSupabaseApiKey({
+        id: keyId,
+        email: sessionEmail,
+        name: rawName,
+        prefix,
+        last4,
+        keyHash,
+        rateLimitPerMin,
+        expiresAt,
+        createdAt,
+      });
+      if (createdDb) {
+        record = mapSupabaseApiKeyToStored(createdDb, createdDb.owner_email || sessionEmail);
+      }
+    } catch (err) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Gagal menyimpan API key ke database akun.',
+      });
+      return;
+    }
+  }
+
+  apiKeysStore = [record, ...apiKeysStore.filter((k) => k.id !== record.id)];
   try {
     saveStoredApiKeys(apiKeysStore);
   } catch {
-    res.status(500).json({ error: 'Gagal menyimpan API key di server.' });
-    return;
+    if (!isSupabaseConfigured()) {
+      res.status(500).json({ error: 'Gagal menyimpan API key di server.' });
+      return;
+    }
   }
 
   res.status(201).json({
@@ -2908,7 +3102,7 @@ app.post('/api/keys', (req, res) => {
   });
 });
 
-app.post('/api/keys/:id/toggle', (req, res) => {
+app.post('/api/keys/:id/toggle', async (req, res) => {
   if (!assertSameOriginAdminRequest(req, res)) return;
   const id = typeof req.params?.id === 'string' ? req.params.id.trim() : '';
   if (!API_KEY_ID_PATTERN.test(id)) {
@@ -2917,12 +3111,24 @@ app.post('/api/keys/:id/toggle', (req, res) => {
   }
   sweepExpiredApiKeys();
   const sessionEmail = getSessionEmailFromReq(req);
-  const target = apiKeysStore.find((k) => k.id === id);
+  if (!sessionEmail) {
+    res.status(401).json({ error: 'Silakan login terlebih dahulu.' });
+    return;
+  }
+  let target = apiKeysStore.find((k) => k.id === id);
+  if (!target && isSupabaseConfigured()) {
+    const dbRows = await listSupabaseApiKeysByEmail(sessionEmail).catch(() => []);
+    const found = dbRows.find((r) => r.id === id);
+    if (found) {
+      target = mapSupabaseApiKeyToStored(found, sessionEmail);
+      mergeStoredApiKeys([target]);
+    }
+  }
   if (!target) {
     res.status(404).json({ error: 'API key tidak ditemukan.' });
     return;
   }
-  if (target.ownerEmail && target.ownerEmail !== sessionEmail) {
+  if (target.ownerEmail !== sessionEmail) {
     res.status(403).json({ error: 'Anda tidak memiliki izin mengubah API key ini.' });
     return;
   }
@@ -2933,18 +3139,24 @@ app.post('/api/keys/:id/toggle', (req, res) => {
     return;
   }
 
-  target.revoked = !target.revoked;
+  const nextRevoked = !target.revoked;
+  if (isSupabaseConfigured()) {
+    await toggleSupabaseApiKey(id, sessionEmail, nextRevoked).catch(() => null);
+  }
+  target.revoked = nextRevoked;
   try {
     saveStoredApiKeys(apiKeysStore);
   } catch {
-    res.status(500).json({ error: 'Gagal memperbarui status API key.' });
-    return;
+    if (!isSupabaseConfigured()) {
+      res.status(500).json({ error: 'Gagal memperbarui status API key.' });
+      return;
+    }
   }
 
   res.json({ item: toPublicApiKey(target) });
 });
 
-app.delete('/api/keys/:id', (req, res) => {
+app.delete('/api/keys/:id', async (req, res) => {
   if (!assertSameOriginAdminRequest(req, res)) return;
   const id = typeof req.params?.id === 'string' ? req.params.id.trim() : '';
   if (!API_KEY_ID_PATTERN.test(id)) {
@@ -2952,22 +3164,38 @@ app.delete('/api/keys/:id', (req, res) => {
     return;
   }
   const sessionEmail = getSessionEmailFromReq(req);
-  const target = apiKeysStore.find((k) => k.id === id);
+  if (!sessionEmail) {
+    res.status(401).json({ error: 'Silakan login terlebih dahulu.' });
+    return;
+  }
+  let target = apiKeysStore.find((k) => k.id === id);
+  if (!target && isSupabaseConfigured()) {
+    const dbRows = await listSupabaseApiKeysByEmail(sessionEmail).catch(() => []);
+    const found = dbRows.find((r) => r.id === id);
+    if (found) {
+      target = mapSupabaseApiKeyToStored(found, sessionEmail);
+    }
+  }
   if (!target) {
     res.status(404).json({ error: 'API key tidak ditemukan.' });
     return;
   }
-  if (target.ownerEmail && target.ownerEmail !== sessionEmail) {
+  if (target.ownerEmail !== sessionEmail) {
     res.status(403).json({ error: 'Anda tidak memiliki izin menghapus API key ini.' });
     return;
+  }
+  if (isSupabaseConfigured()) {
+    await deleteSupabaseApiKey(id, sessionEmail).catch(() => false);
   }
   apiKeysStore = apiKeysStore.filter((k) => k.id !== id);
   rateLimitBuckets.delete(id);
   try {
     saveStoredApiKeys(apiKeysStore);
   } catch {
-    res.status(500).json({ error: 'Gagal menghapus API key.' });
-    return;
+    if (!isSupabaseConfigured()) {
+      res.status(500).json({ error: 'Gagal menghapus API key.' });
+      return;
+    }
   }
   res.json({ ok: true });
 });
@@ -3085,7 +3313,7 @@ app.get('/api/models', async (req, res) => {
 
 // GET /api/v1/models — OpenAI-compatible pay-as-you-go gateway model list
 app.get('/api/v1/models', async (req, res) => {
-  const auth = authenticateGatewayRequest(req);
+  const auth = await authenticateGatewayRequest(req);
   if (!auth.ok) {
     if (auth.retryAfterSec) {
       res.setHeader('Retry-After', String(auth.retryAfterSec));
@@ -3152,7 +3380,7 @@ app.get('/api/v1/models', async (req, res) => {
 
 // GET /api/v1/models/:id — retrieve a single model by ID
 app.get(/^\/api\/v1\/models\/(.+)$/, async (req, res) => {
-  const auth = authenticateGatewayRequest(req);
+  const auth = await authenticateGatewayRequest(req);
   if (!auth.ok) {
     if (auth.retryAfterSec) {
       res.setHeader('Retry-After', String(auth.retryAfterSec));
@@ -3611,6 +3839,11 @@ app.post('/api/auth/request-reset', async (req, res) => {
 
 app.get('/api/wallet', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  const sessionEmail = getSessionEmailFromReq(req);
+  if (!sessionEmail) {
+    res.status(401).json({ ok: false, error: 'Silakan login terlebih dahulu.' });
+    return;
+  }
   await resolveTelegramBotUsername().catch(() => '');
   const ctx = await resolveWalletContext(req);
   res.json({
@@ -3622,11 +3855,32 @@ app.get('/api/wallet', async (req, res) => {
 });
 
 // Telegram Bot Verification Endpoints (Server-Authoritative, Single-Claim)
+function isValidTelegramVerifyToken(token: string | null | undefined): boolean {
+  return typeof token === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(token.trim());
+}
+
+function generateTelegramVerifyToken(): string {
+  return crypto.randomBytes(18).toString('base64url');
+}
+
+function formatSupabaseTelegramError(code?: string, fallback?: string): string {
+  if (code === '42501') {
+    return 'Izin database ditolak (RLS). Pastikan SUPABASE_SERVICE_ROLE_KEY sudah diisi di server.';
+  }
+  if (code === '42P01') {
+    return 'Tabel verifikasi Telegram belum ada di Supabase. Jalankan ulang file schema.sql di SQL Editor.';
+  }
+  if (code === 'SUPABASE_NOT_CONFIGURED') {
+    return 'Koneksi database Supabase belum aktif di server.';
+  }
+  return fallback || 'Gagal memproses verifikasi Telegram. Silakan coba lagi.';
+}
+
 async function sendTelegramBotMessage(chatId: number | string, text: string): Promise<void> {
   const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
   if (!botToken) return;
   try {
-    await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+    const res = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -3635,6 +3889,9 @@ async function sendTelegramBotMessage(chatId: number | string, text: string): Pr
       }),
       signal: AbortSignal.timeout(8000),
     });
+    if (!res.ok) {
+      console.warn('Telegram sendMessage failed:', res.status);
+    }
   } catch {
     // Non-fatal Telegram delivery failure
   }
@@ -3643,7 +3900,6 @@ async function sendTelegramBotMessage(chatId: number | string, text: string): Pr
 function isLocalTelegramUserVerified(telegramUserId: string): boolean {
   const clean = telegramUserId.trim();
   if (!clean) return false;
-  if (walletStore.telegramVerified && walletStore.telegramUserId === clean) return true;
   for (const w of Object.values(walletsByEmailStore)) {
     if (w.telegramVerified && w.telegramUserId === clean) return true;
   }
@@ -3673,6 +3929,9 @@ function completeLocalTelegramVerification(input: {
       if (w.telegramVerified || w.telegramStatus === 'verified') {
         return 'already_verified';
       }
+      const nextBonus = w.bonusTokensClaimed
+        ? Math.max(0, w.bonusTokensRemaining || 0)
+        : Math.max(0, w.bonusTokensRemaining || 0) + TELEGRAM_BONUS_TOKENS;
       walletsByEmailStore[email] = {
         ...w,
         telegramVerified: true,
@@ -3680,10 +3939,10 @@ function completeLocalTelegramVerification(input: {
         telegramUserId: cleanTgId,
         telegramUsername: input.telegramUsername || null,
         telegramVerifiedAt: nowIso,
-        bonusTokensRemaining: TELEGRAM_BONUS_TOKENS,
+        bonusTokensRemaining: nextBonus,
         bonusTokensClaimed: true,
-        freeTokensLimit: VERIFIED_FREE_TOKENS_LIMIT,
-        freeTokensRemaining: VERIFIED_FREE_TOKENS_LIMIT,
+        freeTokensLimit: Math.max(w.freeTokensLimit || 0, VERIFIED_FREE_TOKENS_LIMIT),
+        freeTokensRemaining: Math.max(w.freeTokensRemaining || 0, VERIFIED_FREE_TOKENS_LIMIT),
         freeTokensResetAt: resetIso,
       };
       try {
@@ -3693,32 +3952,6 @@ function completeLocalTelegramVerification(input: {
       }
       return 'verified';
     }
-  }
-
-  // Fallback default local wallet
-  if (walletStore.telegramVerifyToken === cleanToken) {
-    if (walletStore.telegramVerified || walletStore.telegramStatus === 'verified') {
-      return 'already_verified';
-    }
-    walletStore = {
-      ...walletStore,
-      telegramVerified: true,
-      telegramStatus: 'verified',
-      telegramUserId: cleanTgId,
-      telegramUsername: input.telegramUsername || null,
-      telegramVerifiedAt: nowIso,
-      bonusTokensRemaining: TELEGRAM_BONUS_TOKENS,
-      bonusTokensClaimed: true,
-      freeTokensLimit: VERIFIED_FREE_TOKENS_LIMIT,
-      freeTokensRemaining: VERIFIED_FREE_TOKENS_LIMIT,
-      freeTokensResetAt: resetIso,
-    };
-    try {
-      saveWalletState(walletStore);
-    } catch {
-      // Non-fatal
-    }
-    return 'verified';
   }
 
   return 'not_found';
@@ -3741,11 +3974,13 @@ async function processTelegramUpdate(update: TelegramUpdatePayload): Promise<voi
   const text = typeof msg?.text === 'string' ? msg.text.trim() : '';
   if (!chatId || !tgUserIdRaw || !text) return;
 
-  if (!text.startsWith('/start')) return;
+  // Support both "/start <token>" and "/start@BotName <token>"
+  const cmdMatch = /^\/start(?:@[A-Za-z0-9_]+)?(?:\s+([A-Za-z0-9_-]{1,64}))?$/i.exec(text);
+  if (!cmdMatch) return;
+
   const telegramUserId = String(tgUserIdRaw).trim();
   const telegramUsername = msg?.from?.username ? String(msg.from.username).trim() : null;
-  const parts = text.split(/\s+/);
-  const startToken = (parts[1] || '').trim();
+  const startToken = (cmdMatch[1] || '').trim();
 
   if (isSupabaseConfigured()) {
     try {
@@ -3755,7 +3990,10 @@ async function processTelegramUpdate(update: TelegramUpdatePayload): Promise<voi
         telegramUsername,
       });
       if (outcome.status === 'already_verified') {
-        await sendTelegramBotMessage(chatId, '✅ Your account has already been verified. ');
+        await sendTelegramBotMessage(
+          chatId,
+          '✅ Akun Telegram atau akun Cerra API Anda sudah terverifikasi sebelumnya.'
+        );
         return;
       }
       if (outcome.status === 'verified') {
@@ -3768,12 +4006,20 @@ async function processTelegramUpdate(update: TelegramUpdatePayload): Promise<voi
             telegramStatus: 'verified',
             telegramUserId,
             telegramUsername,
-            telegramVerifiedAt: new Date().toISOString(),
-            bonusTokensRemaining: TELEGRAM_BONUS_TOKENS,
+            telegramVerifiedAt: outcome.wallet.telegram_verified_at || new Date().toISOString(),
+            bonusTokensRemaining: Math.max(0, Number(outcome.wallet.bonus_tokens_remaining) || 0),
             bonusTokensClaimed: true,
-            freeTokensLimit: VERIFIED_FREE_TOKENS_LIMIT,
-            freeTokensRemaining: VERIFIED_FREE_TOKENS_LIMIT,
-            freeTokensResetAt: new Date(Date.now() + FREE_TOKEN_RESET_INTERVAL_MS).toISOString(),
+            freeTokensLimit: Math.max(
+              Number(outcome.wallet.free_tokens_limit) || 0,
+              VERIFIED_FREE_TOKENS_LIMIT
+            ),
+            freeTokensRemaining: Math.max(
+              Number(outcome.wallet.free_tokens_remaining) || 0,
+              VERIFIED_FREE_TOKENS_LIMIT
+            ),
+            freeTokensResetAt:
+              outcome.wallet.free_tokens_reset_at ||
+              new Date(Date.now() + FREE_TOKEN_RESET_INTERVAL_MS).toISOString(),
           };
           try {
             saveWalletsByEmail(walletsByEmailStore);
@@ -3783,12 +4029,25 @@ async function processTelegramUpdate(update: TelegramUpdatePayload): Promise<voi
         }
         await sendTelegramBotMessage(
           chatId,
-          'Selamat Kamu Mendapatkan 20.000.000 Token\nCek Akun Mu Sekarang🥳'
+          'Selamat! Akun Cerra API Anda berhasil terverifikasi dan mendapatkan bonus 20.000.000 Token.\nSilakan kembali ke dashboard untuk melihat saldo token Anda.'
+        );
+        return;
+      }
+      if (outcome.status === 'error') {
+        console.error('Supabase Telegram verify error:', outcome.errorCode, outcome.errorMessage);
+        await sendTelegramBotMessage(
+          chatId,
+          'Maaf, terjadi gangguan saat menyimpan verifikasi ke server. Silakan coba kirim ulang dari dashboard beberapa saat lagi.'
         );
         return;
       }
     } catch (err) {
       console.error('Supabase Telegram verify error:', err);
+      await sendTelegramBotMessage(
+        chatId,
+        'Maaf, terjadi gangguan saat memproses verifikasi. Silakan coba lagi beberapa saat lagi.'
+      );
+      return;
     }
   }
 
@@ -3799,33 +4058,55 @@ async function processTelegramUpdate(update: TelegramUpdatePayload): Promise<voi
   });
 
   if (localOutcome === 'already_verified') {
-    await sendTelegramBotMessage(chatId, '✅ Your account has already been verified. ');
+    await sendTelegramBotMessage(
+      chatId,
+      '✅ Akun Telegram atau akun Cerra API Anda sudah terverifikasi sebelumnya.'
+    );
     return;
   }
   if (localOutcome === 'verified') {
     await sendTelegramBotMessage(
       chatId,
-      'Selamat Kamu Mendapatkan 20.000.000 Token\nCek Akun Mu Sekarang🥳'
+      'Selamat! Akun Cerra API Anda berhasil terverifikasi dan mendapatkan bonus 20.000.000 Token.\nSilakan kembali ke dashboard untuk melihat saldo token Anda.'
     );
     return;
   }
 
   await sendTelegramBotMessage(
     chatId,
-    'Silakan klik tombol "Verifikasi" di dashboard Cerra API terlebih dahulu untuk mendapatkan tautan verifikasi akun Anda.'
+    startToken
+      ? 'Tautan verifikasi tidak ditemukan atau sudah kedaluwarsa. Silakan kembali ke dashboard Cerra API lalu tekan tombol "Buat Ulang Tautan" atau "Verifikasi".'
+      : 'Silakan klik tombol "Verifikasi" di dashboard Cerra API terlebih dahulu untuk mendapatkan tautan verifikasi akun Anda.'
   );
 }
 
 app.get('/api/telegram/status', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  const sessionEmail = getSessionEmailFromReq(req);
+  if (!sessionEmail) {
+    res.status(401).json({ ok: false, error: 'Silakan login terlebih dahulu.' });
+    return;
+  }
   const botUsername = await resolveTelegramBotUsername();
   const ctx = await resolveWalletContext(req);
-  const w = toPublicWallet(ctx.wallet, botUsername);
+  const w = {
+    ...toPublicWallet(ctx.wallet, botUsername),
+    email: ctx.email || undefined,
+    degraded: Boolean(ctx.degraded),
+  };
+  const pendingBotUrl =
+    !w.telegramVerified &&
+    w.telegramStatus === 'pending' &&
+    isValidTelegramVerifyToken(ctx.wallet.telegramVerifyToken) &&
+    botUsername
+      ? buildTelegramBotUrl(botUsername, ctx.wallet.telegramVerifyToken)
+      : null;
+
   res.json({
     ok: true,
     botConfigured: Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim()),
     botUsername: botUsername || null,
-    botUrl: w.telegramBotUrl || (botUsername ? buildTelegramBotUrl(botUsername) : null),
+    botUrl: w.telegramBotUrl || pendingBotUrl || null,
     telegramVerified: w.telegramVerified,
     telegramStatus: w.telegramStatus,
     email: ctx.email || undefined,
@@ -3836,57 +4117,131 @@ app.get('/api/telegram/status', async (req, res) => {
 
 app.post('/api/telegram/start-verification', async (req, res) => {
   if (!assertSameOriginAdminRequest(req, res)) return;
-  const botUsername = await resolveTelegramBotUsername();
-  const ctx = await resolveWalletContext(req);
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
 
-  if (ctx.wallet.telegramVerified || ctx.wallet.telegramStatus === 'verified') {
-    res.json({
-      ok: true,
-      alreadyVerified: true,
-      telegramStatus: 'verified',
-      botUsername: botUsername || null,
-      botUrl: null,
-      wallet: toPublicWallet(ctx.wallet, botUsername),
+  const sessionEmail = getSessionEmailFromReq(req);
+  if (!sessionEmail) {
+    res.status(401).json({
+      ok: false,
+      error: 'Silakan masuk ke akun Anda terlebih dahulu untuk melakukan verifikasi Telegram.',
     });
     return;
   }
 
-  const verifyToken =
-    ctx.wallet.telegramVerifyToken || crypto.randomBytes(16).toString('base64url');
+  const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  const botUsername = await resolveTelegramBotUsername();
+  if (!botToken || !botUsername) {
+    res.status(503).json({
+      ok: false,
+      error:
+        'Bot Telegram belum dikonfigurasi di server. Hubungi admin untuk memastikan TELEGRAM_BOT_TOKEN valid.',
+    });
+    return;
+  }
 
-  if (ctx.storage === 'supabase' && ctx.email) {
+  const ctx = await resolveWalletContext(req);
+
+  if (ctx.wallet.telegramVerified || ctx.wallet.telegramStatus === 'verified') {
+    const publicW = {
+      ...toPublicWallet(ctx.wallet, botUsername),
+      email: ctx.email || undefined,
+      degraded: Boolean(ctx.degraded),
+    };
+    res.json({
+      ok: true,
+      alreadyVerified: true,
+      telegramStatus: 'verified',
+      email: ctx.email || undefined,
+      botUsername,
+      botUrl: null,
+      wallet: publicW,
+    });
+    return;
+  }
+
+  const forceNew = Boolean((req.body as { forceNew?: boolean } | undefined)?.forceNew);
+  const verifyToken =
+    !forceNew && isValidTelegramVerifyToken(ctx.wallet.telegramVerifyToken)
+      ? ctx.wallet.telegramVerifyToken!.trim()
+      : generateTelegramVerifyToken();
+
+  if (isSupabaseConfigured() && ctx.email) {
+    if (ctx.degraded || ctx.storage !== 'supabase') {
+      res.status(503).json({
+        ok: false,
+        error:
+          'Koneksi database sedang bermasalah. Pastikan SUPABASE_SERVICE_ROLE_KEY dan tabel Supabase sudah siap.',
+      });
+      return;
+    }
+
     try {
       const supa = await startSupabaseTelegramVerification({
         email: ctx.email,
         verifyToken,
       });
       if (supa.alreadyVerified && supa.wallet) {
+        const publicW = {
+          ...toPublicWallet(supabaseRowToWalletState(supa.wallet), botUsername),
+          email: ctx.email,
+          degraded: false,
+        };
         res.json({
           ok: true,
           alreadyVerified: true,
           telegramStatus: 'verified',
-          botUsername: botUsername || null,
+          email: ctx.email,
+          botUsername,
           botUrl: null,
-          wallet: toPublicWallet(supabaseRowToWalletState(supa.wallet), botUsername),
-        });
-        return;
-      }
-      if (supa.wallet) {
-        const publicW = toPublicWallet(supabaseRowToWalletState(supa.wallet), botUsername);
-        const botUrl = botUsername ? buildTelegramBotUrl(botUsername, verifyToken) : '';
-        res.json({
-          ok: true,
-          alreadyVerified: false,
-          telegramStatus: 'pending',
-          token: verifyToken,
-          botUsername: botUsername || null,
-          botUrl: botUrl || null,
           wallet: publicW,
         });
         return;
       }
+      if (!supa.wallet) {
+        res.status(500).json({
+          ok: false,
+          error: formatSupabaseTelegramError(supa.errorCode, supa.errorMessage),
+        });
+        return;
+      }
+
+      const persistedToken = supa.wallet.telegram_verify_token || verifyToken;
+      const botUrl = buildTelegramBotUrl(botUsername, persistedToken);
+      const localState = supabaseRowToWalletState(supa.wallet);
+      walletsByEmailStore[ctx.email.toLowerCase()] = {
+        ...localState,
+        telegramStatus: 'pending',
+        telegramVerifyToken: persistedToken,
+      };
+      try {
+        saveWalletsByEmail(walletsByEmailStore);
+      } catch {
+        // Non-fatal
+      }
+
+      const publicW = {
+        ...toPublicWallet(localState, botUsername),
+        telegramBotUrl: botUrl,
+        email: ctx.email,
+        degraded: false,
+      };
+      res.json({
+        ok: true,
+        alreadyVerified: false,
+        telegramStatus: 'pending',
+        email: ctx.email,
+        botUsername,
+        botUrl,
+        wallet: publicW,
+      });
+      return;
     } catch (err) {
       console.error('Supabase start-verification error:', err);
+      res.status(500).json({
+        ok: false,
+        error: 'Gagal memulai verifikasi Telegram di database. Silakan coba lagi.',
+      });
+      return;
     }
   }
 
@@ -3895,15 +4250,21 @@ app.post('/api/telegram/start-verification', async (req, res) => {
     telegramStatus: 'pending',
     telegramVerifyToken: verifyToken,
   });
-  const botUrl = botUsername ? buildTelegramBotUrl(botUsername, verifyToken) : '';
+  const botUrl = buildTelegramBotUrl(botUsername, verifyToken);
+  const publicW = {
+    ...toPublicWallet(saved, botUsername),
+    telegramBotUrl: botUrl,
+    email: ctx.email || undefined,
+    degraded: Boolean(ctx.degraded),
+  };
   res.json({
     ok: true,
     alreadyVerified: false,
     telegramStatus: 'pending',
-    token: verifyToken,
-    botUsername: botUsername || null,
-    botUrl: botUrl || null,
-    wallet: toPublicWallet(saved, botUsername),
+    email: ctx.email || undefined,
+    botUsername,
+    botUrl,
+    wallet: publicW,
   });
 });
 
@@ -3937,7 +4298,13 @@ async function startTelegramBotPollerIfNeeded(): Promise<void> {
   const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
   if (!botToken) return;
 
-  await resolveTelegramBotUsername().catch(() => '');
+  const username = await resolveTelegramBotUsername().catch(() => '');
+  if (!username) {
+    console.warn(
+      'Telegram bot poller skipped: could not resolve bot username (check TELEGRAM_BOT_TOKEN).'
+    );
+    return;
+  }
 
   try {
     const infoRes = await fetch(`https://api.telegram.org/bot${botToken}/getWebhookInfo`, {
@@ -3946,16 +4313,28 @@ async function startTelegramBotPollerIfNeeded(): Promise<void> {
     const infoJson = (await infoRes.json().catch(() => null)) as {
       ok?: boolean;
       result?: { url?: string };
+      description?: string;
     } | null;
-    if (infoJson?.ok && infoJson.result?.url) {
-      // Webhook is active on Telegram — do not poll getUpdates to avoid 409 conflict
+    if (!infoJson?.ok) {
+      console.warn('Telegram getWebhookInfo failed:', infoJson?.description || infoRes.status);
       return;
     }
-  } catch {
+    if (infoJson.result?.url) {
+      // Webhook is active on Telegram — do not poll getUpdates to avoid 409 conflict
+      console.log(`Telegram bot @${username} using webhook mode.`);
+      return;
+    }
+  } catch (err) {
+    console.warn(
+      'Telegram getWebhookInfo network error:',
+      err instanceof Error ? err.message : 'unknown'
+    );
     return;
   }
 
+  console.log(`Telegram bot @${username} polling mode started.`);
   let offset = 0;
+  let lastConflictWarnAt = 0;
   const pollLoop = async () => {
     while (true) {
       try {
@@ -3965,6 +4344,8 @@ async function startTelegramBotPollerIfNeeded(): Promise<void> {
         );
         const data = (await res.json().catch(() => null)) as {
           ok?: boolean;
+          error_code?: number;
+          description?: string;
           result?: TelegramUpdatePayload[];
         } | null;
         if (data?.ok && Array.isArray(data.result)) {
@@ -3972,10 +4353,21 @@ async function startTelegramBotPollerIfNeeded(): Promise<void> {
             if (typeof upd.update_id === 'number') {
               offset = Math.max(offset, upd.update_id + 1);
             }
-            await processTelegramUpdate(upd).catch(() => {});
+            await processTelegramUpdate(upd).catch((err) => {
+              console.error('Telegram update processing error:', err);
+            });
           }
         } else {
-          await new Promise((r) => setTimeout(r, 3000));
+          const code = data?.error_code || res.status;
+          if ((code === 409 || code === 401) && Date.now() - lastConflictWarnAt > 60_000) {
+            lastConflictWarnAt = Date.now();
+            console.warn(
+              'Telegram getUpdates error:',
+              code,
+              data?.description || 'Check bot token or active webhook/instance.'
+            );
+          }
+          await new Promise((r) => setTimeout(r, code === 409 ? 10_000 : 3000));
         }
       } catch {
         await new Promise((r) => setTimeout(r, 5000));
@@ -5656,11 +6048,14 @@ interface StoredUserBan {
   createdAt: string;
 }
 
+type CustomProviderAuthScheme = 'bearer' | 'x-api-key' | 'api-key';
+
 interface StoredCustomProvider {
   id: string;
   name: string;
   baseUrl: string;
   tier: 'paid' | 'free';
+  authScheme?: CustomProviderAuthScheme;
   apiKeyEncrypted: string;
   apiKeyMask: string;
   enabled: boolean;
@@ -5718,11 +6113,43 @@ function decryptProviderSecret(blob: string): string {
   return decrypted.toString('utf8');
 }
 
+function sanitizeProviderApiKey(raw: string): string {
+  let clean = (raw || '')
+    .replace(/[\r\n\t\u200B-\u200D\uFEFF]/g, '')
+    .trim();
+  if (
+    (clean.startsWith('"') && clean.endsWith('"')) ||
+    (clean.startsWith("'") && clean.endsWith("'"))
+  ) {
+    clean = clean.slice(1, -1).trim();
+  }
+  clean = clean.replace(/^(?:bearer|api[_-]?key|token)\s+/i, '').trim();
+  return clean;
+}
+
 function maskProviderApiKey(raw: string): string {
-  const clean = (raw || '').trim();
+  const clean = sanitizeProviderApiKey(raw);
   if (!clean) return '****';
   if (clean.length <= 8) return `${clean.slice(0, 2)}••••`;
   return `${clean.slice(0, 4)}••••${clean.slice(-4)}`;
+}
+
+function applyCustomProviderAuthHeaders(
+  headers: Record<string, string>,
+  apiKey: string,
+  authScheme: CustomProviderAuthScheme = 'bearer'
+): void {
+  const cleanKey = sanitizeProviderApiKey(apiKey);
+  if (!cleanKey) return;
+  if (authScheme === 'x-api-key') {
+    headers['X-API-Key'] = cleanKey;
+    return;
+  }
+  if (authScheme === 'api-key') {
+    headers['api-key'] = cleanKey;
+    return;
+  }
+  headers.Authorization = `Bearer ${cleanKey}`;
 }
 
 function loadUserBans(): Map<string, StoredUserBan> {
@@ -6041,19 +6468,21 @@ function resolveCustomProviderTarget(providerId?: string): {
   name: string;
   baseUrl: string;
   apiKey: string;
+  authScheme: CustomProviderAuthScheme;
   tier: 'paid' | 'free';
 } | null {
   if (!providerId) return null;
   const prov = customProvidersStore.find((p) => p.id === providerId && p.enabled);
   if (!prov) return null;
   try {
-    const apiKey = decryptProviderSecret(prov.apiKeyEncrypted).trim();
+    const apiKey = sanitizeProviderApiKey(decryptProviderSecret(prov.apiKeyEncrypted));
     if (!apiKey) return null;
     return {
       id: prov.id,
       name: prov.name,
       baseUrl: prov.baseUrl,
       apiKey,
+      authScheme: prov.authScheme || 'bearer',
       tier: prov.tier,
     };
   } catch {
@@ -6065,6 +6494,13 @@ function buildCustomModelsEndpoint(baseUrl: string): string {
   const clean = baseUrl.replace(/\/+$/, '');
   if (/\/v\d+(beta)?$/i.test(clean)) return `${clean}/models`;
   return `${clean}/v1/models`;
+}
+
+function buildCandidateCustomModelsEndpoints(baseUrl: string): string[] {
+  const clean = baseUrl.replace(/\/+$/, '');
+  const primary = buildCustomModelsEndpoint(clean);
+  const alt = `${clean}/models`;
+  return Array.from(new Set([primary, alt]));
 }
 
 function buildCustomChatEndpoint(baseUrl: string): string {
@@ -6216,7 +6652,12 @@ function autoDetectCustomModel(
   const upstreamIn = pricing.prompt ?? pricing.input ?? '0';
   const upstreamOut = pricing.completion ?? pricing.output ?? '0';
 
-  const strictTier: 'paid' | 'free' = prov.tier === 'paid' ? 'paid' : 'free';
+  const forcedFree = isAlwaysFreeFamily(rawId, name, group);
+  const strictTier: 'paid' | 'free' = forcedFree
+    ? 'free'
+    : prov.tier === 'paid'
+    ? 'paid'
+    : 'free';
   const publicId = strictTier === 'free' ? stripFreeSuffix(rawId) : rawId;
   const publicName = name.replace(/:free\b/gi, '').replace(/\(\s*free\s*\)/gi, '').trim() || publicId;
   const desc =
@@ -6251,6 +6692,30 @@ function hasFreeTag(rawId: string): boolean {
   return /:free$/i.test((rawId || '').trim());
 }
 
+function extractUpstreamErrorSummary(rawBody: string): string {
+  const trimmed = (rawBody || '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      error?: { message?: unknown } | unknown;
+      message?: unknown;
+      detail?: unknown;
+    };
+    const candidate =
+      (parsed.error && typeof parsed.error === 'object'
+        ? (parsed.error as { message?: unknown }).message
+        : parsed.error) ??
+      parsed.message ??
+      parsed.detail;
+    if (typeof candidate === 'string' && candidate.trim()) {
+      return candidate.trim().replace(/\s+/g, ' ').slice(0, 140);
+    }
+  } catch {
+    // Plain text response
+  }
+  return trimmed.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140);
+}
+
 async function syncCustomProviderModels(
   prov: StoredCustomProvider
 ): Promise<
@@ -6265,9 +6730,13 @@ async function syncCustomProviderModels(
 
   let apiKey = '';
   try {
-    apiKey = decryptProviderSecret(prov.apiKeyEncrypted).trim();
+    apiKey = sanitizeProviderApiKey(decryptProviderSecret(prov.apiKeyEncrypted));
   } catch {
-    prov.lastError = 'Gagal membaca kredensial provider.';
+    prov.lastError = 'Gagal mendekripsi API key provider. Edit provider dan masukkan ulang API key.';
+    return { ok: false, error: prov.lastError };
+  }
+  if (!apiKey) {
+    prov.lastError = 'API key provider kosong atau tidak valid. Edit provider lalu simpan ulang.';
     return { ok: false, error: prov.lastError };
   }
 
@@ -6296,27 +6765,88 @@ async function syncCustomProviderModels(
     }
   }
 
-  const endpoint = buildCustomModelsEndpoint(urlCheck.normalizedUrl);
+  const candidateEndpoints = buildCandidateCustomModelsEndpoints(urlCheck.normalizedUrl);
+  const candidateSchemes: CustomProviderAuthScheme[] = Array.from(
+    new Set<CustomProviderAuthScheme>([
+      prov.authScheme || 'bearer',
+      'bearer',
+      'x-api-key',
+      'api-key',
+    ])
+  );
+
   try {
-    const res = await fetch(endpoint, {
-      method: 'GET',
-      redirect: 'manual',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        Accept: 'application/json',
-      },
-      signal: AbortSignal.timeout(15000),
-    });
-    if (res.status >= 300 && res.status < 400) {
+    let successPayload: unknown = null;
+    let winningScheme: CustomProviderAuthScheme = prov.authScheme || 'bearer';
+    let lastStatus = 0;
+    let lastDetail = '';
+    let hadRedirect = false;
+
+    outerLoop: for (const endpoint of candidateEndpoints) {
+      for (const scheme of candidateSchemes) {
+        const headers: Record<string, string> = {
+          Accept: 'application/json',
+          'User-Agent': 'Cerra-API-Gateway/1.0',
+        };
+        applyCustomProviderAuthHeaders(headers, apiKey, scheme);
+
+        const res = await fetch(endpoint, {
+          method: 'GET',
+          redirect: 'manual',
+          headers,
+          signal: AbortSignal.timeout(15000),
+        });
+
+        if (res.status >= 300 && res.status < 400) {
+          hadRedirect = true;
+          break outerLoop;
+        }
+
+        if (res.ok) {
+          const parsed = await res.json().catch(() => null);
+          if (parsed !== null) {
+            successPayload = parsed;
+            winningScheme = scheme;
+            break outerLoop;
+          }
+          lastStatus = 502;
+          lastDetail = 'Respons JSON /models tidak valid.';
+          continue;
+        }
+
+        lastStatus = res.status;
+        const rawErr = await res.text().catch(() => '');
+        const summary = extractUpstreamErrorSummary(rawErr);
+        if (summary) lastDetail = summary;
+
+        // If endpoint itself isn't found (404/405), try next endpoint candidate immediately
+        if (res.status === 404 || res.status === 405) {
+          break;
+        }
+        // On 401/403, try remaining auth header schemes before falling back to next endpoint
+        if (res.status !== 401 && res.status !== 403) {
+          break;
+        }
+      }
+    }
+
+    if (hadRedirect) {
       prov.lastError = 'Endpoint provider mengalihkan URL dan ditolak demi keamanan.';
       return { ok: false, error: prov.lastError };
     }
-    if (!res.ok) {
-      prov.lastError = `Provider mengembalikan status HTTP ${res.status}.`;
+
+    if (successPayload === null) {
+      if (lastStatus === 401 || lastStatus === 403) {
+        const detailPart = lastDetail ? ` (${lastDetail})` : '';
+        prov.lastError = `Provider menolak kredensial HTTP ${lastStatus}${detailPart}. Pastikan API Key aktif dan Base URL benar lalu klik Edit / Sync.`;
+      } else {
+        prov.lastError = `Provider mengembalikan status HTTP ${lastStatus || 502}${lastDetail ? `: ${lastDetail}` : '.'}`;
+      }
       return { ok: false, error: prov.lastError };
     }
 
-    const payload = (await res.json().catch(() => null)) as
+    prov.authScheme = winningScheme;
+    const payload = successPayload as
       | { data?: unknown[]; models?: unknown[] }
       | unknown[]
       | null;
@@ -6589,7 +7119,7 @@ app.post('/api/admin/gift-tokens', async (req, res) => {
 });
 
 // POST /api/admin/keys/:id/toggle — Admin enable/disable any API key
-app.post('/api/admin/keys/:id/toggle', (req, res) => {
+app.post('/api/admin/keys/:id/toggle', async (req, res) => {
   const session = requireAdminSession(req, res);
   if (!session) return;
   if (!assertSameOriginAdminRequest(req, res)) return;
@@ -6599,6 +7129,7 @@ app.post('/api/admin/keys/:id/toggle', (req, res) => {
     res.status(400).json({ ok: false, error: 'ID API key tidak valid.' });
     return;
   }
+  await hydrateApiKeysFromSupabase();
   sweepExpiredApiKeys();
   const target = apiKeysStore.find((k) => k.id === id);
   if (!target) {
@@ -6609,12 +7140,18 @@ app.post('/api/admin/keys/:id/toggle', (req, res) => {
     res.status(400).json({ ok: false, error: 'API key kedaluwarsa tidak dapat diaktifkan kembali.' });
     return;
   }
-  target.revoked = !target.revoked;
+  const nextRevoked = !target.revoked;
+  if (isSupabaseConfigured()) {
+    await toggleSupabaseApiKey(id, null, nextRevoked).catch(() => null);
+  }
+  target.revoked = nextRevoked;
   try {
     saveStoredApiKeys(apiKeysStore);
   } catch {
-    res.status(500).json({ ok: false, error: 'Gagal memperbarui status API key.' });
-    return;
+    if (!isSupabaseConfigured()) {
+      res.status(500).json({ ok: false, error: 'Gagal memperbarui status API key.' });
+      return;
+    }
   }
   res.json({
     ok: true,
@@ -6626,7 +7163,7 @@ app.post('/api/admin/keys/:id/toggle', (req, res) => {
 });
 
 // DELETE /api/admin/keys/:id — Admin permanently remove an API key
-app.delete('/api/admin/keys/:id', (req, res) => {
+app.delete('/api/admin/keys/:id', async (req, res) => {
   const session = requireAdminSession(req, res);
   if (!session) return;
   if (!assertSameOriginAdminRequest(req, res)) return;
@@ -6636,18 +7173,24 @@ app.delete('/api/admin/keys/:id', (req, res) => {
     res.status(400).json({ ok: false, error: 'ID API key tidak valid.' });
     return;
   }
+  await hydrateApiKeysFromSupabase();
   const target = apiKeysStore.find((k) => k.id === id);
   if (!target) {
     res.status(404).json({ ok: false, error: 'API key tidak ditemukan.' });
     return;
+  }
+  if (isSupabaseConfigured()) {
+    await deleteSupabaseApiKey(id, null).catch(() => false);
   }
   apiKeysStore = apiKeysStore.filter((k) => k.id !== id);
   rateLimitBuckets.delete(id);
   try {
     saveStoredApiKeys(apiKeysStore);
   } catch {
-    res.status(500).json({ ok: false, error: 'Gagal menghapus API key.' });
-    return;
+    if (!isSupabaseConfigured()) {
+      res.status(500).json({ ok: false, error: 'Gagal menghapus API key.' });
+      return;
+    }
   }
   res.json({ ok: true });
 });
@@ -6670,7 +7213,8 @@ app.post('/api/admin/providers', async (req, res) => {
 
   const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
   const rawBaseUrl = typeof req.body?.baseUrl === 'string' ? req.body.baseUrl.trim() : '';
-  const rawApiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
+  const rawApiKey =
+    typeof req.body?.apiKey === 'string' ? sanitizeProviderApiKey(req.body.apiKey) : '';
   const rawTierInput = typeof req.body?.tier === 'string' ? req.body.tier.trim().toLowerCase() : '';
   if (rawTierInput !== 'paid' && rawTierInput !== 'free') {
     res.status(400).json({ ok: false, error: 'Jenis model wajib dipilih: "free" atau "paid".' });
@@ -6679,7 +7223,7 @@ app.post('/api/admin/providers', async (req, res) => {
   const rawTier: 'paid' | 'free' = rawTierInput;
 
   if (rawApiKey.length < 4 || rawApiKey.length > 512) {
-    res.status(400).json({ ok: false, error: 'API Key provider wajib diisi.' });
+    res.status(400).json({ ok: false, error: 'API Key provider wajib diisi dengan format valid.' });
     return;
   }
 
@@ -6702,6 +7246,7 @@ app.post('/api/admin/providers', async (req, res) => {
     name,
     baseUrl: urlCheck.normalizedUrl,
     tier: rawTier,
+    authScheme: 'bearer',
     apiKeyEncrypted: encryptProviderSecret(rawApiKey),
     apiKeyMask: maskProviderApiKey(rawApiKey),
     enabled: true,
@@ -6733,7 +7278,7 @@ app.post('/api/admin/providers', async (req, res) => {
   });
 });
 
-// PATCH /api/admin/providers/:id — Toggle enabled, update tier (Paid/Free) or name
+// PATCH /api/admin/providers/:id — Toggle enabled, update tier (Paid/Free), name, baseUrl, or apiKey
 app.patch('/api/admin/providers/:id', async (req, res) => {
   const session = requireAdminSession(req, res);
   if (!session) return;
@@ -6747,7 +7292,7 @@ app.patch('/api/admin/providers/:id', async (req, res) => {
   }
 
   if (typeof req.body?.enabled === 'boolean') target.enabled = req.body.enabled;
-  let tierChanged = false;
+  let shouldResync = false;
   if (req.body?.tier !== undefined) {
     const nextTier = typeof req.body.tier === 'string' ? req.body.tier.trim().toLowerCase() : '';
     if (nextTier !== 'paid' && nextTier !== 'free') {
@@ -6756,21 +7301,48 @@ app.patch('/api/admin/providers/:id', async (req, res) => {
     }
     if (nextTier !== target.tier) {
       target.tier = nextTier;
-      tierChanged = true;
+      shouldResync = true;
     }
   }
   if (typeof req.body?.name === 'string' && req.body.name.trim()) {
     target.name = req.body.name.trim().slice(0, 60);
   }
+  if (typeof req.body?.baseUrl === 'string' && req.body.baseUrl.trim()) {
+    const urlCheck = await validateProviderBaseUrl(req.body.baseUrl);
+    if (!urlCheck.ok) {
+      res.status(400).json({ ok: false, error: urlCheck.error });
+      return;
+    }
+    if (urlCheck.normalizedUrl !== target.baseUrl) {
+      target.baseUrl = urlCheck.normalizedUrl;
+      shouldResync = true;
+    }
+  }
+  if (typeof req.body?.apiKey === 'string' && req.body.apiKey.trim()) {
+    const cleanKey = sanitizeProviderApiKey(req.body.apiKey);
+    if (cleanKey.length < 4 || cleanKey.length > 512) {
+      res.status(400).json({ ok: false, error: 'API Key provider tidak valid.' });
+      return;
+    }
+    target.apiKeyEncrypted = encryptProviderSecret(cleanKey);
+    target.apiKeyMask = maskProviderApiKey(cleanKey);
+    target.authScheme = 'bearer';
+    shouldResync = true;
+  }
 
   let syncStats: { skippedDuplicates: number; skippedTier: number } | null = null;
-  if (tierChanged) {
+  let syncOk = true;
+  let syncError: string | null = null;
+  if (shouldResync) {
     const resync = await syncCustomProviderModels(target);
+    syncOk = resync.ok;
     if (resync.ok) {
       syncStats = {
         skippedDuplicates: resync.skippedDuplicates,
         skippedTier: resync.skippedTier,
       };
+    } else {
+      syncError = resync.error;
     }
   }
 
@@ -6784,6 +7356,8 @@ app.patch('/api/admin/providers/:id', async (req, res) => {
   await fetchAllFreeModels().catch(() => []);
   res.json({
     ok: true,
+    syncOk,
+    syncError,
     skippedDuplicates: syncStats?.skippedDuplicates ?? 0,
     skippedTier: syncStats?.skippedTier ?? 0,
     provider: toPublicCustomProvider(target),
@@ -6849,6 +7423,7 @@ app.get('/api/admin/overview', async (req, res) => {
   const session = requireAdminSession(req, res);
   if (!session) return;
 
+  await hydrateApiKeysFromSupabase();
   sweepExpiredApiKeys();
   const promoMap = await getAllServerPromoRules();
   const promos = Array.from(promoMap.values())
@@ -7334,6 +7909,11 @@ app.post('/api/topup/apply-promo', async (req, res) => {
 // POST /api/topup/create-qris — Create dynamic QRIS via buatqris.site
 app.post('/api/topup/create-qris', async (req, res) => {
   if (!assertSameOriginAdminRequest(req, res)) return;
+  const sessionEmail = getSessionEmailFromReq(req);
+  if (!sessionEmail) {
+    res.status(401).json({ error: 'Silakan login terlebih dahulu untuk melakukan topup.' });
+    return;
+  }
   const amountRaw = Number(req.body?.amount);
   const description =
     typeof req.body?.description === 'string' && req.body.description.trim()
@@ -7423,6 +8003,7 @@ app.post('/api/topup/create-qris', async (req, res) => {
         creditedAmount,
         promoCode: appliedPromoCode,
         discount: appliedDiscount,
+        ownerEmail: sessionEmail,
         createdAt: nowTxMs,
       });
     }
@@ -7448,11 +8029,22 @@ app.post('/api/topup/create-qris', async (req, res) => {
 
 // POST /api/topup/check-status — Check QRIS transaction status via buatqris.site & credit server wallet once verified
 app.post('/api/topup/check-status', async (req, res) => {
+  const sessionEmail = getSessionEmailFromReq(req);
+  if (!sessionEmail) {
+    res.status(401).json({ error: 'Silakan login terlebih dahulu.' });
+    return;
+  }
   const transactionId =
     typeof req.body?.transaction_id === 'string' ? req.body.transaction_id.trim() : '';
 
   if (!transactionId || transactionId.length > 120) {
     res.status(400).json({ error: 'transaction_id tidak valid.' });
+    return;
+  }
+
+  const pendingCheck = pendingQrisInvoices.get(transactionId);
+  if (pendingCheck?.ownerEmail && pendingCheck.ownerEmail !== sessionEmail) {
+    res.status(403).json({ error: 'Transaksi QRIS ini bukan milik akun Anda.' });
     return;
   }
 
@@ -7566,7 +8158,7 @@ interface ChatAttachmentInput {
 }
 
 // ============================================================
-// Persistent AI Memory Store (DATA_DIR/memories.json)
+// Persistent AI Memory Store (strictly isolated per account email)
 // ============================================================
 interface StoredAiMemory {
   id: string;
@@ -7574,8 +8166,8 @@ interface StoredAiMemory {
   createdAt: string;
 }
 
-const MEMORIES_FILE = path.resolve(DATA_DIR, 'memories.json');
-let memoryCache: StoredAiMemory[] | null = null;
+const MEMORIES_BY_USER_FILE = path.resolve(DATA_DIR, 'memories-by-user.json');
+let memoryByUserCache: Record<string, StoredAiMemory[]> | null = null;
 
 function ensureDataDir() {
   if (!fs.existsSync(DATA_DIR)) {
@@ -7583,48 +8175,67 @@ function ensureDataDir() {
   }
 }
 
-function loadAiMemories(): StoredAiMemory[] {
-  if (memoryCache) return memoryCache;
+function loadAllMemoriesByUser(): Record<string, StoredAiMemory[]> {
+  if (memoryByUserCache) return memoryByUserCache;
   try {
-    if (fs.existsSync(MEMORIES_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(MEMORIES_FILE, 'utf8'));
-      if (Array.isArray(parsed)) {
-        memoryCache = parsed
-          .filter(
-            (m): m is StoredAiMemory =>
-              typeof m === 'object' &&
-              m !== null &&
-              typeof m.id === 'string' &&
-              typeof m.text === 'string'
-          )
-          .slice(0, 40);
-        return memoryCache;
+    if (fs.existsSync(MEMORIES_BY_USER_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(MEMORIES_BY_USER_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const cleaned: Record<string, StoredAiMemory[]> = {};
+        for (const [rawEmail, list] of Object.entries(parsed)) {
+          const emailKey = rawEmail.trim().toLowerCase();
+          if (!emailKey || !Array.isArray(list)) continue;
+          cleaned[emailKey] = list
+            .filter(
+              (m): m is StoredAiMemory =>
+                typeof m === 'object' &&
+                m !== null &&
+                typeof m.id === 'string' &&
+                typeof m.text === 'string'
+            )
+            .slice(0, 40);
+        }
+        memoryByUserCache = cleaned;
+        return memoryByUserCache;
       }
     }
   } catch {
     // Ignore malformed memory cache
   }
-  memoryCache = [];
-  return memoryCache;
+  memoryByUserCache = {};
+  return memoryByUserCache;
 }
 
-function saveAiMemories(list: StoredAiMemory[]) {
-  memoryCache = list.slice(0, 40);
+function loadAiMemories(ownerEmail?: string | null): StoredAiMemory[] {
+  const emailKey = (ownerEmail || '').trim().toLowerCase();
+  if (!emailKey) return [];
+  const all = loadAllMemoriesByUser();
+  return Array.isArray(all[emailKey]) ? all[emailKey] : [];
+}
+
+function saveAiMemories(ownerEmail: string, list: StoredAiMemory[]) {
+  const emailKey = ownerEmail.trim().toLowerCase();
+  if (!emailKey) return;
+  const all = loadAllMemoriesByUser();
+  all[emailKey] = list.slice(0, 40);
+  memoryByUserCache = all;
   try {
     ensureDataDir();
-    const tmp = path.resolve(DATA_DIR, `memories.${process.pid}.${Date.now()}.tmp`);
+    const tmp = path.resolve(DATA_DIR, `memories-by-user.${process.pid}.${Date.now()}.tmp`);
     if (!tmp.startsWith(DATA_DIR + path.sep)) return;
-    fs.writeFileSync(tmp, JSON.stringify(memoryCache, null, 2), { encoding: 'utf8', mode: 0o600 });
-    fs.renameSync(tmp, MEMORIES_FILE);
+    fs.writeFileSync(tmp, JSON.stringify(all, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, MEMORIES_BY_USER_FILE);
   } catch {
     // Non-fatal persistence fallback
   }
 }
 
-function addAiMemory(rawText: string): StoredAiMemory | null {
+function addAiMemory(rawText: string, ownerEmail?: string | null): StoredAiMemory | null {
+  const emailKey = (ownerEmail || '').trim().toLowerCase();
+  if (!emailKey) return null;
   const cleaned = rawText.trim().slice(0, 260);
   if (cleaned.length < 2) return null;
-  const current = loadAiMemories();
+  const current = loadAiMemories(emailKey);
   if (current.some((m) => m.text.toLowerCase() === cleaned.toLowerCase())) {
     return current.find((m) => m.text.toLowerCase() === cleaned.toLowerCase()) ?? null;
   }
@@ -7633,28 +8244,44 @@ function addAiMemory(rawText: string): StoredAiMemory | null {
     text: cleaned,
     createdAt: new Date().toISOString(),
   };
-  saveAiMemories([entry, ...current].slice(0, 40));
+  saveAiMemories(emailKey, [entry, ...current].slice(0, 40));
   return entry;
 }
 
-app.get('/api/memories', (_req, res) => {
-  res.json({ ok: true, items: loadAiMemories() });
+app.get('/api/memories', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  const sessionEmail = getSessionEmailFromReq(req);
+  if (!sessionEmail) {
+    res.status(401).json({ ok: false, error: 'Silakan login terlebih dahulu.' });
+    return;
+  }
+  res.json({ ok: true, items: loadAiMemories(sessionEmail) });
 });
 
 app.post('/api/memories', (req, res) => {
+  const sessionEmail = getSessionEmailFromReq(req);
+  if (!sessionEmail) {
+    res.status(401).json({ ok: false, error: 'Silakan login terlebih dahulu.' });
+    return;
+  }
   const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
   if (text.length < 2 || text.length > 260) {
     res.status(400).json({ ok: false, error: 'Isi memori harus antara 2 hingga 260 karakter.' });
     return;
   }
-  const item = addAiMemory(text);
-  res.json({ ok: true, item, items: loadAiMemories() });
+  const item = addAiMemory(text, sessionEmail);
+  res.json({ ok: true, item, items: loadAiMemories(sessionEmail) });
 });
 
 app.delete('/api/memories/:id', (req, res) => {
+  const sessionEmail = getSessionEmailFromReq(req);
+  if (!sessionEmail) {
+    res.status(401).json({ ok: false, error: 'Silakan login terlebih dahulu.' });
+    return;
+  }
   const id = String(req.params.id || '').trim();
-  const next = loadAiMemories().filter((m) => m.id !== id);
-  saveAiMemories(next);
+  const next = loadAiMemories(sessionEmail).filter((m) => m.id !== id);
+  saveAiMemories(sessionEmail, next);
   res.json({ ok: true, items: next });
 });
 
@@ -7714,9 +8341,6 @@ function handleMediaError(res: express.Response, err: unknown, lang: 'id' | 'en'
 // POST /api/media/generate-image
 const ALLOWED_IMAGE_MODELS = new Set([
   'sensenova/sensenova-u1.5-lite',
-  'gemini-3.1-flash-lite-image',
-  'gemini-nano-banana-3',
-  'gemini-3-pro-image',
 ]);
 
 async function runImageGeneration(opts: {
@@ -7725,105 +8349,58 @@ async function runImageGeneration(opts: {
   aspectRatio: string;
   image?: { data?: string; mimeType?: string };
 }): Promise<{ url: string; mimeType: string; caption: string; b64?: string }> {
-  const { prompt, model, aspectRatio, image } = opts;
+  const { prompt, aspectRatio } = opts;
+  const xkiroKey = process.env.XKIRO_API_KEY?.trim();
+  if (!xkiroKey) {
+    throw new Error('Layanan gambar belum aktif pada gateway saat ini.');
+  }
 
-  // If sensenova/sensenova-u1.5-lite is requested and XKIRO_API_KEY is configured, try upstream first
-  if (model === 'sensenova/sensenova-u1.5-lite' && process.env.XKIRO_API_KEY?.trim()) {
-    try {
-      const sizeMap: Record<string, string> = {
-        '1:1': '1024x1024',
-        '16:9': '1344x768',
-        '9:16': '768x1344',
-        '4:3': '1152x896',
-        '3:4': '896x1152',
-        '3:2': '1216x832',
-        '2:3': '832x1216',
-      };
-      const upstreamRes = await fetch('https://api.xkiro.com/v1/images/generations', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${process.env.XKIRO_API_KEY.trim()}`,
-          'User-Agent': 'Cerra-API-Gateway/1.0',
-        },
-        body: JSON.stringify({
-          model: 'sensenova/sensenova-u1.5-lite',
-          prompt,
-          size: sizeMap[aspectRatio] || '1024x1024',
-          response_format: 'b64_json',
-        }),
-      });
-      if (upstreamRes.ok) {
-        const upJson = (await upstreamRes.json()) as {
-          data?: Array<{ b64_json?: string; url?: string }>;
-        };
-        const first = upJson?.data?.[0];
-        if (first?.b64_json) {
-          const mimeType = 'image/png';
-          const url = storeMediaBlob(Buffer.from(first.b64_json, 'base64'), mimeType);
-          return { url, mimeType, caption: '', b64: first.b64_json };
-        }
-        if (first?.url) {
-          const fetched = await fetch(first.url);
-          if (fetched.ok) {
-            const buf = Buffer.from(await fetched.arrayBuffer());
-            const mimeType = fetched.headers.get('content-type') || 'image/png';
-            const url = storeMediaBlob(buf, mimeType);
-            return { url, mimeType, caption: '', b64: buf.toString('base64') };
-          }
-        }
-      }
-    } catch {
-      // Fall through to configured image backend
+  const sizeMap: Record<string, string> = {
+    '1:1': '1024x1024',
+    '16:9': '1344x768',
+    '9:16': '768x1344',
+    '4:3': '1152x896',
+    '3:4': '896x1152',
+    '3:2': '1216x832',
+    '2:3': '832x1216',
+  };
+  const upstreamRes = await fetch('https://api.xkiro.com/v1/images/generations', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${xkiroKey}`,
+      'User-Agent': 'Cerra-API-Gateway/1.0',
+    },
+    body: JSON.stringify({
+      model: 'sensenova/sensenova-u1.5-lite',
+      prompt,
+      size: sizeMap[aspectRatio] || '1024x1024',
+      response_format: 'b64_json',
+    }),
+  });
+  if (!upstreamRes.ok) {
+    const errText = await upstreamRes.text().catch(() => '');
+    throw new Error(errText || `Image generation error HTTP ${upstreamRes.status}`);
+  }
+  const upJson = (await upstreamRes.json()) as {
+    data?: Array<{ b64_json?: string; url?: string }>;
+  };
+  const first = upJson?.data?.[0];
+  if (first?.b64_json) {
+    const mimeType = 'image/png';
+    const url = storeMediaBlob(Buffer.from(first.b64_json, 'base64'), mimeType);
+    return { url, mimeType, caption: '', b64: first.b64_json };
+  }
+  if (first?.url) {
+    const fetched = await fetch(first.url);
+    if (fetched.ok) {
+      const buf = Buffer.from(await fetched.arrayBuffer());
+      const mimeType = fetched.headers.get('content-type') || 'image/png';
+      const url = storeMediaBlob(buf, mimeType);
+      return { url, mimeType, caption: '', b64: buf.toString('base64') };
     }
   }
-
-  const ai = getGeminiClient();
-  const backendModel =
-    model === 'sensenova/sensenova-u1.5-lite' ? 'gemini-3.1-flash-lite-image' : model;
-  const responseFormat: Record<string, unknown> = {
-    type: 'image',
-    aspect_ratio: aspectRatio,
-  };
-  if (backendModel === 'gemini-nano-banana-3' || backendModel === 'gemini-3-pro-image') {
-    responseFormat.image_size = '1K';
-  }
-
-  const inputPayload =
-    image &&
-    typeof image.data === 'string' &&
-    image.data.length > 0 &&
-    typeof image.mimeType === 'string'
-      ? [
-          {
-            type: 'image',
-            data: image.data.slice(0, 4_000_000),
-            mime_type: image.mimeType.slice(0, 60),
-          },
-          { type: 'text', text: prompt },
-        ]
-      : prompt;
-
-  const interaction = await (ai.interactions as unknown as {
-    create: (arg: Record<string, unknown>) => Promise<{
-      output_image?: { data?: string; mime_type?: string };
-      output_text?: string;
-      status?: string;
-    }>;
-  }).create({
-    model: backendModel,
-    input: inputPayload,
-    response_format: responseFormat,
-    store: false,
-  });
-
-  const img = interaction.output_image;
-  if (!img?.data) {
-    throw new Error(`No image returned (${interaction.status ?? 'unknown'})`);
-  }
-  const mimeType = img.mime_type || 'image/png';
-  const url = storeMediaBlob(Buffer.from(img.data, 'base64'), mimeType);
-  return { url, mimeType, caption: interaction.output_text || '', b64: img.data };
+  throw new Error('Model tidak mengembalikan gambar.');
 }
 
 app.post('/api/media/generate-image', async (req, res) => {
@@ -7870,7 +8447,7 @@ app.post('/api/media/generate-image', async (req, res) => {
 
 // POST /api/v1/images/generations — Compatible image generation endpoint
 app.post('/api/v1/images/generations', async (req, res) => {
-  const auth = authenticateGatewayRequest(req);
+  const auth = await authenticateGatewayRequest(req);
   if (!auth.ok) {
     if (auth.retryAfterSec) {
       res.setHeader('Retry-After', String(auth.retryAfterSec));
@@ -8035,8 +8612,6 @@ const OPENROUTER_TTS_MODELS = new Set(['fish-audio/s3-pro:free', 'fish-audio/s3-
 const ALLOWED_TTS_MODELS = new Set([
   'fish-audio/s3-pro:free',
   'fish-audio/s3-pro',
-  'gemini-3.8-flash-lite-tts',
-  'gemini-3.8-flash-tts',
 ]);
 
 async function runOpenRouterSpeech(opts: {
@@ -8149,7 +8724,6 @@ app.post('/api/media/generate-speech', async (req, res) => {
     ? requestedModel
     : 'fish-audio/s3-pro:free';
   const voiceRaw = typeof req.body?.voice === 'string' ? req.body.voice.trim() : '';
-  const geminiVoices = new Set(['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr']);
 
   if (!prompt) {
     res.status(400).json({ ok: false, error: lang === 'en' ? 'Text is required.' : 'Teks suara wajib diisi.' });
@@ -8157,88 +8731,32 @@ app.post('/api/media/generate-speech', async (req, res) => {
   }
 
   try {
-    if (OPENROUTER_TTS_MODELS.has(model)) {
-      const walletCtx = await resolveWalletContext(req);
-      const customVoice = voiceRaw && !geminiVoices.has(voiceRaw) ? voiceRaw : undefined;
-      const speech = await runOpenRouterSpeech({
-        model,
-        input: prompt,
-        voice: customVoice,
-        responseFormat: 'mp3',
-        speed: typeof req.body?.speed === 'number' ? req.body.speed : undefined,
-        instructions: typeof req.body?.instructions === 'string' ? req.body.instructions : undefined,
-      });
-      const url = storeMediaBlob(speech.buffer, speech.mimeType);
-      const approxIn = Math.max(8, Math.round(prompt.length / 4));
-      const approxOut = Math.max(16, Math.round(speech.buffer.byteLength / 256));
-      await deductTokensForContext(walletCtx, approxIn, approxOut, {
-        modelId: stripFreeSuffix(model),
-        provider: 'fish-audio',
-      }).catch(() => {});
-
-      res.json({
-        ok: true,
-        model: stripFreeSuffix(model),
-        media: {
-          kind: 'audio',
-          url,
-          mimeType: speech.mimeType,
-          prompt,
-          label: 'Fish Audio S3 Pro',
-        },
-      });
-      return;
-    }
-
-    const voice = geminiVoices.has(voiceRaw) ? voiceRaw : 'Kore';
-    const audioAi = getAudioAiClient();
-    const interaction = await (audioAi.interactions as unknown as {
-      create: (arg: Record<string, unknown>) => Promise<{
-        output_audio?: { data?: string; mime_type?: string };
-        status?: string;
-      }>;
-    }).create({
+    const walletCtx = await resolveWalletContext(req);
+    const speech = await runOpenRouterSpeech({
       model,
-      input: [
-        {
-          type: 'text',
-          text: prompt,
-          annotations: [
-            {
-              type: 'speech_metadata',
-              style: 'Natural, clear, and expressive',
-            },
-          ],
-        },
-      ],
-      response_format: { type: 'audio' },
-      generation_config: {
-        speech_config: [
-          {
-            language: lang === 'en' ? 'en-US' : 'id-ID',
-            voice,
-          },
-        ],
-      },
-      store: false,
+      input: prompt,
+      voice: voiceRaw || undefined,
+      responseFormat: 'mp3',
+      speed: typeof req.body?.speed === 'number' ? req.body.speed : undefined,
+      instructions: typeof req.body?.instructions === 'string' ? req.body.instructions : undefined,
     });
-
-    const audio = interaction.output_audio;
-    if (!audio?.data) {
-      throw new Error(`No audio returned (${interaction.status ?? 'unknown'})`);
-    }
-    const mimeType = audio.mime_type || 'audio/wav';
-    const url = storeMediaBlob(Buffer.from(audio.data, 'base64'), mimeType);
+    const url = storeMediaBlob(speech.buffer, speech.mimeType);
+    const approxIn = Math.max(8, Math.round(prompt.length / 4));
+    const approxOut = Math.max(16, Math.round(speech.buffer.byteLength / 256));
+    await deductTokensForContext(walletCtx, approxIn, approxOut, {
+      modelId: stripFreeSuffix(model),
+      provider: 'fish-audio',
+    }).catch(() => {});
 
     res.json({
       ok: true,
-      model,
+      model: stripFreeSuffix(model),
       media: {
         kind: 'audio',
         url,
-        mimeType,
+        mimeType: speech.mimeType,
         prompt,
-        label: `Suara (${voice})`,
+        label: 'Fish Audio S3 Pro',
       },
     });
   } catch (err) {
@@ -8248,7 +8766,7 @@ app.post('/api/media/generate-speech', async (req, res) => {
 
 // POST /api/v1/audio/speech — OpenAI-compatible Text-to-Speech Gateway endpoint
 app.post('/api/v1/audio/speech', async (req, res) => {
-  const auth = authenticateGatewayRequest(req);
+  const auth = await authenticateGatewayRequest(req);
   if (!auth.ok) {
     if (auth.retryAfterSec) {
       res.setHeader('Retry-After', String(auth.retryAfterSec));
@@ -8481,6 +8999,17 @@ app.post('/api/media/generate-music', async (req, res) => {
 });
 
 app.post('/api/chat', async (req, res) => {
+  const sessionEmail = getSessionEmailFromReq(req);
+  if (!sessionEmail) {
+    res.status(401).json({
+      code: 401,
+      error:
+        req.body?.language === 'en'
+          ? 'Please sign in first to use Cerra AI.'
+          : 'Silakan login terlebih dahulu untuk menggunakan Cerra AI.',
+    });
+    return;
+  }
   const walletCtx = await resolveWalletContext(req);
   const chatBan = getActiveUserBan(walletCtx.email);
   if (chatBan) {
@@ -8647,8 +9176,8 @@ app.post('/api/chat', async (req, res) => {
       ? 'Assist thoroughly across any task requested: coding, debugging, system architecture, writing, translation, math, data analysis, file/image inspection, brainstorming, and step-by-step explanations.'
       : 'Bantu secara menyeluruh untuk berbagai kebutuhan: pemrograman, debugging, arsitektur sistem, penulisan, terjemahan, matematika, analisis data, pembacaan file/gambar, brainstorming, dan penjelasan bertahap.';
 
-  // Inject persistent AI memory (client + server merged cleanly)
-  const serverMemories = loadAiMemories();
+  // Inject persistent AI memory (strictly scoped to this account)
+  const serverMemories = loadAiMemories(walletCtx.email);
   const reqMemoriesRaw = Array.isArray(req.body?.memories) ? req.body.memories : [];
   const memoryTexts: string[] = [];
   const seenMem = new Set<string>();
@@ -8684,7 +9213,7 @@ app.post('/api/chat', async (req, res) => {
   if (memMatch?.[1]) {
     const fact = memMatch[1].replace(/[.\s]+$/, '').trim();
     if (fact.length >= 4) {
-      addAiMemory(fact);
+      addAiMemory(fact, walletCtx.email);
     }
   }
 
@@ -8934,9 +9463,13 @@ app.post('/api/chat', async (req, res) => {
         : upstreamMessages;
 
       const headers: Record<string, string> = {
-        Authorization: `Bearer ${upstreamKey}`,
         'Content-Type': 'application/json',
       };
+      if (isCustom && customTarget) {
+        applyCustomProviderAuthHeaders(headers, upstreamKey, customTarget.authScheme);
+      } else {
+        headers.Authorization = `Bearer ${upstreamKey}`;
+      }
       if (!isXKiro && !isYuianai && !isCustom) {
         headers['HTTP-Referer'] = process.env.APP_URL || 'https://cerrapi.web.id';
         headers['X-Title'] = 'Cerra API';
@@ -9407,7 +9940,7 @@ app.post('/api/chat', async (req, res) => {
 
 // POST /api/v1/chat/completions — OpenAI-compatible Pay-As-You-Go Gateway with API key & SHA-256 verification
 app.post('/api/v1/chat/completions', async (req, res) => {
-  const auth = authenticateGatewayRequest(req);
+  const auth = await authenticateGatewayRequest(req);
   if (!auth.ok) {
     if (auth.retryAfterSec) {
       res.setHeader('Retry-After', String(auth.retryAfterSec));
@@ -9878,9 +10411,13 @@ app.post('/api/v1/chat/completions', async (req, res) => {
       : 'https://openrouter.ai/api/v1/chat/completions';
 
     const headers: Record<string, string> = {
-      Authorization: `Bearer ${upstreamKey}`,
       'Content-Type': 'application/json',
     };
+    if (isCustom && customTarget) {
+      applyCustomProviderAuthHeaders(headers, upstreamKey, customTarget.authScheme);
+    } else {
+      headers.Authorization = `Bearer ${upstreamKey}`;
+    }
     if (!isXKiro && !isYuianai && !isCustom) {
       headers['HTTP-Referer'] = process.env.APP_URL || 'https://cerrapi.web.id';
       headers['X-Title'] = 'Cerra API';

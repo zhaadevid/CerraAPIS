@@ -82,7 +82,10 @@ export function ApiKeysView({ language, onBack }: ApiKeysViewProps) {
     setLoading(true);
     setError('');
     try {
-      const res = await fetch('/api/keys');
+      const res = await fetch('/api/keys', {
+        credentials: 'include',
+        cache: 'no-store',
+      });
       const json = (await res.json().catch(() => ({}))) as {
         items?: ApiKeyRecord[];
         error?: string;
@@ -216,6 +219,7 @@ export function ApiKeysView({ language, onBack }: ApiKeysViewProps) {
     try {
       const res = await fetch('/api/keys', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: cleanName,
@@ -260,6 +264,7 @@ export function ApiKeysView({ language, onBack }: ApiKeysViewProps) {
     try {
       const res = await fetch(`/api/keys/${encodeURIComponent(key.id)}/toggle`, {
         method: 'POST',
+        credentials: 'include',
       });
       const json = (await res.json().catch(() => ({}))) as {
         item?: ApiKeyRecord;
@@ -276,6 +281,7 @@ export function ApiKeysView({ language, onBack }: ApiKeysViewProps) {
     try {
       const res = await fetch(`/api/keys/${encodeURIComponent(id)}`, {
         method: 'DELETE',
+        credentials: 'include',
       });
       if (!res.ok) {
         const json = (await res.json().catch(() => ({}))) as { error?: string };

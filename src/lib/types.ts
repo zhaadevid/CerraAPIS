@@ -179,6 +179,8 @@ export interface WalletSnapshot {
   telegramVerified?: boolean;
   telegramStatus?: TelegramVerificationStatus;
   telegramBotUrl?: string;
+  email?: string;
+  degraded?: boolean;
   deposits: DepositRecord[];
 }
 
