@@ -234,6 +234,49 @@ export async function getOrCreateSupabaseWalletByEmail(
     wallet = inserted as SupabaseWalletRow;
   }
 
+  // Self-heal from permanent telegram_verifications ledger if wallet row lagged behind
+  if (!wallet.telegram_verified && wallet.telegram_status !== 'verified') {
+    let { data: verifiedLedger } = await client
+      .from('telegram_verifications')
+      .select('telegram_user_id, telegram_username, verified_at, bonus_tokens_granted')
+      .eq('user_id', user.id)
+      .eq('status', 'verified')
+      .limit(1)
+      .maybeSingle();
+
+    if (!verifiedLedger) {
+      const byEmail = await client
+        .from('telegram_verifications')
+        .select('telegram_user_id, telegram_username, verified_at, bonus_tokens_granted')
+        .eq('email', cleanEmail)
+        .eq('status', 'verified')
+        .limit(1)
+        .maybeSingle();
+      verifiedLedger = byEmail.data;
+    }
+
+    if (verifiedLedger) {
+      const { data: healed } = await client
+        .from('wallets')
+        .update({
+          telegram_verified: true,
+          telegram_status: 'verified',
+          telegram_user_id: verifiedLedger.telegram_user_id || wallet.telegram_user_id,
+          telegram_username: verifiedLedger.telegram_username || wallet.telegram_username,
+          telegram_verified_at: verifiedLedger.verified_at || wallet.telegram_verified_at || nowIso,
+          bonus_tokens_claimed: true,
+          free_tokens_limit: VERIFIED_FREE_TOKENS_LIMIT,
+          updated_at: nowIso,
+        })
+        .eq('user_id', user.id)
+        .select('*')
+        .maybeSingle();
+      if (healed) {
+        wallet = healed as SupabaseWalletRow;
+      }
+    }
+  }
+
   // Enforce 12-hour reset & verified tier limit on server
   const verified = Boolean(wallet.telegram_verified || wallet.telegram_status === 'verified');
   const expectedLimit = verified ? VERIFIED_FREE_TOKENS_LIMIT : UNVERIFIED_FREE_TOKENS_LIMIT;

@@ -57,15 +57,40 @@ function isAdminPortalLocation(): boolean {
   return false;
 }
 
+const TAB_PATHS: Record<TabKey, string> = {
+  dashboard: '/dashboard',
+  models: '/models',
+  chat: '/chat',
+  topup: '/topup',
+  profile: '/profile',
+  docs: '/docs',
+  apikeys: '/apikeys',
+};
+
+function pathToTabKey(pathname: string): TabKey | null {
+  const clean = pathname.toLowerCase().replace(/\/+$/, '') || '/';
+  if (clean === '/dashboard') return 'dashboard';
+  if (clean === '/models') return 'models';
+  if (clean === '/chat') return 'chat';
+  if (clean === '/topup') return 'topup';
+  if (clean === '/profile') return 'profile';
+  if (clean === '/docs') return 'docs';
+  if (clean === '/apikeys') return 'apikeys';
+  return null;
+}
+
 function isKnownPathname(pathname: string): boolean {
+  const clean = pathname.toLowerCase().replace(/\/+$/, '') || '/';
   return (
-    pathname === '/' ||
-    pathname === '' ||
-    pathname === '/terms' ||
-    pathname === '/privacy' ||
-    pathname === '/role/admin' ||
-    pathname === '/role/admin/' ||
-    pathname === '/sso-callback' ||
+    clean === '/' ||
+    clean === '/login' ||
+    clean === '/signup' ||
+    clean === '/register' ||
+    clean === '/terms' ||
+    clean === '/privacy' ||
+    clean === '/role/admin' ||
+    clean === '/sso-callback' ||
+    pathToTabKey(clean) !== null ||
     RESET_SLUG_PATH_RE.test(pathname)
   );
 }
@@ -92,27 +117,63 @@ function readInitialResetSlug(): string | null {
 
 type AppView = 'landing' | 'auth' | 'app' | 'terms' | 'privacy';
 
-function readInitialView(isAuthenticated: boolean): { view: AppView; authMode: 'login' | 'signup' } {
+function readInitialView(isAuthenticated: boolean): {
+  view: AppView;
+  authMode: 'login' | 'signup';
+  tab: TabKey;
+} {
   try {
-    const path = window.location.pathname.toLowerCase();
-    if (isClerkEnabled && path === '/sso-callback') {
-      return { view: 'auth', authMode: 'login' };
-    }
+    const cleanPath = window.location.pathname.toLowerCase().replace(/\/+$/, '') || '/';
     const hash = window.location.hash.replace('#', '').toLowerCase();
-    if (path === '/terms' || hash === 'terms') return { view: 'terms', authMode: 'login' };
-    if (path === '/privacy' || hash === 'privacy') return { view: 'privacy', authMode: 'login' };
-    if (isAuthenticated) {
-      return { view: 'app', authMode: 'login' };
+
+    // Upgrade legacy hash URLs to standalone paths
+    if (cleanPath === '/' && (hash === 'login' || hash === 'auth')) {
+      window.history.replaceState({}, '', '/login');
+      return { view: isAuthenticated ? 'app' : 'auth', authMode: 'login', tab: 'dashboard' };
     }
-    if (hash === 'signup' || hash === 'register') return { view: 'auth', authMode: 'signup' };
-    if (hash === 'login' || hash === 'auth') return { view: 'auth', authMode: 'login' };
-    if (hash === 'dashboard' || hash === 'app') {
-      return { view: 'auth', authMode: 'login' };
+    if (cleanPath === '/' && (hash === 'signup' || hash === 'register')) {
+      window.history.replaceState({}, '', '/signup');
+      return { view: isAuthenticated ? 'app' : 'auth', authMode: 'signup', tab: 'dashboard' };
+    }
+    if (cleanPath === '/' && (hash === 'dashboard' || hash === 'app')) {
+      window.history.replaceState({}, '', isAuthenticated ? '/dashboard' : '/login');
+      return { view: isAuthenticated ? 'app' : 'auth', authMode: 'login', tab: 'dashboard' };
+    }
+
+    if (isClerkEnabled && cleanPath === '/sso-callback') {
+      return { view: 'auth', authMode: 'login', tab: 'dashboard' };
+    }
+    if (cleanPath === '/terms' || hash === 'terms') {
+      return { view: 'terms', authMode: 'login', tab: 'dashboard' };
+    }
+    if (cleanPath === '/privacy' || hash === 'privacy') {
+      return { view: 'privacy', authMode: 'login', tab: 'dashboard' };
+    }
+    if (cleanPath === '/signup' || cleanPath === '/register') {
+      if (isAuthenticated) {
+        window.history.replaceState({}, '', '/dashboard');
+        return { view: 'app', authMode: 'signup', tab: 'dashboard' };
+      }
+      return { view: 'auth', authMode: 'signup', tab: 'dashboard' };
+    }
+    if (cleanPath === '/login') {
+      if (isAuthenticated) {
+        window.history.replaceState({}, '', '/dashboard');
+        return { view: 'app', authMode: 'login', tab: 'dashboard' };
+      }
+      return { view: 'auth', authMode: 'login', tab: 'dashboard' };
+    }
+    const matchedTab = pathToTabKey(cleanPath);
+    if (matchedTab) {
+      if (!isAuthenticated) {
+        return { view: 'auth', authMode: 'login', tab: matchedTab };
+      }
+      return { view: 'app', authMode: 'login', tab: matchedTab };
     }
   } catch {
-    // Fallback to landing / dashboard
+    // Fallback to landing
   }
-  return { view: isAuthenticated ? 'app' : 'landing', authMode: 'login' };
+  return { view: 'landing', authMode: 'login', tab: 'dashboard' };
 }
 
 export default function App() {
@@ -120,7 +181,7 @@ export default function App() {
   const [initialRoute] = useState(() => readInitialView(Boolean(loadState().authenticated)));
   const [appView, setAppView] = useState<AppView>(initialRoute.view);
   const [authMode, setAuthMode] = useState<'login' | 'signup'>(initialRoute.authMode);
-  const [activeTab, setActiveTab] = useState<TabKey>('dashboard');
+  const [activeTab, setActiveTab] = useState<TabKey>(initialRoute.tab);
   const [modelsFilter, setModelsFilter] = useState<ModelsTierFilter>('all');
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(false);
   const [pageDir, setPageDir] = useState<'left' | 'right' | 'up'>('up');
@@ -188,11 +249,17 @@ export default function App() {
             },
           };
         });
-        const path = window.location.pathname.toLowerCase();
-        const hash = window.location.hash.replace('#', '').toLowerCase();
-        if (path !== '/terms' && path !== '/privacy' && hash !== 'terms' && hash !== 'privacy') {
+        const cleanPath = window.location.pathname.toLowerCase().replace(/\/+$/, '') || '/';
+        if (cleanPath === '/login' || cleanPath === '/signup' || cleanPath === '/register') {
+          window.history.replaceState({}, '', '/dashboard');
           setAppView('app');
           setActiveTab('dashboard');
+        } else {
+          const matchedTab = pathToTabKey(cleanPath);
+          if (matchedTab) {
+            setAppView('app');
+            setActiveTab(matchedTab);
+          }
         }
       })
       .catch(() => {});
@@ -294,10 +361,41 @@ export default function App() {
       } else {
         setResetFlow(null);
         setNotFoundPath(isKnownPathname(currentPath) ? null : currentPath);
-        if (lowerPath === '/terms') setAppView('terms');
-        else if (lowerPath === '/privacy') setAppView('privacy');
-        else if (state.authenticated) setAppView('app');
-        else setAppView('landing');
+        const cleanLower = lowerPath.replace(/\/+$/, '') || '/';
+        if (cleanLower === '/terms') {
+          setAppView('terms');
+        } else if (cleanLower === '/privacy') {
+          setAppView('privacy');
+        } else if (cleanLower === '/signup' || cleanLower === '/register') {
+          if (state.authenticated) {
+            setAppView('app');
+            setActiveTab('dashboard');
+          } else {
+            setAuthMode('signup');
+            setAppView('auth');
+          }
+        } else if (cleanLower === '/login') {
+          if (state.authenticated) {
+            setAppView('app');
+            setActiveTab('dashboard');
+          } else {
+            setAuthMode('login');
+            setAppView('auth');
+          }
+        } else {
+          const matchedTab = pathToTabKey(cleanLower);
+          if (matchedTab) {
+            if (state.authenticated) {
+              setAppView('app');
+              setActiveTab(matchedTab);
+            } else {
+              setAuthMode('login');
+              setAppView('auth');
+            }
+          } else {
+            setAppView('landing');
+          }
+        }
       }
     };
 
@@ -310,22 +408,17 @@ export default function App() {
 
   useEffect(() => {
     const onHashChange = () => {
-      const path = window.location.pathname.toLowerCase();
       const hash = window.location.hash.replace('#', '').toLowerCase();
-      if (path === '/terms' || hash === 'terms') setAppView('terms');
-      else if (path === '/privacy' || hash === 'privacy') setAppView('privacy');
-      else if (state.authenticated) {
-        setAppView('app');
+      if (hash === 'terms') {
+        navigateView('terms');
+      } else if (hash === 'privacy') {
+        navigateView('privacy');
       } else if (hash === 'signup' || hash === 'register') {
-        setAuthMode('signup');
-        setAppView('auth');
+        navigateView(state.authenticated ? 'app' : 'auth', state.authenticated ? 'dashboard' : undefined, 'signup');
       } else if (hash === 'login' || hash === 'auth') {
-        setAuthMode('login');
-        setAppView('auth');
+        navigateView(state.authenticated ? 'app' : 'auth', state.authenticated ? 'dashboard' : undefined, 'login');
       } else if (hash === 'dashboard' || hash === 'app') {
-        setAppView('auth');
-      } else {
-        setAppView('landing');
+        navigateView(state.authenticated ? 'app' : 'auth', 'dashboard', 'login');
       }
     };
     window.addEventListener('hashchange', onHashChange);
@@ -334,14 +427,19 @@ export default function App() {
 
   function navigateView(next: AppView, targetTab?: TabKey, nextAuthMode?: 'login' | 'signup') {
     const resolvedNext: AppView =
-      next === 'auth' && state.authenticated ? 'app' : next;
+      next === 'auth' && state.authenticated
+        ? 'app'
+        : next === 'app' && !state.authenticated
+        ? 'auth'
+        : next;
     if (nextAuthMode && resolvedNext === 'auth') {
       setAuthMode(nextAuthMode);
     }
+    const nextTab = targetTab ?? (resolvedNext === 'app' ? 'dashboard' : activeTab);
     if (targetTab || (next === 'auth' && resolvedNext === 'app')) {
       setResetFlow(null);
       if (targetTab === 'topup') setTopupInitialTab('add');
-      setActiveTab(targetTab ?? 'dashboard');
+      setActiveTab(nextTab);
     }
     setAppView(resolvedNext);
     try {
@@ -352,24 +450,39 @@ export default function App() {
           ? '/privacy'
           : resolvedNext === 'auth'
           ? (nextAuthMode || authMode) === 'signup'
-            ? '/#signup'
-            : '/#login'
+            ? '/signup'
+            : '/login'
           : resolvedNext === 'app'
-          ? '/#dashboard'
+          ? TAB_PATHS[nextTab] || '/dashboard'
           : '/';
-      window.history.pushState(null, '', targetUrl);
+      if (window.location.pathname !== targetUrl || window.location.hash) {
+        window.history.pushState(null, '', targetUrl);
+      }
     } catch {
       // Ignore history restriction
     }
     window.scrollTo({ top: 0, behavior: 'auto' });
   }
 
-  function applyWalletSnapshot(prev: CerraState, wallet: Partial<WalletSnapshot>): CerraState {
+  function applyWalletSnapshot(
+    prev: CerraState,
+    wallet: Partial<WalletSnapshot> & { email?: string; degraded?: boolean }
+  ): CerraState {
+    // Never overwrite a verified account's status with a degraded/transient DB fallback or mismatched guest wallet
+    const emailMatches =
+      !wallet.email ||
+      !prev.profile.email ||
+      wallet.email.trim().toLowerCase() === prev.profile.email.trim().toLowerCase();
+    const keepVerifiedOnFallback =
+      Boolean(prev.telegramVerified) &&
+      (Boolean(wallet.degraded) || !emailMatches || (prev.authenticated && !wallet.email));
+
     const nextBalance = typeof wallet.balance === 'number' ? wallet.balance : prev.balance;
-    const nextVerified =
-      typeof wallet.telegramVerified === 'boolean'
-        ? wallet.telegramVerified
-        : Boolean(prev.telegramVerified);
+    const nextVerified = keepVerifiedOnFallback
+      ? true
+      : typeof wallet.telegramVerified === 'boolean'
+      ? wallet.telegramVerified
+      : Boolean(prev.telegramVerified);
     const nextStatus =
       nextVerified
         ? 'verified'
@@ -380,7 +493,9 @@ export default function App() {
         : prev.telegramStatus || 'unverified';
     const nextFreeLimit =
       typeof wallet.freeTokensLimit === 'number' && wallet.freeTokensLimit > 0
-        ? wallet.freeTokensLimit
+        ? nextVerified
+          ? Math.max(wallet.freeTokensLimit, 1_000_000)
+          : wallet.freeTokensLimit
         : nextVerified
         ? 1_000_000
         : prev.freeTokensLimit || 500_000;
@@ -415,7 +530,9 @@ export default function App() {
           ? wallet.bonusTokensLimit
           : prev.bonusTokensLimit ?? 20_000_000,
       bonusTokensClaimed:
-        typeof wallet.bonusTokensClaimed === 'boolean'
+        keepVerifiedOnFallback
+          ? true
+          : typeof wallet.bonusTokensClaimed === 'boolean'
           ? wallet.bonusTokensClaimed
           : prev.bonusTokensClaimed,
       telegramVerified: nextVerified,
@@ -433,17 +550,25 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
-    fetch('/api/wallet', { credentials: 'include' })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((wallet: WalletSnapshot | null) => {
-        if (!active || !wallet || typeof wallet.balance !== 'number') return;
-        setState((prev) => applyWalletSnapshot(prev, wallet));
-      })
-      .catch(() => {
-        // Keep local snapshot if offline
-      });
+    const syncWallet = () => {
+      fetch('/api/wallet', { credentials: 'include', cache: 'no-store' })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((wallet: (WalletSnapshot & { email?: string; degraded?: boolean }) | null) => {
+          if (!active || !wallet || typeof wallet.balance !== 'number') return;
+          setState((prev) => applyWalletSnapshot(prev, wallet));
+        })
+        .catch(() => {
+          // Keep local snapshot if offline
+        });
+    };
+    syncWallet();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') syncWallet();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
       active = false;
+      document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [state.authenticated, state.profile.email]);
 
@@ -468,6 +593,17 @@ export default function App() {
     };
   }, [state.telegramVerified, state.telegramStatus]);
 
+  function syncTabPath(tab: TabKey) {
+    try {
+      const target = TAB_PATHS[tab] || '/dashboard';
+      if (window.location.pathname !== target || window.location.hash) {
+        window.history.pushState(null, '', target);
+      }
+    } catch {
+      // Ignore history restriction
+    }
+  }
+
   function handleTabChange(tab: TabKey) {
     if (tab === 'topup') setTopupInitialTab('summary');
     const prevIdx = TAB_ORDER.indexOf(activeTab);
@@ -476,6 +612,7 @@ export default function App() {
     else if (nextIdx < prevIdx) setPageDir('left');
     else setPageDir('up');
     setActiveTab(tab);
+    syncTabPath(tab);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
@@ -484,6 +621,7 @@ export default function App() {
     setTopupInitialTab('add');
     setPageDir('right');
     setActiveTab('topup');
+    syncTabPath('topup');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
@@ -495,6 +633,7 @@ export default function App() {
       const nextIdx = TAB_ORDER.indexOf('models');
       setPageDir(nextIdx >= prevIdx ? 'right' : 'left');
       setActiveTab('models');
+      syncTabPath('models');
     }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
@@ -503,6 +642,7 @@ export default function App() {
     setResetFlow(null);
     setPageDir('up');
     setActiveTab('apikeys');
+    syncTabPath('apikeys');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
@@ -545,7 +685,8 @@ export default function App() {
     }));
   }
 
-  function handleAuthSuccess(payload: AuthSuccessPayload) {
+  function handleAuthSuccess(payload: AuthSuccessPayload, opts?: { redirect?: boolean }) {
+    const shouldRedirect = opts?.redirect !== false;
     const cleanEmail = payload.email.trim().toLowerCase();
     const derived = deriveProfileFromEmail(cleanEmail);
     const nowIso = new Date().toISOString();
@@ -574,7 +715,25 @@ export default function App() {
         ...prev.loginActivities,
       ].slice(0, 12),
     }));
-    navigateView('app', 'dashboard');
+    // Immediately pull authoritative server wallet & Telegram verification status
+    fetch('/api/wallet', { credentials: 'include', cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((wallet: (WalletSnapshot & { email?: string; degraded?: boolean }) | null) => {
+        if (wallet && typeof wallet.balance === 'number') {
+          setState((prev) => applyWalletSnapshot(prev, wallet));
+        }
+      })
+      .catch(() => {});
+    if (shouldRedirect) {
+      setAppView('app');
+      setActiveTab('dashboard');
+      try {
+        window.history.pushState(null, '', '/dashboard');
+      } catch {
+        // Ignore history restriction
+      }
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    }
   }
 
   function handleLogout() {
@@ -590,7 +749,7 @@ export default function App() {
     setAppView('auth');
     setAuthMode('login');
     try {
-      window.history.pushState(null, '', '#login');
+      window.history.pushState(null, '', '/login');
     } catch {
       // Ignore history restriction
     }
@@ -725,12 +884,13 @@ export default function App() {
     setFocusModel(model.id);
     setPageDir('up');
     setActiveTab('chat');
+    syncTabPath('chat');
   }
 
   function closeResetPage() {
     setResetFlow(null);
     try {
-      window.history.replaceState({}, '', state.authenticated ? '/#dashboard' : '/#login');
+      window.history.replaceState({}, '', state.authenticated ? '/dashboard' : '/login');
     } catch {
       // Ignore history restriction
     }
@@ -784,7 +944,7 @@ export default function App() {
             window.history.replaceState(
               {},
               '',
-              state.authenticated ? '/#dashboard' : '/'
+              state.authenticated ? '/dashboard' : '/'
             );
           } catch {
             // Ignore history restriction
@@ -813,14 +973,14 @@ export default function App() {
     );
   }
 
-  // Initial Landing Page (clean, concise, zero provider names)
+  // Initial Landing Page (dedicated URL: /)
   if (!resetFlow && appView === 'landing') {
     return (
       <>
         {isClerkEnabled && (
           <ClerkAutoSessionSync
             disabled={Boolean(state.authenticated) || Boolean(state.loggedOut) || clerkSignOutPending}
-            onSessionRestored={handleAuthSuccess}
+            onSessionRestored={(payload) => handleAuthSuccess(payload, { redirect: false })}
           />
         )}
         <LandingPage
@@ -893,6 +1053,7 @@ export default function App() {
         onBack={() => {
           setPageDir('left');
           setActiveTab('profile');
+          syncTabPath('profile');
           window.scrollTo({ top: 0, behavior: 'smooth' });
         }}
       />

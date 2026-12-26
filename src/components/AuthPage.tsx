@@ -558,7 +558,7 @@ function ClerkAuthFlow({
     try {
       const { error: ssoErr } = await signIn.sso({
         strategy: 'oauth_google',
-        redirectUrl: `${window.location.origin}/#dashboard`,
+        redirectUrl: `${window.location.origin}/dashboard`,
         redirectCallbackUrl: `${window.location.origin}/sso-callback`,
       });
       if (ssoErr) {
@@ -689,7 +689,7 @@ function ClerkAuthFlow({
         <HandleSSOCallback
           navigateToApp={() => {
             try {
-              window.history.replaceState({}, '', '/#dashboard');
+              window.history.replaceState({}, '', '/dashboard');
             } catch {
               // Ignore history errors
             }
@@ -697,7 +697,7 @@ function ClerkAuthFlow({
           }}
           navigateToSignIn={() => {
             try {
-              window.history.replaceState({}, '', '/#login');
+              window.history.replaceState({}, '', '/login');
             } catch {
               // Ignore history errors
             }
@@ -706,7 +706,7 @@ function ClerkAuthFlow({
           }}
           navigateToSignUp={() => {
             try {
-              window.history.replaceState({}, '', '/#signup');
+              window.history.replaceState({}, '', '/signup');
             } catch {
               // Ignore history errors
             }
@@ -724,7 +724,13 @@ function ClerkAuthFlow({
       onToggleMode={() => {
         setError('');
         setVerificationPending(false);
-        setMode((m) => (m === 'signup' ? 'login' : 'signup'));
+        const nextMode = mode === 'signup' ? 'login' : 'signup';
+        setMode(nextMode);
+        try {
+          window.history.replaceState({}, '', nextMode === 'signup' ? '/signup' : '/login');
+        } catch {
+          // Ignore history restriction
+        }
       }}
       onOpenLegal={onOpenLegal}
       name={name}
@@ -883,7 +889,13 @@ function ServerAuthFlow({
       onToggleMode={() => {
         setError('');
         setNotice('');
-        setMode((m) => (m === 'signup' ? 'login' : 'signup'));
+        const nextMode = mode === 'signup' ? 'login' : 'signup';
+        setMode(nextMode);
+        try {
+          window.history.replaceState({}, '', nextMode === 'signup' ? '/signup' : '/login');
+        } catch {
+          // Ignore history restriction
+        }
       }}
       onOpenLegal={onOpenLegal}
       name={name}

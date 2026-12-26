@@ -373,6 +373,17 @@ export function CerraAIView({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const activeRafsRef = useRef<Map<string, number>>(new Map());
   const activeControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const [keyboardOpen, setKeyboardOpen] = useState<boolean>(false);
+  const [viewportFrame, setViewportFrame] = useState<{
+    top: number;
+    height: number;
+  } | null>(null);
+  const baseViewportHeightRef = useRef<number>(
+    typeof window !== 'undefined' ? window.innerHeight : 0
+  );
+  const lastViewportWidthRef = useRef<number>(
+    typeof window !== 'undefined' ? window.innerWidth : 0
+  );
   const conversationsRef = useRef<ChatConversation[]>(conversations);
   conversationsRef.current = conversations;
 
@@ -569,7 +580,84 @@ export function CerraAIView({
     if (!el) return;
     el.style.height = 'auto';
     el.style.height = `${Math.max(48, Math.min(el.scrollHeight, 168))}px`;
+    if (isNearBottomRef.current) {
+      const scroller = scrollContainerRef.current;
+      if (scroller) {
+        scroller.scrollTop = scroller.scrollHeight;
+        lastScrollTopRef.current = scroller.scrollTop;
+      }
+    }
   }, [input]);
+
+  // Keep workspace and floating textarea lifted cleanly above the mobile soft keyboard
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const vv = window.visualViewport;
+    let scrollTimer: number | null = null;
+
+    const syncViewport = () => {
+      const winH = window.innerHeight;
+      const winW = window.innerWidth;
+      const vvH = vv ? vv.height : winH;
+      const vvTop = vv ? vv.offsetTop : 0;
+
+      // Reset baseline height when viewport width changes significantly (e.g., rotation)
+      if (Math.abs(winW - lastViewportWidthRef.current) > 40) {
+        lastViewportWidthRef.current = winW;
+        baseViewportHeightRef.current = Math.max(winH, vvH);
+      } else if (Math.max(winH, vvH) > baseViewportHeightRef.current) {
+        baseViewportHeightRef.current = Math.max(winH, vvH);
+      }
+
+      const overlayGap = winH - vvH;
+      const dropFromBase = baseViewportHeightRef.current - vvH;
+      const focusedInComposer =
+        document.activeElement === textareaRef.current;
+      const isOpen =
+        overlayGap > 60 || (focusedInComposer && dropFromBase > 100) || dropFromBase > 140;
+
+      setKeyboardOpen(isOpen);
+
+      // When the browser overlays the soft keyboard without shrinking window.innerHeight
+      // (iOS Safari, older WebViews), pin the chat container directly to the visual viewport.
+      if (vv && (overlayGap > 60 || Math.abs(vvTop) > 1)) {
+        setViewportFrame({
+          top: Math.max(0, Math.round(vvTop)),
+          height: Math.max(240, Math.round(vvH)),
+        });
+      } else {
+        setViewportFrame(null);
+      }
+
+      if (isOpen && focusedInComposer && isNearBottomRef.current) {
+        if (window.scrollY !== 0) {
+          window.scrollTo(0, 0);
+        }
+        if (scrollTimer !== null) window.clearTimeout(scrollTimer);
+        scrollTimer = window.setTimeout(() => {
+          const scroller = scrollContainerRef.current;
+          if (scroller && isNearBottomRef.current) {
+            scroller.scrollTop = scroller.scrollHeight;
+            lastScrollTopRef.current = scroller.scrollTop;
+          }
+        }, 60);
+      }
+    };
+
+    syncViewport();
+    vv?.addEventListener('resize', syncViewport);
+    vv?.addEventListener('scroll', syncViewport);
+    window.addEventListener('resize', syncViewport);
+    window.addEventListener('orientationchange', syncViewport);
+
+    return () => {
+      if (scrollTimer !== null) window.clearTimeout(scrollTimer);
+      vv?.removeEventListener('resize', syncViewport);
+      vv?.removeEventListener('scroll', syncViewport);
+      window.removeEventListener('resize', syncViewport);
+      window.removeEventListener('orientationchange', syncViewport);
+    };
+  }, []);
 
   // Switch model pool dynamically based on active + tool mode
   const activeModelPool = useMemo<CerraModel[]>(() => {
@@ -1425,7 +1513,18 @@ export function CerraAIView({
   }
 
   return (
-    <div className="animate-cerra-fullscreen fixed inset-0 z-50 flex h-dvh w-screen overflow-hidden bg-[#F7F7FF] text-[#0D1F18]">
+    <div
+      className="animate-cerra-fullscreen fixed inset-0 z-50 flex h-dvh w-screen overflow-hidden bg-[#F7F7FF] text-[#0D1F18]"
+      style={
+        viewportFrame
+          ? {
+              top: `${viewportFrame.top}px`,
+              height: `${viewportFrame.height}px`,
+              bottom: 'auto',
+            }
+          : undefined
+      }
+    >
       {/* Mobile Sidebar Backdrop */}
       {sidebarOpen && (
         <div
@@ -1681,7 +1780,9 @@ export function CerraAIView({
         <div
           ref={scrollContainerRef}
           onScroll={handleScroll}
-          className="flex-1 overflow-y-auto px-4 pt-6 pb-48 sm:px-8 sm:pb-52"
+          className={`flex-1 overflow-y-auto overscroll-contain px-4 pt-6 sm:px-8 ${
+            keyboardOpen ? 'pb-40 sm:pb-44' : 'pb-48 sm:pb-52'
+          }`}
         >
           <div className="mx-auto flex min-h-full w-full min-w-0 max-w-3xl flex-col">
             {messages.length === 0 ? (
@@ -2023,8 +2124,12 @@ export function CerraAIView({
 
         {/* Floating Composer with FULLY Transparent Backdrop */}
         <div
-          className="pointer-events-none absolute inset-x-0 bottom-0 z-20 bg-transparent px-3 pt-2 sm:px-6"
-          style={{ paddingBottom: 'max(0.875rem, env(safe-area-inset-bottom, 0px))' }}
+          className="pointer-events-none absolute inset-x-0 bottom-0 z-20 bg-transparent px-3 pt-2 transition-[padding] duration-150 sm:px-6"
+          style={{
+            paddingBottom: keyboardOpen
+              ? '0.625rem'
+              : 'max(1rem, env(safe-area-inset-bottom, 0px))',
+          }}
         >
           <div className="pointer-events-auto mx-auto max-w-3xl">
             {showScrollDown && messages.length > 0 && (
@@ -2128,7 +2233,7 @@ export function CerraAIView({
                 e.preventDefault();
                 void sendPrompt();
               }}
-              className="relative rounded-3xl border border-[#D4D9D6]/90 bg-white/95 shadow-[0_14px_38px_-10px_rgba(6,71,52,0.22)] backdrop-blur-xl transition-all duration-150 focus-within:border-[#064734] focus-within:bg-white focus-within:shadow-[0_18px_42px_-10px_rgba(6,71,52,0.28)]"
+              className="relative rounded-3xl border border-[#D4D9D6]/85 bg-white/92 shadow-[0_18px_46px_-12px_rgba(6,71,52,0.26),0_4px_14px_-4px_rgba(13,31,24,0.08)] ring-1 ring-[#064734]/[0.05] backdrop-blur-xl transition-all duration-200 focus-within:-translate-y-0.5 focus-within:border-[#064734]/80 focus-within:bg-white focus-within:shadow-[0_22px_52px_-12px_rgba(6,71,52,0.32),0_6px_18px_-4px_rgba(13,31,24,0.10)]"
             >
               <textarea
                 ref={textareaRef}
@@ -2136,6 +2241,13 @@ export function CerraAIView({
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 onPaste={handleTextareaPaste}
+                onFocus={() => {
+                  window.setTimeout(() => {
+                    if (isNearBottomRef.current) {
+                      scrollToBottom(true);
+                    }
+                  }, 180);
+                }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault();
@@ -2151,7 +2263,7 @@ export function CerraAIView({
                     ? 'Ask or attach anything...'
                     : 'Tanya atau kirim apa saja...'
                 }
-                className="block max-h-[168px] min-h-[48px] w-full resize-none bg-transparent px-4 pt-3 pb-1 text-[15px] leading-relaxed text-[#0D1F18] placeholder:text-[#52605A]/70 focus:outline-none sm:px-5"
+                className="block max-h-[168px] min-h-[48px] w-full resize-none bg-transparent px-4 pt-3 pb-1 text-base leading-relaxed text-[#0D1F18] placeholder:text-[#52605A]/70 focus:outline-none sm:px-5 sm:text-[15px]"
               />
 
               {/* Bottom Toolbar: + Menu, Model Selector, Deep Research Icon-Only (when active), Send */}

@@ -712,22 +712,49 @@ function getSessionEmailFromReq(req: express.Request): string | null {
 async function resolveWalletContext(
   req: express.Request,
   fallbackEmail?: string | null
-): Promise<ResolvedWalletContext> {
+): Promise<ResolvedWalletContext & { degraded?: boolean }> {
   const email = getSessionEmailFromReq(req) || (fallbackEmail ? fallbackEmail.trim().toLowerCase() : null);
 
   if (email && isSupabaseConfigured()) {
     try {
       const bundle = await getOrCreateSupabaseWalletByEmail(email);
       if (bundle) {
+        const mapped = supabaseRowToWalletState(bundle.wallet, bundle.deposits);
+        // Mirror verified Telegram state locally so transient DB hiccups never hide verified status
+        if (mapped.telegramVerified) {
+          const prevLocal = walletsByEmailStore[email] || createDefaultWalletState();
+          if (!prevLocal.telegramVerified || prevLocal.telegramStatus !== 'verified') {
+            walletsByEmailStore[email] = {
+              ...prevLocal,
+              telegramVerified: true,
+              telegramStatus: 'verified',
+              telegramUserId: mapped.telegramUserId || prevLocal.telegramUserId,
+              telegramUsername: mapped.telegramUsername || prevLocal.telegramUsername,
+              telegramVerifiedAt: mapped.telegramVerifiedAt || prevLocal.telegramVerifiedAt,
+              bonusTokensClaimed: true,
+              freeTokensLimit: VERIFIED_FREE_TOKENS_LIMIT,
+            };
+            try {
+              saveWalletsByEmail(walletsByEmailStore);
+            } catch {
+              // Non-fatal
+            }
+          }
+        }
         return {
           storage: 'supabase',
           email,
           supabaseUserId: bundle.user.id,
-          wallet: supabaseRowToWalletState(bundle.wallet, bundle.deposits),
+          wallet: mapped,
         };
       }
     } catch {
-      // Fall back to local user wallet if DB temporarily unavailable
+      // Mark degraded when falling back after a temporary DB failure
+      const existingFallback = walletsByEmailStore[email];
+      const fallbackWallet = existingFallback
+        ? normalizeWalletState(existingFallback).wallet
+        : createDefaultWalletState();
+      return { storage: 'local-user', email, wallet: fallbackWallet, degraded: true };
     }
   }
 
@@ -2953,9 +2980,15 @@ app.post('/api/auth/request-reset', async (req, res) => {
 });
 
 app.get('/api/wallet', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   await resolveTelegramBotUsername().catch(() => '');
   const ctx = await resolveWalletContext(req);
-  res.json(toPublicWallet(ctx.wallet));
+  res.json({
+    ...toPublicWallet(ctx.wallet),
+    email: ctx.email || undefined,
+    storage: ctx.storage,
+    degraded: Boolean(ctx.degraded),
+  });
 });
 
 // Telegram Bot Verification Endpoints (Server-Authoritative, Single-Claim)
@@ -3096,6 +3129,28 @@ async function processTelegramUpdate(update: TelegramUpdatePayload): Promise<voi
         return;
       }
       if (outcome.status === 'verified') {
+        const verifiedEmail = outcome.email?.trim().toLowerCase();
+        if (verifiedEmail) {
+          const prevLocal = walletsByEmailStore[verifiedEmail] || createDefaultWalletState();
+          walletsByEmailStore[verifiedEmail] = {
+            ...prevLocal,
+            telegramVerified: true,
+            telegramStatus: 'verified',
+            telegramUserId,
+            telegramUsername,
+            telegramVerifiedAt: new Date().toISOString(),
+            bonusTokensRemaining: TELEGRAM_BONUS_TOKENS,
+            bonusTokensClaimed: true,
+            freeTokensLimit: VERIFIED_FREE_TOKENS_LIMIT,
+            freeTokensRemaining: VERIFIED_FREE_TOKENS_LIMIT,
+            freeTokensResetAt: new Date(Date.now() + FREE_TOKEN_RESET_INTERVAL_MS).toISOString(),
+          };
+          try {
+            saveWalletsByEmail(walletsByEmailStore);
+          } catch {
+            // Non-fatal
+          }
+        }
         await sendTelegramBotMessage(
           chatId,
           'Selamat Kamu Mendapatkan 20.000.000 Token\nCek Akun Mu Sekarang🥳'
@@ -3132,6 +3187,7 @@ async function processTelegramUpdate(update: TelegramUpdatePayload): Promise<voi
 }
 
 app.get('/api/telegram/status', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   const botUsername = await resolveTelegramBotUsername();
   const ctx = await resolveWalletContext(req);
   const w = toPublicWallet(ctx.wallet, botUsername);
@@ -3142,6 +3198,8 @@ app.get('/api/telegram/status', async (req, res) => {
     botUrl: w.telegramBotUrl || (botUsername ? buildTelegramBotUrl(botUsername) : null),
     telegramVerified: w.telegramVerified,
     telegramStatus: w.telegramStatus,
+    email: ctx.email || undefined,
+    degraded: Boolean(ctx.degraded),
     wallet: w,
   });
 });
@@ -8895,13 +8953,22 @@ async function startServer() {
     if (fs.existsSync(distPath)) {
       app.use(express.static(distPath));
       app.get('*', (req, res) => {
-        const reqPath = req.path || '/';
+        const reqPath = (req.path || '/').toLowerCase().replace(/\/+$/, '') || '/';
         const isValidRoute =
           reqPath === '/' ||
+          reqPath === '/login' ||
+          reqPath === '/signup' ||
+          reqPath === '/register' ||
+          reqPath === '/dashboard' ||
+          reqPath === '/models' ||
+          reqPath === '/chat' ||
+          reqPath === '/topup' ||
+          reqPath === '/profile' ||
+          reqPath === '/docs' ||
+          reqPath === '/apikeys' ||
           reqPath === '/terms' ||
           reqPath === '/privacy' ||
           reqPath === '/role/admin' ||
-          reqPath === '/role/admin/' ||
           reqPath === '/sso-callback' ||
           RESET_SLUG_RE.test(reqPath.replace(/^\/|\/$/g, ''));
         res.status(isValidRoute ? 200 : 404).sendFile(path.join(distPath, 'index.html'));
