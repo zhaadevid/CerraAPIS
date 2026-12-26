@@ -10,6 +10,7 @@ import {
   useUser,
 } from '@clerk/react';
 import authCloudscape from '../assets/images/cerra_auth_cloudscape_1798232687850.jpg';
+import { ScreenSkeleton } from './ScreenSkeleton';
 
 const CLERK_PUBLISHABLE_KEY =
   typeof import.meta.env.VITE_CLERK_PUBLISHABLE_KEY === 'string'
@@ -672,9 +673,13 @@ function ClerkAuthFlow({
 
   // Complete session handoff automatically after Google SSO redirect or existing Clerk sign-in
   useEffect(() => {
+    if (signingOut) {
+      syncedUserRef.current = null;
+      return;
+    }
     const activeUser = user || clerk.user;
     const signedInReady = Boolean(isSignedIn || (ssoCompletedInClerk && clerk.session));
-    if (signingOut || !isLoaded || !signedInReady || !activeUser) return;
+    if (!isLoaded || !signedInReady || !activeUser) return;
 
     const primaryEmail = activeUser.primaryEmailAddress?.emailAddress?.trim().toLowerCase();
     if (!primaryEmail || syncedUserRef.current === activeUser.id) return;
@@ -722,35 +727,17 @@ function ClerkAuthFlow({
       // Ignore cookie restrictions
     }
 
-    const activeUser = user || clerk.user;
-    if (isSignedIn && activeUser) {
-      const primaryEmail = activeUser.primaryEmailAddress?.emailAddress?.trim().toLowerCase();
-      if (primaryEmail) {
-        setLoading(true);
-        const fullName =
-          activeUser.fullName?.trim() ||
-          [activeUser.firstName, activeUser.lastName].filter(Boolean).join(' ').trim() ||
-          undefined;
-        const result = await syncWithBackend(primaryEmail, fullName);
-        setLoading(false);
-        if (result.ok) {
-          onSuccessRef.current({
-            email: primaryEmail,
-            name: fullName,
-            avatarUrl: activeUser.imageUrl || undefined,
-          });
-          return;
-        }
-        setError(result.error || 'Gagal menyinkronkan sesi dengan server.');
-        return;
-      }
-    }
-
     if (!signIn) return;
     setLoading(true);
+    syncedUserRef.current = null;
     try {
+      // Always terminate any lingering Clerk session before starting fresh Google OAuth so it never auto-re-enters the logged-out account
+      if (isSignedIn || clerk.session || clerk.user || signingOut) {
+        await clerk.signOut().catch(() => {});
+      }
       const { error: ssoErr } = await signIn.sso({
         strategy: 'oauth_google',
+        oidcPrompt: 'select_account',
         redirectUrl: `${window.location.origin}/dashboard`,
         redirectCallbackUrl: `${window.location.origin}/sso-callback`,
       });
@@ -888,11 +875,8 @@ function ClerkAuthFlow({
 
   if (isSsoCallback) {
     return (
-      <div className="flex min-h-screen flex-col items-center justify-center bg-[#F7F7FF] px-6 text-center text-[#0D1F18]">
-        <div className="h-8 w-8 animate-spin rounded-full border-2 border-[#064734]/20 border-t-[#064734]" />
-        <p className="mt-4 text-sm font-medium text-[#0D1F18]">
-          Menyelesaikan login Google &amp; masuk ke Dashboard...
-        </p>
+      <>
+        <ScreenSkeleton label="Menyelesaikan login Google & masuk ke Dashboard..." />
         <HandleSSOCallback
           navigateToApp={() => {
             try {
@@ -941,7 +925,7 @@ function ClerkAuthFlow({
             setMode('signup');
           }}
         />
-      </div>
+      </>
     );
   }
 

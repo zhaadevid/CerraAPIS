@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { createPortal } from 'react-dom';
+import { ScreenSkeleton } from './ScreenSkeleton';
 import {
   Activity,
   AlertCircle,
@@ -461,7 +462,11 @@ function ClerkAdminAuthGate({
     setError('');
     if (!signIn) return;
     setLoading(true);
+    syncedIdRef.current = null;
     try {
+      if (isSignedIn || user) {
+        await signOut().catch(() => {});
+      }
       const securePart =
         typeof window !== 'undefined' && window.location.protocol === 'https:'
           ? '; SameSite=None; Secure'
@@ -470,6 +475,7 @@ function ClerkAdminAuthGate({
       const targetRedirect = `${window.location.origin}/role/admin`;
       const { error: ssoErr } = await signIn.sso({
         strategy: 'oauth_google',
+        oidcPrompt: 'select_account',
         redirectUrl: targetRedirect,
         redirectCallbackUrl: `${window.location.origin}/sso-callback`,
       });
@@ -497,9 +503,8 @@ function ClerkAdminAuthGate({
   if (isSsoCallback) {
     const dest = '/role/admin';
     return (
-      <div className="flex min-h-screen flex-col items-center justify-center bg-[#F7F7FF] px-6 text-center text-[#0D1F18]">
-        <div className="h-8 w-8 animate-spin rounded-full border-2 border-[#064734]/20 border-t-[#064734]" />
-        <p className="mt-4 text-sm font-medium">Memverifikasi akun Google Admin...</p>
+      <>
+        <ScreenSkeleton label="Memverifikasi akun Google Admin..." />
         <HandleSSOCallback
           navigateToApp={() => {
             window.history.replaceState({}, '', dest);
@@ -514,7 +519,7 @@ function ClerkAdminAuthGate({
             setIsSsoCallback(false);
           }}
         />
-      </div>
+      </>
     );
   }
 
@@ -1308,11 +1313,7 @@ export function AdminDashboardView() {
   const activeNav = SIDEBAR_ITEMS.find((i) => i.key === section) ?? SIDEBAR_ITEMS[0];
 
   if (authChecking) {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-[#F7F7FF] text-[#064734]">
-        <div className="h-8 w-8 animate-spin rounded-full border-2 border-[#064734]/20 border-t-[#064734]" />
-      </div>
-    );
+    return <ScreenSkeleton />;
   }
 
   if (signingOutClerk) {

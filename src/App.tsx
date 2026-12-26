@@ -20,6 +20,7 @@ import {
   syncDailySpendWindow,
 } from './lib/store';
 import { SidebarNav } from './components/SidebarNav';
+import { ScreenSkeleton } from './components/ScreenSkeleton';
 import { DashboardView } from './components/DashboardView';
 import { LandingPage } from './components/LandingPage';
 import {
@@ -1357,11 +1358,7 @@ export default function App() {
       ? 'animate-cerra-left'
       : 'animate-cerra-up';
 
-  const routeFallback = (
-    <div className="flex min-h-screen items-center justify-center bg-[#F7F7FF]">
-      <div className="h-7 w-7 animate-spin rounded-full border-2 border-[#064734]/20 border-t-[#064734]" />
-    </div>
-  );
+  const routeFallback = <ScreenSkeleton />;
 
   const shouldMountAutoSync =
     isClerkEnabled &&
@@ -1372,28 +1369,25 @@ export default function App() {
     !serverSessionValid &&
     !clerkSignOutPending;
 
-  const clerkSessionBridge = shouldMountAutoSync ? (
-    <>
+  const clerkSignOutBridge =
+    isClerkEnabled && clerkSignOutPending ? (
       <ClerkSignOutListener
         pending={clerkSignOutPending}
         onHandled={() => setClerkSignOutPending(false)}
       />
-      <ClerkAutoSessionSync
-        disabled={false}
-        onSessionRestored={(payload) =>
-          handleAuthSuccess(payload, { redirect: false })
+    ) : null;
+
+  const clerkSessionBridge = shouldMountAutoSync ? (
+    <ClerkAutoSessionSync
+      disabled={false}
+      onSessionRestored={(payload) =>
+        handleAuthSuccess(payload, { redirect: false })
+      }
+      onNotSignedIn={() => {
+        if (stateAuthenticatedRef.current) {
+          handleSessionExpired();
         }
-        onNotSignedIn={() => {
-          if (stateAuthenticatedRef.current) {
-            handleSessionExpired();
-          }
-        }}
-      />
-    </>
-  ) : isClerkEnabled && clerkSignOutPending ? (
-    <ClerkSignOutListener
-      pending={clerkSignOutPending}
-      onHandled={() => setClerkSignOutPending(false)}
+      }}
     />
   ) : null;
 
@@ -1489,6 +1483,7 @@ export default function App() {
   if (!resetFlow && appView === 'landing') {
     return (
       <>
+        {clerkSignOutBridge}
         {clerkSessionBridge}
         <LandingPage
           language={state.profile.language}
@@ -1509,26 +1504,32 @@ export default function App() {
   // Login / Sign Up page (skip immediately if already authenticated)
   if (!resetFlow && appView === 'auth' && !state.authenticated) {
     return (
-      <AuthPage
-        initialMode={authMode}
-        signingOut={clerkSignOutPending}
-        onSuccess={handleAuthSuccess}
-        onOpenLegal={(type) => navigateView(type)}
-        onBackToLanding={() => navigateView('landing')}
-      />
+      <>
+        {clerkSignOutBridge}
+        <AuthPage
+          initialMode={authMode}
+          signingOut={clerkSignOutPending}
+          onSuccess={handleAuthSuccess}
+          onOpenLegal={(type) => navigateView(type)}
+          onBackToLanding={() => navigateView('landing')}
+        />
+      </>
     );
   }
 
   // Block any unauthenticated access to dashboard, chat, models, topup, profile, apikeys, docs (no demo mode)
   if (!resetFlow && !state.authenticated) {
     return (
-      <AuthPage
-        initialMode={authMode}
-        signingOut={clerkSignOutPending}
-        onSuccess={handleAuthSuccess}
-        onOpenLegal={(type) => navigateView(type)}
-        onBackToLanding={() => navigateView('landing')}
-      />
+      <>
+        {clerkSignOutBridge}
+        <AuthPage
+          initialMode={authMode}
+          signingOut={clerkSignOutPending}
+          onSuccess={handleAuthSuccess}
+          onOpenLegal={(type) => navigateView(type)}
+          onBackToLanding={() => navigateView('landing')}
+        />
+      </>
     );
   }
 
@@ -1536,6 +1537,7 @@ export default function App() {
   if (!resetFlow && activeTab === 'chat') {
     return (
       <>
+        {clerkSignOutBridge}
         {clerkSessionBridge}
         <Suspense fallback={routeFallback}>
           <CerraAIView
@@ -1574,6 +1576,7 @@ export default function App() {
   if (!resetFlow && activeTab === 'apikeys') {
     return (
       <>
+        {clerkSignOutBridge}
         {clerkSessionBridge}
         <Suspense fallback={routeFallback}>
           <ApiKeysView
@@ -1598,6 +1601,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#F7F7FF] text-[#0D1F18]">
+      {clerkSignOutBridge}
       {clerkSessionBridge}
       {/* Smooth Sidebar Navigation (Desktop persistent rail + Mobile drawer) */}
       <SidebarNav
@@ -1700,13 +1704,7 @@ export default function App() {
                 }}
               />
             )}
-            <Suspense
-              fallback={
-                <div className="flex min-h-[260px] items-center justify-center">
-                  <div className="h-6 w-6 animate-spin rounded-full border-2 border-[#064734]/20 border-t-[#064734]" />
-                </div>
-              }
-            >
+            <Suspense fallback={<ScreenSkeleton variant="content" />}>
               {activeTab === 'docs' && (
                 <DocsView
                   language={state.profile.language}
