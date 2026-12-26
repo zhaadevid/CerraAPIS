@@ -22,14 +22,23 @@ export function isSupabaseConfigured(): boolean {
   return Boolean(url && key && url.startsWith('http'));
 }
 
+let warnedAnonOnly = false;
+
 export function getSupabaseAdmin(): SupabaseClient | null {
   const url = process.env.SUPABASE_URL?.trim();
-  const serviceKey = (
-    process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY
-  )?.trim();
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  const anonKey = process.env.SUPABASE_ANON_KEY?.trim();
+  const serviceKey = serviceRoleKey || anonKey;
 
   if (!url || !serviceKey || !url.startsWith('http')) {
     return null;
+  }
+
+  if (!serviceRoleKey && anonKey && !warnedAnonOnly) {
+    warnedAnonOnly = true;
+    console.warn(
+      '[Supabase] SUPABASE_SERVICE_ROLE_KEY belum diisi; menggunakan SUPABASE_ANON_KEY yang bisa ditolak oleh RLS.'
+    );
   }
 
   const fingerprint = `${url}|${serviceKey.slice(0, 12)}`;
@@ -83,7 +92,13 @@ export async function findSupabaseUserByEmail(
     .maybeSingle();
 
   if (error) {
-    throw new Error('Gagal membaca data pengguna dari database.', { cause: error });
+    const code = (error as { code?: string }).code || '';
+    console.error('[Supabase] findSupabaseUserByEmail error:', code, error.message);
+    const wrapped = new Error(`Gagal membaca data pengguna dari database.${code ? ` (${code})` : ''}`, {
+      cause: error,
+    });
+    (wrapped as { code?: string }).code = code;
+    throw wrapped;
   }
   return (data as SupabaseUserRow | null) ?? null;
 }
@@ -210,11 +225,19 @@ export async function getOrCreateSupabaseWalletByEmail(
   const nowIso = new Date(nowMs).toISOString();
   const defaultResetIso = new Date(nowMs + FREE_TOKEN_RESET_INTERVAL_MS).toISOString();
 
-  const { data: walletRowRaw } = await client
+  const { data: walletRowRaw, error: walletSelectErr } = await client
     .from('wallets')
     .select('*')
     .eq('user_id', user.id)
     .maybeSingle();
+
+  if (walletSelectErr) {
+    const code = (walletSelectErr as { code?: string }).code || '';
+    console.error('[Supabase] getOrCreateSupabaseWalletByEmail select error:', code, walletSelectErr.message);
+    throw new Error(`Gagal membaca wallet dari database.${code ? ` (${code})` : ''}`, {
+      cause: walletSelectErr,
+    });
+  }
 
   let wallet = walletRowRaw as SupabaseWalletRow | null;
 
@@ -230,7 +253,13 @@ export async function getOrCreateSupabaseWalletByEmail(
       })
       .select('*')
       .single();
-    if (insertErr || !inserted) return null;
+    if (insertErr || !inserted) {
+      const code = (insertErr as { code?: string } | null)?.code || '';
+      console.error('[Supabase] getOrCreateSupabaseWalletByEmail insert error:', code, insertErr?.message);
+      throw new Error(`Gagal membuat wallet di database.${code ? ` (${code})` : ''}`, {
+        cause: insertErr || undefined,
+      });
+    }
     wallet = inserted as SupabaseWalletRow;
   }
 

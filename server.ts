@@ -1289,8 +1289,14 @@ async function resolveWalletContext(
           wallet: mapped,
         };
       }
-    } catch {
-      // Mark degraded when falling back after a temporary DB failure
+      // Supabase returned null unexpectedly — mark degraded so client never wipes verified state
+      const existingFallback = walletsByEmailStore[email];
+      const fallbackWallet = existingFallback
+        ? normalizeWalletState(existingFallback).wallet
+        : createDefaultWalletState();
+      return { storage: 'local-user', email, wallet: fallbackWallet, degraded: true };
+    } catch (err) {
+      console.error('[Wallet] Supabase fallback triggered for user:', err instanceof Error ? err.message : err);
       const existingFallback = walletsByEmailStore[email];
       const fallbackWallet = existingFallback
         ? normalizeWalletState(existingFallback).wallet
@@ -3357,13 +3363,32 @@ app.post('/api/auth/request-reset', async (req, res) => {
         return;
       }
       registeredUserId = existingUser.id;
-    } catch {
+    } catch (err) {
+      const code = (err as { code?: string } | null)?.code || '';
+      const rawMsg = err instanceof Error ? err.message : '';
+      console.error('[AuthReset] Database check failed:', code, rawMsg);
+      const hasAnonOnly =
+        Boolean(process.env.SUPABASE_ANON_KEY?.trim()) &&
+        !process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+      let detailId = 'Gagal memeriksa status pendaftaran email di database.';
+      let detailEn = 'Unable to verify account registration in the database.';
+      if (code === '42501' || hasAnonOnly) {
+        detailId =
+          'Akses database ditolak (RLS). Pastikan SUPABASE_SERVICE_ROLE_KEY sudah diisi di Settings → Secrets.';
+        detailEn =
+          'Database access denied (RLS). Please configure SUPABASE_SERVICE_ROLE_KEY in Settings → Secrets.';
+      } else if (code === '42P01') {
+        detailId =
+          'Tabel users belum dibuat di Supabase. Jalankan SQL schema terbaru di Supabase SQL Editor.';
+        detailEn =
+          'Table users does not exist in Supabase. Run the latest SQL schema in Supabase SQL Editor.';
+      } else if (code) {
+        detailId = `Gagal memeriksa status pendaftaran email di database (${code}).`;
+        detailEn = `Unable to verify account registration in the database (${code}).`;
+      }
       res.status(500).json({
         ok: false,
-        error:
-          lang === 'en'
-            ? 'Unable to verify account registration in the database.'
-            : 'Gagal memeriksa status pendaftaran email di database.',
+        error: lang === 'en' ? detailEn : detailId,
       });
       return;
     }
@@ -4835,23 +4860,55 @@ function isAdminEmail(email: unknown): boolean {
   return typeof email === 'string' && email.trim().toLowerCase() === ADMIN_EMAIL;
 }
 
+function normalizeIpToken(raw: string | undefined | null): string {
+  if (!raw) return '';
+  return raw
+    .trim()
+    .replace(/^['"]|['"]$/g, '')
+    .replace(/^\[|\]$/g, '')
+    .replace(/^::ffff:/i, '')
+    .toLowerCase()
+    .slice(0, 64);
+}
+
+function getCallerCandidateIps(req: express.Request): string[] {
+  const candidates: string[] = [];
+  const push = (val: string | undefined) => {
+    const clean = normalizeIpToken(val);
+    if (clean && !candidates.includes(clean)) candidates.push(clean);
+  };
+  push(req.header('cf-connecting-ip'));
+  push(req.header('true-client-ip'));
+  push(req.header('x-real-ip'));
+  const xff = req.header('x-forwarded-for');
+  if (xff) {
+    for (const part of xff.split(',')) {
+      push(part);
+    }
+  }
+  push(normalizeClientIp(req));
+  return candidates;
+}
+
 function isAdminIpAllowed(req: express.Request): boolean {
   const allowlistRaw = process.env.ADMIN_ALLOWED_IPS?.trim();
   if (!allowlistRaw) return true;
   const allowed = allowlistRaw
-    .split(',')
-    .map((s) => s.trim().replace(/^::ffff:/i, ''))
+    .split(/[\s,;]+/)
+    .map((s) => normalizeIpToken(s))
     .filter(Boolean);
-  if (allowed.length === 0) return true;
-  const clientIp = normalizeClientIp(req);
-  return allowed.includes(clientIp);
+  if (allowed.length === 0 || allowed.includes('*')) return true;
+  const candidates = getCallerCandidateIps(req);
+  if (candidates.some((ip) => allowed.includes(ip))) return true;
+  return false;
 }
 
 function requireAdminSession(req: express.Request, res: express.Response): SessionTokenPayload | null {
   if (!isAdminIpAllowed(req)) {
+    const detected = getCallerCandidateIps(req)[0] || 'unknown';
     res.status(403).json({
       ok: false,
-      error: 'Akses ditolak dari jaringan ini.',
+      error: `Akses ditolak dari jaringan ini (IP terdeteksi: ${detected}).`,
     });
     return null;
   }
@@ -4881,7 +4938,11 @@ function requireAdminSession(req: express.Request, res: express.Response): Sessi
 app.post('/api/admin/auth/clerk-sync', async (req, res) => {
   if (!assertSameOriginAdminRequest(req, res)) return;
   if (!isAdminIpAllowed(req)) {
-    res.status(403).json({ ok: false, error: 'Akses ditolak dari jaringan ini.' });
+    const detected = getCallerCandidateIps(req)[0] || 'unknown';
+    res.status(403).json({
+      ok: false,
+      error: `Akses ditolak dari jaringan ini (IP terdeteksi: ${detected}).`,
+    });
     return;
   }
   const clerkSecret = process.env.CLERK_SECRET_KEY?.trim();

@@ -468,14 +468,21 @@ export default function App() {
     prev: CerraState,
     wallet: Partial<WalletSnapshot> & { email?: string; degraded?: boolean }
   ): CerraState {
-    // Never overwrite a verified account's status with a degraded/transient DB fallback or mismatched guest wallet
+    // Never overwrite a signed-in/verified account with a degraded DB fallback or mismatched guest wallet
     const emailMatches =
       !wallet.email ||
       !prev.profile.email ||
       wallet.email.trim().toLowerCase() === prev.profile.email.trim().toLowerCase();
-    const keepVerifiedOnFallback =
-      Boolean(prev.telegramVerified) &&
-      (Boolean(wallet.degraded) || !emailMatches || (prev.authenticated && !wallet.email));
+    const isStaleOrMismatchedFallback =
+      Boolean(wallet.degraded) ||
+      !emailMatches ||
+      (prev.authenticated && !wallet.email);
+
+    if (prev.authenticated && isStaleOrMismatchedFallback) {
+      return prev;
+    }
+
+    const keepVerifiedOnFallback = Boolean(prev.telegramVerified) && isStaleOrMismatchedFallback;
 
     const nextBalance = typeof wallet.balance === 'number' ? wallet.balance : prev.balance;
     const nextVerified = keepVerifiedOnFallback
