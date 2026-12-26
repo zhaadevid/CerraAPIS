@@ -24,6 +24,7 @@ import { ProviderLogo } from './ProviderLogo';
 interface DashboardViewProps {
   state: CerraState;
   onWalletSynced: (wallet: WalletSnapshot) => void;
+  onSessionExpired?: () => void;
   onGoTopup: () => void;
   onGoModels: () => void;
   onGoChat: () => void;
@@ -66,6 +67,7 @@ function formatResetCountdown(resetAtIso: string | undefined, lang: 'id' | 'en')
 export function DashboardView({
   state,
   onWalletSynced,
+  onSessionExpired,
   onGoTopup,
   onGoModels,
   onGoChat,
@@ -136,6 +138,17 @@ export function DashboardView({
         botUrl?: string | null;
         wallet?: WalletSnapshot & { email?: string; degraded?: boolean };
       };
+
+      if (res.status === 401) {
+        onSessionExpired?.();
+        setTgError(
+          json.error ||
+            (lang === 'en'
+              ? 'Session expired. Please sign in again.'
+              : 'Sesi login telah berakhir. Mengarahkan ke halaman login...')
+        );
+        return;
+      }
 
       if (!res.ok || !json.ok) {
         setTgError(
@@ -221,6 +234,10 @@ export function DashboardView({
         degraded?: boolean;
         wallet?: WalletSnapshot & { email?: string; degraded?: boolean };
       };
+      if (res.status === 401) {
+        onSessionExpired?.();
+        return;
+      }
       if (!res.ok || !json.ok) {
         setTgError(
           lang === 'en'

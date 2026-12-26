@@ -16,6 +16,54 @@ export function isStrictResetSlug(raw: unknown): raw is string {
   return typeof raw === 'string' && STRICT_SLUG_20_RE.test(raw.trim());
 }
 
+export type SupabaseKeyRole =
+  | 'service_role'
+  | 'secret'
+  | 'anon'
+  | 'publishable'
+  | 'unknown'
+  | 'missing';
+
+export function inspectSupabaseKeyRole(rawKey?: string | null): SupabaseKeyRole {
+  const key = typeof rawKey === 'string' ? rawKey.trim() : '';
+  if (!key) return 'missing';
+  if (key.startsWith('sb_secret_')) return 'secret';
+  if (key.startsWith('sb_publishable_')) return 'publishable';
+
+  const parts = key.split('.');
+  if (parts.length === 3) {
+    try {
+      const payloadJson = Buffer.from(parts[1], 'base64url').toString('utf8');
+      const payload = JSON.parse(payloadJson) as { role?: unknown };
+      if (payload?.role === 'service_role') return 'service_role';
+      if (payload?.role === 'anon') return 'anon';
+    } catch {
+      return 'unknown';
+    }
+  }
+  return 'unknown';
+}
+
+export function getSupabaseDiagnostics(): {
+  hasUrl: boolean;
+  hasServiceRoleKey: boolean;
+  hasAnonKey: boolean;
+  serviceRoleKeyRole: SupabaseKeyRole;
+  effectiveKeyRole: SupabaseKeyRole;
+} {
+  const url = process.env.SUPABASE_URL?.trim() || '';
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() || '';
+  const anonKey = process.env.SUPABASE_ANON_KEY?.trim() || '';
+  const effectiveKey = serviceRoleKey || anonKey;
+  return {
+    hasUrl: Boolean(url && url.startsWith('http')),
+    hasServiceRoleKey: Boolean(serviceRoleKey),
+    hasAnonKey: Boolean(anonKey),
+    serviceRoleKeyRole: inspectSupabaseKeyRole(serviceRoleKey),
+    effectiveKeyRole: inspectSupabaseKeyRole(effectiveKey),
+  };
+}
+
 export function isSupabaseConfigured(): boolean {
   const url = process.env.SUPABASE_URL?.trim();
   const key = (process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_ANON_KEY)?.trim();
@@ -34,10 +82,11 @@ export function getSupabaseAdmin(): SupabaseClient | null {
     return null;
   }
 
-  if (!serviceRoleKey && anonKey && !warnedAnonOnly) {
+  const effectiveRole = inspectSupabaseKeyRole(serviceKey);
+  if ((!serviceRoleKey || effectiveRole === 'anon' || effectiveRole === 'publishable') && !warnedAnonOnly) {
     warnedAnonOnly = true;
     console.warn(
-      '[Supabase] SUPABASE_SERVICE_ROLE_KEY belum diisi; menggunakan SUPABASE_ANON_KEY yang bisa ditolak oleh RLS.'
+      `[Supabase] Kunci aktif bertipe "${effectiveRole}"; isi SUPABASE_SERVICE_ROLE_KEY dengan service_role / sb_secret_ key agar akses backend tidak ditolak RLS.`
     );
   }
 
@@ -879,6 +928,8 @@ export async function createSupabaseResetSlug(input: {
   return true;
 }
 
+const SUPABASE_RESET_TOKEN_TTL_MS = 2 * 60 * 60 * 1000;
+
 export async function findSupabaseResetSlug(
   slug: string
 ): Promise<SupabaseResetSlugRow | null> {
@@ -895,7 +946,13 @@ export async function findSupabaseResetSlug(
   if (error) {
     throw new Error('Gagal memverifikasi token reset dari database.', { cause: error });
   }
-  return (data as SupabaseResetSlugRow | null) ?? null;
+  const row = (data as SupabaseResetSlugRow | null) ?? null;
+  if (!row) return null;
+  const createdMs = Date.parse(row.created_at);
+  if (Number.isFinite(createdMs) && Date.now() - createdMs > SUPABASE_RESET_TOKEN_TTL_MS) {
+    return null;
+  }
+  return row;
 }
 
 export async function consumeSupabaseResetSlug(
@@ -904,12 +961,14 @@ export async function consumeSupabaseResetSlug(
   const client = getSupabaseAdmin();
   if (!client || !isStrictResetSlug(slug)) return null;
 
+  const minCreatedIso = new Date(Date.now() - SUPABASE_RESET_TOKEN_TTL_MS).toISOString();
   const nowIso = new Date().toISOString();
   const { data, error } = await client
     .from('password_reset_tokens')
     .update({ used: true, used_at: nowIso })
     .eq('slug', slug.trim())
     .eq('used', false)
+    .gte('created_at', minCreatedIso)
     .select('*')
     .maybeSingle();
 
@@ -1100,6 +1159,23 @@ async function fetchAllSupabaseRows<T>(
   return { rows: allRows, error: null };
 }
 
+function formatSupabaseAdminDbError(rawErrors: string[]): string | null {
+  if (rawErrors.length === 0) return null;
+  const combined = rawErrors.join(' | ');
+  if (!/permission denied/i.test(combined)) {
+    return combined;
+  }
+
+  const diag = getSupabaseDiagnostics();
+  if (!diag.hasServiceRoleKey) {
+    return `${combined} — SUPABASE_SERVICE_ROLE_KEY belum diisi di Settings → Secrets (saat ini fallback ke anon key). Isi SUPABASE_SERVICE_ROLE_KEY dengan key service_role / sb_secret_ dari Supabase → Project Settings → API Keys.`;
+  }
+  if (diag.serviceRoleKeyRole === 'anon' || diag.serviceRoleKeyRole === 'publishable') {
+    return `${combined} — SUPABASE_SERVICE_ROLE_KEY saat ini berisi public/anon key (bukan service_role key). Ganti dengan key service_role atau sb_secret_ dari Supabase → Project Settings → API Keys.`;
+  }
+  return `${combined} — Jalankan query GRANT schema public ke service_role di Supabase SQL Editor.`;
+}
+
 export async function getSupabaseAdminOverviewData(): Promise<{
   users: SupabaseUserRow[];
   wallets: SupabaseWalletRow[];
@@ -1125,14 +1201,14 @@ export async function getSupabaseAdminOverviewData(): Promise<{
     client.from('usage_logs').select('*').order('created_at', { ascending: false }).limit(1000),
   ]);
 
-  const errors = [usersRes.error, walletsRes.error].filter(Boolean);
+  const errors = [usersRes.error, walletsRes.error].filter((e): e is string => Boolean(e));
 
   return {
     users: usersRes.rows,
     wallets: walletsRes.rows,
     deposits: Array.isArray(depositsRes.data) ? (depositsRes.data as SupabaseDepositRow[]) : [],
     usageLogs: Array.isArray(logsRes.data) ? (logsRes.data as SupabaseAdminUsageLogRow[]) : [],
-    dbError: errors.length > 0 ? errors.join(' | ') : null,
+    dbError: formatSupabaseAdminDbError(errors),
   };
 }
 
@@ -1279,6 +1355,15 @@ export async function getSupabasePublicLiveStats(): Promise<{
     client.from('usage_logs').select('total_tokens'),
     client.from('api_keys').select('request_count'),
   ]);
+
+  if (usersCountRes.error || walletsRes.error || logsRes.error || apiKeysRes.error) {
+    console.warn('[Stats] Partial Supabase read issue:', {
+      users: usersCountRes.error?.code || null,
+      wallets: walletsRes.error?.code || null,
+      logs: logsRes.error?.code || null,
+      keys: apiKeysRes.error?.code || null,
+    });
+  }
 
   const totalUsers = Math.max(0, Number(usersCountRes.count) || 0);
   const walletRows = Array.isArray(walletsRes.data)

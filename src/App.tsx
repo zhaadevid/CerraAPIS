@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { Menu, Wallet } from 'lucide-react';
 import type {
   CerraModel,
@@ -25,14 +25,6 @@ import {
 } from './lib/store';
 import { SidebarNav } from './components/SidebarNav';
 import { DashboardView } from './components/DashboardView';
-import { ModelsView } from './components/ModelsView';
-import { CerraAIView } from './components/CerraAIView';
-import { TopupView } from './components/TopupView';
-import { ProfileView } from './components/ProfileView';
-import { DocsView } from './components/DocsView';
-import { ApiKeysView } from './components/ApiKeysView';
-import { ResetPasswordPage } from './components/ResetPasswordPage';
-import { LegalPage, type LegalPageType } from './components/LegalPage';
 import { LandingPage } from './components/LandingPage';
 import {
   AuthPage,
@@ -41,8 +33,38 @@ import {
   isClerkEnabled,
   type AuthSuccessPayload,
 } from './components/AuthPage';
-import { NotFoundPage } from './components/NotFoundPage';
-import { AdminDashboardView } from './components/AdminDashboardView';
+import type { LegalPageType } from './components/LegalPage';
+
+const ModelsView = lazy(() =>
+  import('./components/ModelsView').then((m) => ({ default: m.ModelsView }))
+);
+const CerraAIView = lazy(() =>
+  import('./components/CerraAIView').then((m) => ({ default: m.CerraAIView }))
+);
+const TopupView = lazy(() =>
+  import('./components/TopupView').then((m) => ({ default: m.TopupView }))
+);
+const ProfileView = lazy(() =>
+  import('./components/ProfileView').then((m) => ({ default: m.ProfileView }))
+);
+const DocsView = lazy(() =>
+  import('./components/DocsView').then((m) => ({ default: m.DocsView }))
+);
+const ApiKeysView = lazy(() =>
+  import('./components/ApiKeysView').then((m) => ({ default: m.ApiKeysView }))
+);
+const ResetPasswordPage = lazy(() =>
+  import('./components/ResetPasswordPage').then((m) => ({ default: m.ResetPasswordPage }))
+);
+const LegalPage = lazy(() =>
+  import('./components/LegalPage').then((m) => ({ default: m.LegalPage }))
+);
+const NotFoundPage = lazy(() =>
+  import('./components/NotFoundPage').then((m) => ({ default: m.NotFoundPage }))
+);
+const AdminDashboardView = lazy(() =>
+  import('./components/AdminDashboardView').then((m) => ({ default: m.AdminDashboardView }))
+);
 
 const TAB_ORDER: TabKey[] = ['dashboard', 'models', 'chat', 'topup', 'profile'];
 const RESET_SLUG_PATH_RE = /^\/([A-Za-z0-9_-]{20})\/?$/;
@@ -191,6 +213,8 @@ export default function App() {
   const [topupInitialTab, setTopupInitialTab] = useState<'summary' | 'add'>('summary');
   const [focusModel, setFocusModel] = useState<string | null>(null);
   const [clerkSignOutPending, setClerkSignOutPending] = useState(false);
+  const [serverSessionChecked, setServerSessionChecked] = useState(false);
+  const [serverSessionValid, setServerSessionValid] = useState(false);
   const [notFoundPath, setNotFoundPath] = useState<string | null>(() => {
     try {
       const path = window.location.pathname;
@@ -202,23 +226,47 @@ export default function App() {
   const [resetFlow, setResetFlow] = useState<ResetFlowState | null>(() => {
     const slug = readInitialResetSlug();
     if (!slug) return null;
-    try {
-      const emailParam = new URLSearchParams(window.location.search).get('email') || '';
-      return { token: slug, email: emailParam, loading: true };
-    } catch {
-      return { token: slug, email: '', loading: true };
-    }
+    return { token: slug, email: '', loading: true };
   });
 
   useEffect(() => {
     saveState(state);
   }, [state]);
 
-  // Restore server-backed persistent session cookie automatically (no need to log in again even if localStorage was cleared)
+  const handleSessionExpired = useCallback(() => {
+    setServerSessionChecked(true);
+    setServerSessionValid(false);
+    clearActiveUserPreference();
+    setState((prev) => ({
+      ...createInitialState('', {
+        language: prev.profile.language,
+        theme: prev.profile.theme,
+      }),
+      authenticated: false,
+      loggedOut: false,
+    }));
+    setFocusModel(null);
+    setAppView((curr) => (curr === 'landing' || curr === 'terms' || curr === 'privacy' ? curr : 'auth'));
+    setAuthMode('login');
+    try {
+      const cur = window.location.pathname.toLowerCase().replace(/\/+$/, '') || '/';
+      if (pathToTabKey(cur)) {
+        window.history.replaceState(null, '', '/login');
+      }
+    } catch {
+      // Ignore history restriction
+    }
+  }, []);
+
+  // Always verify server session cookie on mount/auth change (prevents stale localStorage login without cookie)
   useEffect(() => {
-    if (state.authenticated || state.loggedOut) return;
+    if (state.loggedOut) {
+      setServerSessionChecked(true);
+      setServerSessionValid(false);
+      return;
+    }
     let active = true;
-    fetch('/api/auth/me', { credentials: 'include' })
+    fetch('/api/auth/me', { credentials: 'include', cache: 'no-store' })
       .then(async (res) => {
         if (!res.ok) return null;
         return (await res.json()) as {
@@ -233,15 +281,28 @@ export default function App() {
         };
       })
       .then((json) => {
-        if (!active || !json?.authenticated || !json.user?.email) return;
+        if (!active) return;
+        setServerSessionChecked(true);
+        if (!json?.authenticated || !json.user?.email) {
+          setServerSessionValid(false);
+          // If Clerk is not enabled, a missing server session means localStorage auth is stale -> redirect to login immediately
+          if (!isClerkEnabled && state.authenticated) {
+            handleSessionExpired();
+          }
+          return;
+        }
+        setServerSessionValid(true);
         const cleanEmail = json.user.email.trim().toLowerCase();
         const derived = deriveProfileFromEmail(cleanEmail);
         setState((prev) => {
-          if (prev.authenticated || prev.loggedOut) return prev;
-          const userState = loadUserState(cleanEmail, {
-            language: prev.profile.language,
-            theme: prev.profile.theme,
-          });
+          if (prev.loggedOut) return prev;
+          const userState =
+            prev.authenticated && prev.profile.email?.toLowerCase() === cleanEmail
+              ? prev
+              : loadUserState(cleanEmail, {
+                  language: prev.profile.language,
+                  theme: prev.profile.theme,
+                });
           return {
             ...userState,
             authenticated: true,
@@ -274,11 +335,13 @@ export default function App() {
           }
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        if (active) setServerSessionChecked(true);
+      });
     return () => {
       active = false;
     };
-  }, [state.authenticated, state.loggedOut]);
+  }, [state.authenticated, state.loggedOut, handleSessionExpired]);
 
   useEffect(() => {
     const mode: ThemeMode = state.profile.theme === 'dark' ? 'dark' : 'light';
@@ -316,7 +379,13 @@ export default function App() {
     const verifySlug = (slug: string) => {
       let active = true;
       setResetFlow({ token: slug, email: '', loading: true });
-      fetch(`/api/auth/reset-slug/${encodeURIComponent(slug)}`)
+      fetch('/api/auth/reset-slug/verify', {
+        method: 'POST',
+        credentials: 'include',
+        cache: 'no-store',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: slug }),
+      })
         .then(async (res) => {
           const json = (await res.json().catch(() => ({}))) as {
             ok?: boolean;
@@ -572,9 +641,21 @@ export default function App() {
     let active = true;
     const syncWallet = () => {
       fetch('/api/wallet', { credentials: 'include', cache: 'no-store' })
-        .then((res) => (res.ok ? res.json() : null))
+        .then((res) => {
+          if (res.status === 401) {
+            if (active && serverSessionChecked) {
+              setServerSessionValid(false);
+              if (!isClerkEnabled) {
+                handleSessionExpired();
+              }
+            }
+            return null;
+          }
+          return res.ok ? res.json() : null;
+        })
         .then((wallet: (WalletSnapshot & { email?: string; degraded?: boolean }) | null) => {
           if (!active || !wallet || typeof wallet.balance !== 'number') return;
+          setServerSessionValid(true);
           setState((prev) => applyWalletSnapshot(prev, wallet));
         })
         .catch(() => {
@@ -590,14 +671,25 @@ export default function App() {
       active = false;
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [state.authenticated, state.profile.email]);
+  }, [state.authenticated, state.profile.email, serverSessionChecked, serverSessionValid, handleSessionExpired]);
 
   useEffect(() => {
     if (state.telegramVerified || state.telegramStatus !== 'pending') return;
     let active = true;
     const poll = () => {
       fetch('/api/telegram/status', { credentials: 'include', cache: 'no-store' })
-        .then((res) => (res.ok ? res.json() : null))
+        .then((res) => {
+          if (res.status === 401) {
+            if (active && serverSessionChecked) {
+              setServerSessionValid(false);
+              if (!isClerkEnabled) {
+                handleSessionExpired();
+              }
+            }
+            return null;
+          }
+          return res.ok ? res.json() : null;
+        })
         .then(
           (
             data: {
@@ -611,6 +703,7 @@ export default function App() {
             if (!active || !data?.ok || !data.wallet || typeof data.wallet.balance !== 'number') {
               return;
             }
+            setServerSessionValid(true);
             const mergedWallet = {
               ...data.wallet,
               telegramBotUrl: data.wallet.telegramBotUrl || data.botUrl || undefined,
@@ -635,7 +728,7 @@ export default function App() {
       window.removeEventListener('focus', poll);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [state.telegramVerified, state.telegramStatus]);
+  }, [state.telegramVerified, state.telegramStatus, serverSessionChecked, handleSessionExpired]);
 
   function syncTabPath(tab: TabKey) {
     try {
@@ -729,11 +822,13 @@ export default function App() {
     }));
   }
 
-  function handleAuthSuccess(payload: AuthSuccessPayload, opts?: { redirect?: boolean }) {
+  const handleAuthSuccess = useCallback((payload: AuthSuccessPayload, opts?: { redirect?: boolean }) => {
     const shouldRedirect = opts?.redirect !== false;
     const cleanEmail = payload.email.trim().toLowerCase();
     const derived = deriveProfileFromEmail(cleanEmail);
     const nowIso = new Date().toISOString();
+    setServerSessionChecked(true);
+    setServerSessionValid(true);
     setState((prev) => {
       // Load strictly isolated workspace for this email (zero leftover data from another account!)
       const userState = loadUserState(cleanEmail, {
@@ -786,14 +881,16 @@ export default function App() {
       }
       window.scrollTo({ top: 0, behavior: 'auto' });
     }
-  }
+  }, []);
 
   function handleLogout() {
+    const logoutEmail = state.profile.email;
     fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
+    setServerSessionValid(false);
     if (isClerkEnabled) {
       setClerkSignOutPending(true);
     }
-    clearActiveUserPreference();
+    clearActiveUserPreference(logoutEmail);
     setState((prev) => ({
       ...createInitialState('', {
         language: prev.profile.language,
@@ -968,65 +1065,107 @@ export default function App() {
       ? 'animate-cerra-left'
       : 'animate-cerra-up';
 
+  const routeFallback = (
+    <div className="flex min-h-screen items-center justify-center bg-[#F7F7FF]">
+      <div className="h-7 w-7 animate-spin rounded-full border-2 border-[#064734]/20 border-t-[#064734]" />
+    </div>
+  );
+
+  const clerkSessionBridge =
+    isClerkEnabled && !state.loggedOut && !serverSessionValid ? (
+      <>
+        <ClerkSignOutListener
+          pending={clerkSignOutPending}
+          onHandled={() => setClerkSignOutPending(false)}
+        />
+        <ClerkAutoSessionSync
+          disabled={Boolean(state.loggedOut) || clerkSignOutPending || serverSessionValid}
+          onSessionRestored={(payload) =>
+            handleAuthSuccess(payload, { redirect: !state.authenticated && appView === 'auth' })
+          }
+          onNotSignedIn={() => {
+            if (state.authenticated && serverSessionChecked && !serverSessionValid) {
+              handleSessionExpired();
+            }
+          }}
+        />
+      </>
+    ) : isClerkEnabled && clerkSignOutPending ? (
+      <ClerkSignOutListener
+        pending={clerkSignOutPending}
+        onHandled={() => setClerkSignOutPending(false)}
+      />
+    ) : null;
+
   // Full-screen password reset page accessed via 20-char slug URL from Resend email
   if (resetFlow) {
     return (
-      <ResetPasswordPage
-        token={resetFlow.token}
-        email={resetFlow.email}
-        loading={resetFlow.loading}
-        invalidError={resetFlow.invalidError}
-        language={state.profile.language}
-        onSuccess={handlePasswordUpdated}
-        onClose={closeResetPage}
-      />
+      <Suspense fallback={routeFallback}>
+        <ResetPasswordPage
+          token={resetFlow.token}
+          email={resetFlow.email}
+          loading={resetFlow.loading}
+          invalidError={resetFlow.invalidError}
+          language={state.profile.language}
+          onSuccess={handlePasswordUpdated}
+          onClose={closeResetPage}
+        />
+      </Suspense>
     );
   }
 
   // Dedicated Admin Portal (/role/admin)
   if (isAdminPortalLocation()) {
-    return <AdminDashboardView />;
+    return (
+      <Suspense fallback={routeFallback}>
+        <AdminDashboardView />
+      </Suspense>
+    );
   }
 
   // Dedicated 404 Not Found page for unknown routes
   if (notFoundPath) {
     return (
-      <NotFoundPage
-        language={state.profile.language}
-        authenticated={Boolean(state.authenticated)}
-        pathname={notFoundPath}
-        onGoHome={() => {
-          setNotFoundPath(null);
-          try {
-            window.history.replaceState(
-              {},
-              '',
-              state.authenticated ? '/dashboard' : '/'
-            );
-          } catch {
-            // Ignore history restriction
-          }
-          if (state.authenticated) {
-            setAppView('app');
-            setActiveTab('dashboard');
-          } else {
-            setAppView('landing');
-          }
-        }}
-      />
+      <Suspense fallback={routeFallback}>
+        <NotFoundPage
+          language={state.profile.language}
+          authenticated={Boolean(state.authenticated)}
+          pathname={notFoundPath}
+          onGoHome={() => {
+            setNotFoundPath(null);
+            try {
+              window.history.replaceState(
+                {},
+                '',
+                state.authenticated ? '/dashboard' : '/'
+              );
+            } catch {
+              // Ignore history restriction
+            }
+            if (state.authenticated) {
+              setAppView('app');
+              setActiveTab('dashboard');
+            } else {
+              setAppView('landing');
+            }
+          }}
+        />
+      </Suspense>
     );
   }
 
   // Full-screen separate standalone Terms of Service / Privacy Policy pages
   if (appView === 'terms' || appView === 'privacy') {
     return (
-      <LegalPage
-        type={appView as LegalPageType}
-        language={state.profile.language}
-        onBack={() =>
-          navigateView(state.authenticated ? 'app' : 'landing', state.authenticated ? 'dashboard' : undefined)
-        }
-      />
+      <Suspense fallback={routeFallback}>
+        <LegalPage
+          type={appView as LegalPageType}
+          language={state.profile.language}
+          onBack={() =>
+            navigateView(state.authenticated ? 'app' : 'landing', state.authenticated ? 'dashboard' : undefined)
+          }
+        />
+      </Suspense>
     );
   }
 
@@ -1034,12 +1173,7 @@ export default function App() {
   if (!resetFlow && appView === 'landing') {
     return (
       <>
-        {isClerkEnabled && (
-          <ClerkAutoSessionSync
-            disabled={Boolean(state.authenticated) || Boolean(state.loggedOut) || clerkSignOutPending}
-            onSessionRestored={(payload) => handleAuthSuccess(payload, { redirect: false })}
-          />
-        )}
+        {clerkSessionBridge}
         <LandingPage
           language={state.profile.language}
           isAuthenticated={Boolean(state.authenticated)}
@@ -1055,18 +1189,7 @@ export default function App() {
   if (!resetFlow && appView === 'auth' && !state.authenticated) {
     return (
       <>
-        {isClerkEnabled && (
-          <>
-            <ClerkSignOutListener
-              pending={clerkSignOutPending}
-              onHandled={() => setClerkSignOutPending(false)}
-            />
-            <ClerkAutoSessionSync
-              disabled={Boolean(state.loggedOut) || clerkSignOutPending}
-              onSessionRestored={handleAuthSuccess}
-            />
-          </>
-        )}
+        {clerkSessionBridge}
         <AuthPage
           initialMode={authMode}
           signingOut={clerkSignOutPending}
@@ -1082,18 +1205,7 @@ export default function App() {
   if (!resetFlow && !state.authenticated) {
     return (
       <>
-        {isClerkEnabled && (
-          <>
-            <ClerkSignOutListener
-              pending={clerkSignOutPending}
-              onHandled={() => setClerkSignOutPending(false)}
-            />
-            <ClerkAutoSessionSync
-              disabled={Boolean(state.loggedOut) || clerkSignOutPending}
-              onSessionRestored={handleAuthSuccess}
-            />
-          </>
-        )}
+        {clerkSessionBridge}
         <AuthPage
           initialMode={authMode}
           signingOut={clerkSignOutPending}
@@ -1108,45 +1220,56 @@ export default function App() {
   // Dedicated full-screen Cerra AI page without header or bottom floating pill
   if (!resetFlow && activeTab === 'chat') {
     return (
-      <CerraAIView
-        key={state.profile.email || 'auth-chat'}
-        language={state.profile.language}
-        theme={state.profile.theme || 'light'}
-        profile={state.profile}
-        balance={state.balance}
-        tokensRemaining={(state.freeTokensRemaining ?? 0) + estimateTokensFromBalance(state.balance)}
-        conversations={state.conversations}
-        focusModel={focusModel}
-        onClearFocusModel={() => setFocusModel(null)}
-        onSaveConversation={handleSaveConversation}
-        onClearAllConversations={handleClearAllConversations}
-        onRecordUsage={handleRecordUsage}
-        onChangeLanguage={(lang) => handleUpdateProfile({ language: lang })}
-        onToggleTheme={handleToggleTheme}
-        onExit={() => handleTabChange('dashboard')}
-        onGoTopupAdd={openTopupAdd}
-        onLogout={handleLogout}
-      />
+      <>
+        {clerkSessionBridge}
+        <Suspense fallback={routeFallback}>
+          <CerraAIView
+            key={state.profile.email || 'auth-chat'}
+            language={state.profile.language}
+            theme={state.profile.theme || 'light'}
+            profile={state.profile}
+            balance={state.balance}
+            tokensRemaining={(state.freeTokensRemaining ?? 0) + estimateTokensFromBalance(state.balance)}
+            conversations={state.conversations}
+            focusModel={focusModel}
+            onClearFocusModel={() => setFocusModel(null)}
+            onSaveConversation={handleSaveConversation}
+            onClearAllConversations={handleClearAllConversations}
+            onRecordUsage={handleRecordUsage}
+            onChangeLanguage={(lang) => handleUpdateProfile({ language: lang })}
+            onToggleTheme={handleToggleTheme}
+            onExit={() => handleTabChange('dashboard')}
+            onGoTopupAdd={openTopupAdd}
+            onLogout={handleLogout}
+          />
+        </Suspense>
+      </>
     );
   }
 
   // Dedicated full-screen API Keys page without header or bottom floating pill
   if (!resetFlow && activeTab === 'apikeys') {
     return (
-      <ApiKeysView
-        language={state.profile.language}
-        onBack={() => {
-          setPageDir('left');
-          setActiveTab('profile');
-          syncTabPath('profile');
-          window.scrollTo({ top: 0, behavior: 'smooth' });
-        }}
-      />
+      <>
+        {clerkSessionBridge}
+        <Suspense fallback={routeFallback}>
+          <ApiKeysView
+            language={state.profile.language}
+            onBack={() => {
+              setPageDir('left');
+              setActiveTab('profile');
+              syncTabPath('profile');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+          />
+        </Suspense>
+      </>
     );
   }
 
   return (
     <div className="min-h-screen bg-[#F7F7FF] text-[#0D1F18]">
+      {clerkSessionBridge}
       {/* Smooth Sidebar Navigation (Desktop persistent rail + Mobile drawer) */}
       <SidebarNav
         activeTab={activeTab}
@@ -1231,6 +1354,12 @@ export default function App() {
               <DashboardView
                 state={state}
                 onWalletSynced={handleWalletSynced}
+                onSessionExpired={() => {
+                  setServerSessionValid(false);
+                  if (!isClerkEnabled) {
+                    handleSessionExpired();
+                  }
+                }}
                 onGoTopup={openTopupAdd}
                 onGoModels={() => handleSelectModelsFilter('all')}
                 onGoChat={() => handleTabChange('chat')}
@@ -1242,37 +1371,45 @@ export default function App() {
                 }}
               />
             )}
-            {activeTab === 'docs' && (
-              <DocsView
-                language={state.profile.language}
-                onBack={() => handleTabChange('dashboard')}
-              />
-            )}
-            {activeTab === 'models' && (
-              <ModelsView
-                language={state.profile.language}
-                tierFilter={modelsFilter}
-                topModels={state.topModels}
-                conversations={state.conversations}
-                onDiscussModel={handleDiscussModel}
-              />
-            )}
-            {activeTab === 'topup' && (
-              <TopupView
-                state={state}
-                initialTab={topupInitialTab}
-                onWalletSynced={handleWalletSynced}
-              />
-            )}
-            {activeTab === 'profile' && (
-              <ProfileView
-                state={state}
-                onUpdateProfile={handleUpdateProfile}
-                onRevokeSession={handleRevokeSession}
-                onOpenApiKeys={openApiKeysPage}
-                onLogout={handleLogout}
-              />
-            )}
+            <Suspense
+              fallback={
+                <div className="flex min-h-[260px] items-center justify-center">
+                  <div className="h-6 w-6 animate-spin rounded-full border-2 border-[#064734]/20 border-t-[#064734]" />
+                </div>
+              }
+            >
+              {activeTab === 'docs' && (
+                <DocsView
+                  language={state.profile.language}
+                  onBack={() => handleTabChange('dashboard')}
+                />
+              )}
+              {activeTab === 'models' && (
+                <ModelsView
+                  language={state.profile.language}
+                  tierFilter={modelsFilter}
+                  topModels={state.topModels}
+                  conversations={state.conversations}
+                  onDiscussModel={handleDiscussModel}
+                />
+              )}
+              {activeTab === 'topup' && (
+                <TopupView
+                  state={state}
+                  initialTab={topupInitialTab}
+                  onWalletSynced={handleWalletSynced}
+                />
+              )}
+              {activeTab === 'profile' && (
+                <ProfileView
+                  state={state}
+                  onUpdateProfile={handleUpdateProfile}
+                  onRevokeSession={handleRevokeSession}
+                  onOpenApiKeys={openApiKeysPage}
+                  onLogout={handleLogout}
+                />
+              )}
+            </Suspense>
           </div>
         </main>
       </div>

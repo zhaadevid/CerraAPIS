@@ -343,9 +343,29 @@ export function saveState(state: CerraState): void {
   }
 }
 
-export function clearActiveUserPreference(): void {
+export function clearActiveUserPreference(email?: string): void {
   const prefs = loadUiPrefs();
+  const targetEmail = normalizeEmailKey(email || prefs.activeEmail);
   saveUiPrefs({ language: prefs.language, theme: prefs.theme });
+  purgeLegacySharedStorage();
+  try {
+    if (targetEmail) {
+      localStorage.removeItem(userStorageKey(targetEmail));
+      localStorage.removeItem(`cerra_ai_memories_v2:${targetEmail}`);
+    }
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && (k.startsWith(USER_STATE_PREFIX) || k.startsWith('cerra_ai_memories_v2:'))) {
+        keysToRemove.push(k);
+      }
+    }
+    for (const k of keysToRemove) {
+      localStorage.removeItem(k);
+    }
+  } catch {
+    // Ignore storage restriction
+  }
 }
 
 export function formatIDR(amount: number): string {

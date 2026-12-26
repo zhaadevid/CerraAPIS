@@ -40,8 +40,8 @@ export interface ModelsResponse {
   providers: { name: string; label?: string; count: number }[];
   sources?: { openrouter: number; xkiro: number; yuianai?: number };
   usdToIdr?: number;
-  source: string;
-  fetchedAt: number;
+  source?: string;
+  fetchedAt?: number;
   stale?: boolean;
   warning?: string;
 }

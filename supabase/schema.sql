@@ -213,3 +213,10 @@ revoke all on table public.api_keys from anon, authenticated;
 revoke all on table public.conversations from anon, authenticated;
 revoke all on table public.memories from anon, authenticated;
 revoke all on table public.usage_logs from anon, authenticated;
+
+-- Pastikan role server (service_role) selalu memiliki akses penuh ke seluruh tabel meski RLS aktif
+grant usage on schema public to service_role;
+grant all privileges on all tables in schema public to service_role;
+grant all privileges on all sequences in schema public to service_role;
+alter default privileges in schema public grant all on tables to service_role;
+alter default privileges in schema public grant all on sequences to service_role;

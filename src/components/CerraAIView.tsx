@@ -1112,6 +1112,8 @@ export function CerraAIView({
 
         const res = await fetch(endpoint, {
           method: 'POST',
+          credentials: 'include',
+          cache: 'no-store',
           headers: { 'Content-Type': 'application/json' },
           signal: controller.signal,
           body: JSON.stringify(bodyPayload),

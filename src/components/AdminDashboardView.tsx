@@ -10,6 +10,7 @@ import {
   ChevronDown,
   Clock,
   Coins,
+  Copy,
   Gift,
   KeyRound,
   LayoutDashboard,
@@ -53,7 +54,6 @@ import {
 import { CERRA_LOGO_URL } from '../lib/assets';
 import { formatCompactNumber, formatIDR } from '../lib/store';
 
-export const ADMIN_ALLOWED_EMAIL = 'azhapranaja17@gmail.com';
 const CLERK_ENABLED = Boolean(
   typeof import.meta.env.VITE_CLERK_PUBLISHABLE_KEY === 'string' &&
     import.meta.env.VITE_CLERK_PUBLISHABLE_KEY.trim()
@@ -272,6 +272,8 @@ interface AdminOverviewResponse {
     memoryRssMb: number;
     nodeVersion: string;
     supabaseConfigured: boolean;
+    supabaseHasServiceRoleKey?: boolean;
+    supabaseKeyRole?: string;
     clerkConfigured: boolean;
     telegramBotConfigured: boolean;
     openrouterConfigured: boolean;
@@ -279,6 +281,12 @@ interface AdminOverviewResponse {
     modelsCachedCount: number;
   };
 }
+
+const SQL_SERVICE_ROLE_GRANT = `grant usage on schema public to service_role;
+grant all privileges on all tables in schema public to service_role;
+grant all privileges on all sequences in schema public to service_role;
+alter default privileges in schema public grant all on tables to service_role;
+alter default privileges in schema public grant all on sequences to service_role;`;
 
 type AdminSection = 'overview' | 'users' | 'gift' | 'promos' | 'models';
 
@@ -392,6 +400,7 @@ function ClerkAdminAuthGate({
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [unauthorizedGoogle, setUnauthorizedGoogle] = useState(false);
   const [isSsoCallback, setIsSsoCallback] = useState<boolean>(() => {
     try {
       return window.location.pathname === '/sso-callback';
@@ -402,30 +411,30 @@ function ClerkAdminAuthGate({
   const syncedIdRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (!isSignedIn || !user) return;
+    if (!isSignedIn || !user) {
+      setUnauthorizedGoogle(false);
+      return;
+    }
     const primaryEmail = user.primaryEmailAddress?.emailAddress?.trim().toLowerCase() || '';
     if (!primaryEmail) return;
     if (syncedIdRef.current === `${user.id}:${primaryEmail}`) return;
     syncedIdRef.current = `${user.id}:${primaryEmail}`;
 
-    if (primaryEmail !== ADMIN_ALLOWED_EMAIL) {
-      setError('Akun Google ini tidak memiliki akses Admin.');
-      return;
-    }
-
     setLoading(true);
     setError('');
+    setUnauthorizedGoogle(false);
     void (async () => {
       try {
         const token = await getToken();
         const res = await fetch('/api/admin/auth/clerk-sync', {
           method: 'POST',
           credentials: 'include',
+          cache: 'no-store',
           headers: {
             'Content-Type': 'application/json',
             ...(token ? { Authorization: `Bearer ${token}` } : {}),
           },
-          body: JSON.stringify({ email: primaryEmail }),
+          body: JSON.stringify({}),
         });
         const json = (await res.json().catch(() => ({}))) as {
           ok?: boolean;
@@ -433,6 +442,9 @@ function ClerkAdminAuthGate({
           user?: { email: string; name?: string; avatarUrl?: string | null };
         };
         if (!res.ok || !json.ok || !json.user) {
+          if (res.status === 403) {
+            setUnauthorizedGoogle(true);
+          }
           setError(json.error || 'Akses admin ditolak oleh server.');
           return;
         }
@@ -502,17 +514,12 @@ function ClerkAdminAuthGate({
     );
   }
 
-  const wrongSignedEmail =
-    isSignedIn &&
-    user?.primaryEmailAddress?.emailAddress &&
-    user.primaryEmailAddress.emailAddress.trim().toLowerCase() !== ADMIN_ALLOWED_EMAIL;
-
   return (
     <AdminLoginShell
       loading={loading}
       error={error}
       clerkConfigured={true}
-      showSwitchAccount={Boolean(wrongSignedEmail)}
+      showSwitchAccount={Boolean(isSignedIn && unauthorizedGoogle)}
       onGoogleLogin={() => void handleGoogleAdminLogin()}
       onSwitchAccount={() => void handleSwitchGoogleAccount()}
     />
@@ -618,6 +625,7 @@ export function AdminDashboardView() {
   const [loading, setLoading] = useState(false);
   const [autoLive, setAutoLive] = useState(true);
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; msg: string } | null>(null);
+  const [copiedSqlGrant, setCopiedSqlGrant] = useState(false);
 
   // Users search & Ban modal state
   const [userSearch, setUserSearch] = useState('');
@@ -672,17 +680,27 @@ export function AdminDashboardView() {
     }, 3600);
   }, []);
 
+  const handleCopySqlGrant = useCallback(() => {
+    if (typeof navigator === 'undefined' || !navigator.clipboard) return;
+    void navigator.clipboard.writeText(SQL_SERVICE_ROLE_GRANT).then(() => {
+      setCopiedSqlGrant(true);
+      showToast('ok', 'Query SQL GRANT berhasil disalin.');
+      window.setTimeout(() => setCopiedSqlGrant(false), 2200);
+    });
+  }, [showToast]);
+
   // Verify existing admin cookie on mount
   useEffect(() => {
     let active = true;
     void (async () => {
       try {
-        const res = await fetch('/api/admin/auth/session', { credentials: 'include' });
+        const res = await fetch('/api/admin/auth/session', { credentials: 'include', cache: 'no-store' });
         const json = (await res.json().catch(() => ({}))) as {
           authenticated?: boolean;
+          admin?: boolean;
           user?: { email: string; name?: string; avatarUrl?: string | null };
         };
-        if (active && json.authenticated && json.user?.email.toLowerCase() === ADMIN_ALLOWED_EMAIL) {
+        if (active && json.authenticated && json.admin && json.user?.email) {
           setAdminUser(json.user);
         }
       } catch {
@@ -1358,14 +1376,14 @@ export function AdminDashboardView() {
                 setSection(item.key);
                 setSidebarOpen(false);
               }}
-              className={`flex w-full items-center gap-3 rounded-2xl px-3.5 py-3 text-left transition-all ${
+              className={`cerra-admin-nav-btn group flex w-full items-center gap-3 rounded-2xl px-3.5 py-3 text-left ${
                 active
                   ? 'bg-[#064734] text-white shadow-sm'
                   : 'text-[#0D1F18] hover:bg-[#E6F0EC]/70'
               }`}
             >
               <span
-                className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
+                className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition-transform duration-200 group-hover:scale-105 ${
                   active ? 'bg-white/15 text-white' : 'bg-[#F7F7FF] text-[#064734]'
                 }`}
               >
@@ -1391,7 +1409,7 @@ export function AdminDashboardView() {
           <button
             type="button"
             onClick={() => setAutoLive((v) => !v)}
-            className={`inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-full border text-xs font-medium transition-colors ${
+            className={`cerra-admin-btn inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-full border text-xs font-medium ${
               autoLive
                 ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
                 : 'border-[#E2E4EC] bg-white text-[#52605A]'
@@ -1404,9 +1422,9 @@ export function AdminDashboardView() {
             type="button"
             aria-label="Muat ulang"
             onClick={() => void fetchOverview(false)}
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[#E2E4EC] bg-white text-[#0D1F18] hover:border-[#064734]/40"
+            className="cerra-admin-btn flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[#E2E4EC] bg-white text-[#0D1F18] hover:border-[#064734]/40"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`h-3.5 w-3.5 transition-transform duration-300 ${loading ? 'animate-spin' : 'hover:rotate-45'}`} />
           </button>
         </div>
 
@@ -1420,7 +1438,7 @@ export function AdminDashboardView() {
         <button
           type="button"
           onClick={() => void handleLogout()}
-          className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-full border border-[#E2E4EC] bg-white text-xs font-semibold text-[#0D1F18] transition-colors hover:border-red-200 hover:bg-red-50 hover:text-red-700"
+          className="cerra-admin-btn inline-flex h-10 w-full items-center justify-center gap-2 rounded-full border border-[#E2E4EC] bg-white text-xs font-semibold text-[#0D1F18] hover:border-red-200 hover:bg-red-50 hover:text-red-700"
         >
           <LogOut className="h-3.5 w-3.5" />
           <span>Keluar</span>
@@ -1428,6 +1446,37 @@ export function AdminDashboardView() {
       </div>
     </div>
   );
+
+  const sqlWarningBanner = overview?.dbError ? (
+    <div className="cerra-admin-card rounded-2xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-900">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+        <div className="flex items-start gap-2.5">
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+          <div className="space-y-1">
+            <p className="font-semibold text-amber-900">
+              Peringatan SQL: {overview.dbError}
+            </p>
+            <p className="text-[11px] text-amber-800/90">
+              Role kunci aktif: <span className="font-mono font-semibold">{health?.supabaseKeyRole || 'unknown'}</span>
+              {!health?.supabaseHasServiceRoleKey
+                ? ' · SUPABASE_SERVICE_ROLE_KEY belum diisi di Settings → Secrets.'
+                : health?.supabaseKeyRole === 'anon' || health?.supabaseKeyRole === 'publishable'
+                ? ' · Ganti SUPABASE_SERVICE_ROLE_KEY dengan service_role / sb_secret_ key.'
+                : ' · Jika key sudah benar, jalankan query GRANT di Supabase SQL Editor.'}
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={handleCopySqlGrant}
+          className="cerra-admin-btn inline-flex shrink-0 items-center gap-1.5 self-start rounded-full border border-amber-300 bg-white px-3 py-1.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
+        >
+          {copiedSqlGrant ? <Check className="h-3.5 w-3.5 text-emerald-700" /> : <Copy className="h-3.5 w-3.5" />}
+          <span>{copiedSqlGrant ? 'Tersalin' : 'Salin SQL Grant'}</span>
+        </button>
+      </div>
+    </div>
+  ) : null;
 
   return (
     <div className="min-h-screen bg-[#F7F7FF] text-[#0D1F18]">
@@ -1437,7 +1486,7 @@ export function AdminDashboardView() {
           type="button"
           aria-label="Buka menu"
           onClick={() => setSidebarOpen(true)}
-          className="flex h-9 w-9 items-center justify-center rounded-xl border border-[#E2E4EC] bg-white text-[#0D1F18]"
+          className="cerra-admin-btn flex h-9 w-9 items-center justify-center rounded-xl border border-[#E2E4EC] bg-white text-[#0D1F18]"
         >
           <Menu className="h-4 w-4" />
         </button>
@@ -1448,11 +1497,11 @@ export function AdminDashboardView() {
       {/* Mobile slide-over drawer */}
       {sidebarOpen && (
         <div
-          className="fixed inset-0 z-40 bg-[#0D1F18]/45 backdrop-blur-xs lg:hidden"
+          className="cerra-admin-backdrop fixed inset-0 z-40 bg-[#0D1F18]/45 backdrop-blur-xs lg:hidden"
           onClick={() => setSidebarOpen(false)}
         >
           <aside
-            className="h-full w-72 max-w-[82vw] border-r border-[#E2E4EC] bg-white shadow-2xl"
+            className="cerra-admin-drawer h-full w-72 max-w-[82vw] border-r border-[#E2E4EC] bg-white shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             {sidebarContent}
@@ -1461,14 +1510,14 @@ export function AdminDashboardView() {
       )}
 
       {/* Desktop persistent sidebar */}
-      <aside className="fixed inset-y-0 left-0 z-20 hidden w-64 border-r border-[#E2E4EC] bg-white lg:block">
+      <aside className="cerra-sidebar-desktop-in fixed inset-y-0 left-0 z-20 hidden w-64 border-r border-[#E2E4EC] bg-white lg:block">
         {sidebarContent}
       </aside>
 
       {/* Main Content */}
       <main className="lg:pl-64">
         <div className="mx-auto max-w-6xl space-y-6 px-4 py-6 sm:px-8 sm:py-8">
-          <div className="flex flex-wrap items-end justify-between gap-3">
+          <div key={`header-${section}`} className="cerra-admin-section flex flex-wrap items-end justify-between gap-3">
             <div>
               <h1 className="text-2xl font-bold tracking-tight text-[#0D1F18]">{activeNav.label}</h1>
               <p className="mt-0.5 text-xs text-[#52605A]">
@@ -1480,7 +1529,7 @@ export function AdminDashboardView() {
               </p>
             </div>
             {overview?.timestamp && (
-              <p className="font-mono text-[11px] text-[#52605A]">
+              <p className="font-mono text-[11px] text-[#52605A] tabular-nums">
                 Update {new Date(overview.timestamp).toLocaleTimeString('id-ID')}
               </p>
             )}
@@ -1488,7 +1537,7 @@ export function AdminDashboardView() {
 
           {toast && (
             <div
-              className={`flex items-center gap-2 rounded-2xl border px-4 py-3 text-xs font-medium ${
+              className={`cerra-admin-toast flex items-center gap-2 rounded-2xl border px-4 py-3 text-xs font-medium ${
                 toast.kind === 'ok'
                   ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
                   : 'border-red-200 bg-red-50 text-red-700'
@@ -1505,9 +1554,13 @@ export function AdminDashboardView() {
 
           {/* OVERVIEW */}
           {section === 'overview' && (
-            <>
+            <div key="section-overview" className="cerra-admin-section space-y-6">
+              {sqlWarningBanner}
               <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-                <div className="rounded-3xl border border-[#E2E4EC] bg-white p-5">
+                <div
+                  style={{ animationDelay: '0ms' }}
+                  className="cerra-admin-card cerra-admin-card-lift rounded-3xl border border-[#E2E4EC] bg-white p-5"
+                >
                   <div className="flex items-center justify-between text-[#52605A]">
                     <span className="text-xs font-medium">Total User</span>
                     <Users className="h-4 w-4 text-[#064734]" />
@@ -1520,7 +1573,10 @@ export function AdminDashboardView() {
                   </p>
                 </div>
 
-                <div className="rounded-3xl border border-[#E2E4EC] bg-white p-5">
+                <div
+                  style={{ animationDelay: '45ms' }}
+                  className="cerra-admin-card cerra-admin-card-lift rounded-3xl border border-[#E2E4EC] bg-white p-5"
+                >
                   <div className="flex items-center justify-between text-[#52605A]">
                     <span className="text-xs font-medium">Total Topup</span>
                     <Wallet className="h-4 w-4 text-[#064734]" />
@@ -1533,7 +1589,10 @@ export function AdminDashboardView() {
                   </p>
                 </div>
 
-                <div className="rounded-3xl border border-[#E2E4EC] bg-white p-5">
+                <div
+                  style={{ animationDelay: '90ms' }}
+                  className="cerra-admin-card cerra-admin-card-lift rounded-3xl border border-[#E2E4EC] bg-white p-5"
+                >
                   <div className="flex items-center justify-between text-[#52605A]">
                     <span className="text-xs font-medium">Request AI</span>
                     <Activity className="h-4 w-4 text-[#064734]" />
@@ -1546,7 +1605,10 @@ export function AdminDashboardView() {
                   </p>
                 </div>
 
-                <div className="rounded-3xl border border-[#E2E4EC] bg-white p-5">
+                <div
+                  style={{ animationDelay: '135ms' }}
+                  className="cerra-admin-card cerra-admin-card-lift rounded-3xl border border-[#E2E4EC] bg-white p-5"
+                >
                   <div className="flex items-center justify-between text-[#52605A]">
                     <span className="text-xs font-medium">Bonus Beredar</span>
                     <Coins className="h-4 w-4 text-[#064734]" />
@@ -1562,7 +1624,8 @@ export function AdminDashboardView() {
 
               {/* Live Traffic & DDoS Monitor */}
               <section
-                className={`rounded-3xl border bg-white p-5 transition-colors ${
+                style={{ animationDelay: '160ms' }}
+                className={`cerra-admin-card rounded-3xl border bg-white p-5 transition-colors ${
                   traffic?.threatLevel === 'critical'
                     ? 'border-red-300 shadow-[0_0_0_3px_rgba(239,68,68,0.08)]'
                     : traffic?.threatLevel === 'elevated'
@@ -1612,7 +1675,7 @@ export function AdminDashboardView() {
 
                 {traffic && traffic.alerts.length > 0 && (
                   <div
-                    className={`mt-4 space-y-1 rounded-2xl border px-4 py-3 text-xs ${
+                    className={`cerra-admin-expand mt-4 space-y-1 rounded-2xl border px-4 py-3 text-xs ${
                       traffic.threatLevel === 'critical'
                         ? 'border-red-200 bg-red-50 text-red-800'
                         : 'border-amber-200 bg-amber-50 text-amber-900'
@@ -1628,7 +1691,7 @@ export function AdminDashboardView() {
                 )}
 
                 <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
-                  <div className="rounded-2xl bg-[#F7F7FF] p-3.5">
+                  <div style={{ animationDelay: '180ms' }} className="cerra-admin-subtile rounded-2xl bg-[#F7F7FF] p-3.5">
                     <p className="text-[11px] font-medium text-[#52605A]">Request / Detik</p>
                     <p className="mt-1 font-mono text-xl font-bold tabular-nums text-[#0D1F18]">
                       {traffic?.rpsNow ?? 0}
@@ -1638,7 +1701,7 @@ export function AdminDashboardView() {
                     </p>
                   </div>
 
-                  <div className="rounded-2xl bg-[#F7F7FF] p-3.5">
+                  <div style={{ animationDelay: '220ms' }} className="cerra-admin-subtile rounded-2xl bg-[#F7F7FF] p-3.5">
                     <p className="text-[11px] font-medium text-[#52605A]">Request / Menit</p>
                     <p className="mt-1 font-mono text-xl font-bold tabular-nums text-[#0D1F18]">
                       {traffic?.rpm1m ?? 0}
@@ -1648,7 +1711,7 @@ export function AdminDashboardView() {
                     </p>
                   </div>
 
-                  <div className="rounded-2xl bg-[#F7F7FF] p-3.5">
+                  <div style={{ animationDelay: '260ms' }} className="cerra-admin-subtile rounded-2xl bg-[#F7F7FF] p-3.5">
                     <p className="text-[11px] font-medium text-[#52605A]">IP &amp; User Aktif</p>
                     <p className="mt-1 font-mono text-xl font-bold tabular-nums text-[#0D1F18]">
                       {traffic?.uniqueIps1m ?? 0}
@@ -1658,7 +1721,7 @@ export function AdminDashboardView() {
                     </p>
                   </div>
 
-                  <div className="rounded-2xl bg-[#F7F7FF] p-3.5">
+                  <div style={{ animationDelay: '300ms' }} className="cerra-admin-subtile rounded-2xl bg-[#F7F7FF] p-3.5">
                     <p className="text-[11px] font-medium text-[#52605A]">Ditolak (403/429)</p>
                     <p
                       className={`mt-1 font-mono text-xl font-bold tabular-nums ${
@@ -1826,7 +1889,8 @@ export function AdminDashboardView() {
                               src.ip === 'localhost' ||
                               src.ip === 'unknown';
                             const isAdminSelf =
-                              src.email?.toLowerCase() === ADMIN_ALLOWED_EMAIL;
+                              Boolean(adminUser?.email) &&
+                              src.email?.toLowerCase() === adminUser?.email?.toLowerCase();
                             return (
                               <tr key={src.ip}>
                                 <td className="py-2.5 pr-3">
@@ -1983,7 +2047,10 @@ export function AdminDashboardView() {
 
               {/* Charts */}
               <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-                <section className="rounded-3xl border border-[#E2E4EC] bg-white p-5">
+                <section
+                  style={{ animationDelay: '220ms' }}
+                  className="cerra-admin-card cerra-admin-card-lift rounded-3xl border border-[#E2E4EC] bg-white p-5"
+                >
                   <div className="mb-4 flex items-center justify-between">
                     <div>
                       <h2 className="text-sm font-semibold">Trafik Request (12 Jam)</h2>
@@ -2046,7 +2113,10 @@ export function AdminDashboardView() {
                   </div>
                 </section>
 
-                <section className="rounded-3xl border border-[#E2E4EC] bg-white p-5">
+                <section
+                  style={{ animationDelay: '270ms' }}
+                  className="cerra-admin-card cerra-admin-card-lift rounded-3xl border border-[#E2E4EC] bg-white p-5"
+                >
                   <div className="mb-4 flex items-center justify-between">
                     <div>
                       <h2 className="text-sm font-semibold">Revenue Topup (12 Jam)</h2>
@@ -2098,7 +2168,10 @@ export function AdminDashboardView() {
 
               {/* System Health + Recent Usage */}
               <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">
-                <section className="rounded-3xl border border-[#E2E4EC] bg-white p-5">
+                <section
+                  style={{ animationDelay: '310ms' }}
+                  className="cerra-admin-card cerra-admin-card-lift rounded-3xl border border-[#E2E4EC] bg-white p-5"
+                >
                   <div className="flex items-center gap-2">
                     <Server className="h-4 w-4 text-[#064734]" />
                     <h2 className="text-sm font-semibold">Status Layanan</h2>
@@ -2110,10 +2183,11 @@ export function AdminDashboardView() {
                       { label: 'Bot Telegram', ok: Boolean(health?.telegramBotConfigured) },
                       { label: 'OpenRouter', ok: Boolean(health?.openrouterConfigured) },
                       { label: 'QRIS', ok: Boolean(health?.qrisConfigured) },
-                    ].map((svc) => (
+                    ].map((svc, idx) => (
                       <div
                         key={svc.label}
-                        className="flex items-center justify-between rounded-xl bg-[#F7F7FF] px-3 py-2"
+                        style={{ animationDelay: `${340 + idx * 35}ms` }}
+                        className="cerra-admin-subtile flex items-center justify-between rounded-xl bg-[#F7F7FF] px-3 py-2"
                       >
                         <span className="font-medium">{svc.label}</span>
                         <span
@@ -2132,7 +2206,10 @@ export function AdminDashboardView() {
                   </div>
                 </section>
 
-                <section className="rounded-3xl border border-[#E2E4EC] bg-white p-5 lg:col-span-2">
+                <section
+                  style={{ animationDelay: '350ms' }}
+                  className="cerra-admin-card cerra-admin-card-lift rounded-3xl border border-[#E2E4EC] bg-white p-5 lg:col-span-2"
+                >
                   <h2 className="text-sm font-semibold">Aktivitas Model Terbaru</h2>
                   <div className="mt-4 overflow-x-auto">
                     <table className="w-full text-left text-xs">
@@ -2146,7 +2223,7 @@ export function AdminDashboardView() {
                       </thead>
                       <tbody className="divide-y divide-[#ECEEF3]">
                         {(overview?.recentUsage || []).slice(0, 8).map((log) => (
-                          <tr key={log.id}>
+                          <tr key={log.id} className="cerra-admin-row">
                             <td className="py-2.5 font-mono text-[11px] font-medium">{log.modelId}</td>
                             <td className="py-2.5 text-[#52605A]">{log.email}</td>
                             <td className="py-2.5 text-right font-mono tabular-nums">
@@ -2174,7 +2251,10 @@ export function AdminDashboardView() {
               </div>
 
               {/* Admin API Keys Control */}
-              <section className="rounded-3xl border border-[#E2E4EC] bg-white p-5">
+              <section
+                style={{ animationDelay: '390ms' }}
+                className="cerra-admin-card rounded-3xl border border-[#E2E4EC] bg-white p-5"
+              >
                 <div className="mb-4 flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2">
                     <KeyRound className="h-4 w-4 text-[#064734]" />
@@ -2198,7 +2278,7 @@ export function AdminDashboardView() {
                     </thead>
                     <tbody className="divide-y divide-[#ECEEF3]">
                       {apiKeys.map((k) => (
-                        <tr key={k.id}>
+                        <tr key={k.id} className="cerra-admin-row">
                           <td className="py-3 font-semibold">{k.name}</td>
                           <td className="py-3 font-mono text-[11px] text-[#52605A]">
                             {k.prefix}••••{k.last4}
@@ -2226,7 +2306,7 @@ export function AdminDashboardView() {
                                 type="button"
                                 disabled={keyBusyId === k.id || (k.expired && k.revoked)}
                                 onClick={() => void handleToggleApiKey(k)}
-                                className={`inline-flex h-8 items-center gap-1 rounded-full border px-3 text-[11px] font-semibold transition-colors disabled:opacity-45 ${
+                                className={`cerra-admin-btn inline-flex h-8 items-center gap-1 rounded-full border px-3 text-[11px] font-semibold disabled:opacity-45 ${
                                   k.revoked
                                     ? 'border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-600 hover:text-white'
                                     : 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-600 hover:text-white'
@@ -2240,7 +2320,7 @@ export function AdminDashboardView() {
                                 disabled={keyBusyId === k.id}
                                 aria-label="Hapus API key"
                                 onClick={() => void handleDeleteApiKey(k)}
-                                className="flex h-8 w-8 items-center justify-center rounded-full border border-[#E2E4EC] text-[#52605A] hover:border-red-300 hover:text-red-700"
+                                className="cerra-admin-btn flex h-8 w-8 items-center justify-center rounded-full border border-[#E2E4EC] text-[#52605A] hover:border-red-300 hover:text-red-700"
                               >
                                 <Trash2 className="h-3.5 w-3.5" />
                               </button>
@@ -2259,12 +2339,15 @@ export function AdminDashboardView() {
                   </table>
                 </div>
               </section>
-            </>
+            </div>
           )}
 
           {/* DAFTAR PENGGUNA */}
           {section === 'users' && (
-            <section className="rounded-3xl border border-[#E2E4EC] bg-white p-5">
+            <section
+              key="section-users"
+              className="cerra-admin-section rounded-3xl border border-[#E2E4EC] bg-white p-5"
+            >
               <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <div className="flex flex-wrap items-center gap-2">
                   <h2 className="text-sm font-semibold">
@@ -2285,17 +2368,12 @@ export function AdminDashboardView() {
                     value={userSearch}
                     onChange={(e) => setUserSearch(e.target.value)}
                     placeholder="Cari email atau nama..."
-                    className="h-10 w-full rounded-full border border-[#E2E4EC] bg-[#F7F7FF] pr-4 pl-10 text-xs focus:border-[#064734] focus:bg-white focus:outline-none"
+                    className="h-10 w-full rounded-full border border-[#E2E4EC] bg-[#F7F7FF] pr-4 pl-10 text-xs transition-colors focus:border-[#064734] focus:bg-white focus:outline-none"
                   />
                 </div>
               </div>
 
-              {overview?.dbError && (
-                <div className="mb-4 flex items-center gap-2 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-800">
-                  <AlertCircle className="h-4 w-4 shrink-0" />
-                  <span>Peringatan SQL: {overview.dbError}</span>
-                </div>
-              )}
+              {sqlWarningBanner && <div className="mb-4">{sqlWarningBanner}</div>}
 
               {/* Desktop Table */}
               <div className="hidden overflow-x-auto md:block">
@@ -2312,11 +2390,17 @@ export function AdminDashboardView() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#ECEEF3]">
-                    {filteredUsers.map((u) => {
-                      const isMainAdmin = u.email.toLowerCase() === ADMIN_ALLOWED_EMAIL;
+                    {filteredUsers.map((u, idx) => {
+                      const isMainAdmin =
+                        Boolean(adminUser?.email) &&
+                        u.email.toLowerCase() === adminUser?.email?.toLowerCase();
                       const canActEmail = Boolean(u.email && u.email !== '-');
                       return (
-                        <tr key={u.id}>
+                        <tr
+                          key={u.id}
+                          style={{ animationDelay: `${Math.min(idx, 10) * 24}ms` }}
+                          className="cerra-admin-row"
+                        >
                           <td className="py-3">
                             <p className="font-semibold text-[#0D1F18]">{u.name}</p>
                             <p className="text-[11px] text-[#52605A]">{u.email}</p>
@@ -2422,13 +2506,16 @@ export function AdminDashboardView() {
 
               {/* Mobile User Cards (Ban & Gift buttons always visible without horizontal scroll) */}
               <div className="space-y-3 md:hidden">
-                {filteredUsers.map((u) => {
-                  const isMainAdmin = u.email.toLowerCase() === ADMIN_ALLOWED_EMAIL;
+                {filteredUsers.map((u, idx) => {
+                  const isMainAdmin =
+                    Boolean(adminUser?.email) &&
+                    u.email.toLowerCase() === adminUser?.email?.toLowerCase();
                   const canActEmail = Boolean(u.email && u.email !== '-');
                   return (
                     <div
                       key={u.id}
-                      className="rounded-2xl border border-[#ECEEF3] bg-[#F7F7FF]/60 p-4"
+                      style={{ animationDelay: `${Math.min(idx, 10) * 35}ms` }}
+                      className="cerra-admin-card rounded-2xl border border-[#ECEEF3] bg-[#F7F7FF]/60 p-4"
                     >
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
@@ -2524,10 +2611,11 @@ export function AdminDashboardView() {
 
           {/* GIFT TOKEN */}
           {section === 'gift' && (
-            <div className="grid grid-cols-1 gap-5 lg:grid-cols-5">
+            <div key="section-gift" className="cerra-admin-section grid grid-cols-1 gap-5 lg:grid-cols-5">
               <form
                 onSubmit={handleGiftSubmit}
-                className="space-y-5 rounded-3xl border border-[#E2E4EC] bg-white p-6 lg:col-span-3"
+                style={{ animationDelay: '0ms' }}
+                className="cerra-admin-card space-y-5 rounded-3xl border border-[#E2E4EC] bg-white p-6 lg:col-span-3"
               >
                 <div className="flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5">
@@ -2748,13 +2836,17 @@ export function AdminDashboardView() {
               </form>
 
               {/* Riwayat Gift Token */}
-              <section className="rounded-3xl border border-[#E2E4EC] bg-white p-6 lg:col-span-2">
+              <section
+                style={{ animationDelay: '70ms' }}
+                className="cerra-admin-card rounded-3xl border border-[#E2E4EC] bg-white p-6 lg:col-span-2"
+              >
                 <h2 className="text-sm font-semibold text-[#0D1F18]">Riwayat Gift Token</h2>
                 <div className="mt-4 space-y-3">
-                  {(overview?.recentGifts || []).map((g) => (
+                  {(overview?.recentGifts || []).map((g, idx) => (
                     <div
                       key={g.id}
-                      className="rounded-2xl border border-[#ECEEF3] bg-[#F7F7FF]/60 p-3.5"
+                      style={{ animationDelay: `${Math.min(idx, 8) * 35}ms` }}
+                      className="cerra-admin-subtile rounded-2xl border border-[#ECEEF3] bg-[#F7F7FF]/60 p-3.5"
                     >
                       <div className="flex items-start justify-between gap-2">
                         <p className="min-w-0 truncate text-xs font-semibold text-[#0D1F18]">
@@ -2787,10 +2879,11 @@ export function AdminDashboardView() {
 
           {/* CODE PROMO */}
           {section === 'promos' && (
-            <div className="grid grid-cols-1 gap-5 lg:grid-cols-5">
+            <div key="section-promos" className="cerra-admin-section grid grid-cols-1 gap-5 lg:grid-cols-5">
               <form
                 onSubmit={(e) => void handleCreatePromo(e)}
-                className="space-y-4 rounded-3xl border border-[#E2E4EC] bg-white p-6 lg:col-span-2"
+                style={{ animationDelay: '0ms' }}
+                className="cerra-admin-card space-y-4 rounded-3xl border border-[#E2E4EC] bg-white p-6 lg:col-span-2"
               >
                 <div className="flex items-center gap-2">
                   <Plus className="h-4 w-4 text-[#064734]" />
@@ -2934,13 +3027,17 @@ export function AdminDashboardView() {
                 </button>
               </form>
 
-              <section className="rounded-3xl border border-[#E2E4EC] bg-white p-6 lg:col-span-3">
+              <section
+                style={{ animationDelay: '70ms' }}
+                className="cerra-admin-card rounded-3xl border border-[#E2E4EC] bg-white p-6 lg:col-span-3"
+              >
                 <h2 className="text-sm font-semibold">Daftar Code Promo</h2>
                 <div className="mt-4 space-y-3">
-                  {(overview?.promos || []).map((p) => (
+                  {(overview?.promos || []).map((p, idx) => (
                     <div
                       key={p.code}
-                      className="flex flex-col gap-3 rounded-2xl border border-[#ECEEF3] bg-[#F7F7FF]/60 p-4 sm:flex-row sm:items-center sm:justify-between"
+                      style={{ animationDelay: `${Math.min(idx, 8) * 35}ms` }}
+                      className="cerra-admin-subtile flex flex-col gap-3 rounded-2xl border border-[#ECEEF3] bg-[#F7F7FF]/60 p-4 sm:flex-row sm:items-center sm:justify-between"
                     >
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
@@ -3000,10 +3097,11 @@ export function AdminDashboardView() {
 
           {/* MODELS / CUSTOM PROVIDERS */}
           {section === 'models' && (
-            <div className="grid grid-cols-1 gap-5 lg:grid-cols-5">
+            <div key="section-models" className="cerra-admin-section grid grid-cols-1 gap-5 lg:grid-cols-5">
               <form
                 onSubmit={(e) => void handleAddProvider(e)}
-                className="space-y-4 rounded-3xl border border-[#E2E4EC] bg-white p-6 lg:col-span-2"
+                style={{ animationDelay: '0ms' }}
+                className="cerra-admin-card space-y-4 rounded-3xl border border-[#E2E4EC] bg-white p-6 lg:col-span-2"
               >
                 <div className="flex items-center gap-2">
                   <Plus className="h-4 w-4 text-[#064734]" />
@@ -3091,7 +3189,10 @@ export function AdminDashboardView() {
                 </button>
               </form>
 
-              <section className="rounded-3xl border border-[#E2E4EC] bg-white p-6 lg:col-span-3">
+              <section
+                style={{ animationDelay: '70ms' }}
+                className="cerra-admin-card rounded-3xl border border-[#E2E4EC] bg-white p-6 lg:col-span-3"
+              >
                 <div className="mb-4 flex items-center justify-between">
                   <h2 className="text-sm font-semibold">Provider Terhubung</h2>
                   <span className="font-mono text-xs text-[#52605A]">
@@ -3100,12 +3201,13 @@ export function AdminDashboardView() {
                 </div>
 
                 <div className="space-y-3">
-                  {providers.map((prov) => {
+                  {providers.map((prov, idx) => {
                     const isExpanded = expandedProvId === prov.id;
                     return (
                       <div
                         key={prov.id}
-                        className="rounded-2xl border border-[#ECEEF3] bg-[#F7F7FF]/60 p-4"
+                        style={{ animationDelay: `${Math.min(idx, 8) * 40}ms` }}
+                        className="cerra-admin-subtile rounded-2xl border border-[#ECEEF3] bg-[#F7F7FF]/60 p-4"
                       >
                         <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                           <div className="min-w-0">
@@ -3196,7 +3298,7 @@ export function AdminDashboardView() {
                         {editingProvId === prov.id && (
                           <form
                             onSubmit={(e) => void handleSaveEditProvider(e, prov)}
-                            className="mt-3 space-y-2.5 rounded-xl border border-[#E2E4EC] bg-white p-3.5"
+                            className="cerra-admin-expand mt-3 space-y-2.5 rounded-xl border border-[#E2E4EC] bg-white p-3.5"
                           >
                             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                               <div>
@@ -3284,7 +3386,7 @@ export function AdminDashboardView() {
                               {isExpanded ? 'Sembunyikan daftar model' : `Lihat ${prov.sampleModels.length} contoh model`}
                             </button>
                             {isExpanded && (
-                              <div className="mt-2 divide-y divide-[#ECEEF3] rounded-xl border border-[#E2E4EC] bg-white px-3">
+                              <div className="cerra-admin-expand mt-2 divide-y divide-[#ECEEF3] rounded-xl border border-[#E2E4EC] bg-white px-3">
                                 {prov.sampleModels.map((m) => (
                                   <div key={m.id} className="flex items-center justify-between gap-2 py-2 text-[11px]">
                                     <div className="min-w-0">
@@ -3337,7 +3439,7 @@ export function AdminDashboardView() {
             role="dialog"
             aria-modal="true"
             aria-labelledby="ban-modal-title"
-            className="fixed inset-0 z-[120] flex items-center justify-center bg-[#0D1F18]/50 p-4 backdrop-blur-xs"
+            className="cerra-admin-backdrop fixed inset-0 z-[120] flex items-center justify-center bg-[#0D1F18]/50 p-4 backdrop-blur-xs"
             onClick={() => setBanTarget(null)}
           >
             <form
@@ -3447,7 +3549,7 @@ export function AdminDashboardView() {
             role="dialog"
             aria-modal="true"
             aria-labelledby="gift-all-modal-title"
-            className="fixed inset-0 z-[120] flex items-center justify-center bg-[#0D1F18]/50 p-4 backdrop-blur-xs"
+            className="cerra-admin-backdrop fixed inset-0 z-[120] flex items-center justify-center bg-[#0D1F18]/50 p-4 backdrop-blur-xs"
             onClick={() => setGiftConfirmAllOpen(false)}
           >
             <div

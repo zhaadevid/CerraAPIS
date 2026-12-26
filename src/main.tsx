@@ -9,6 +9,16 @@ const clerkPublishableKey =
     ? import.meta.env.VITE_CLERK_PUBLISHABLE_KEY.trim()
     : '';
 
+if (typeof document !== 'undefined') {
+  const existingCanonical = document.querySelector('link[rel="canonical"]');
+  if (!existingCanonical) {
+    const canonical = document.createElement('link');
+    canonical.rel = 'canonical';
+    canonical.href = `https://cerrapi.web.id${window.location.pathname || '/'}`;
+    document.head.appendChild(canonical);
+  }
+}
+
 createRoot(document.getElementById('root')!).render(
   <ErrorBoundary>
     {clerkPublishableKey ? (

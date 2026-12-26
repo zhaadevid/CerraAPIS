@@ -25,6 +25,7 @@ import {
   findSupabaseUserByEmail,
   getOrCreateSupabaseWalletByEmail,
   getSupabaseAdminOverviewData,
+  getSupabaseDiagnostics,
   giftSupabaseTokensToUsers,
   incrementSupabasePromoCodeUsage,
   insertSupabaseUsageLog,
@@ -59,15 +60,78 @@ const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
 
-// Defensive HTTP security headers (no X-Frame-Options so embedded preview works cleanly)
+// Defensive HTTP security headers (clickjacking protection in production while keeping AI Studio preview iframe working)
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('X-DNS-Prefetch-Control', 'off');
-  res.setHeader('Permissions-Policy', 'camera=(), microphone=(self), geolocation=()');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(self), geolocation=(), payment=()');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+
   const p = (req.path || '/').toLowerCase();
-  if (p.startsWith('/role/admin') || p.startsWith('/api/admin')) {
-    res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
+  const isGatewayApi = p.startsWith('/api/v1/') || p.startsWith('/v1/') || p === '/v1';
+  if (!isGatewayApi) {
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
+  }
+
+  const forwardedProto = (req.header('x-forwarded-proto') || '').toLowerCase();
+  const isHttps = req.secure || forwardedProto === 'https';
+  if (isHttps) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains; preload');
+  }
+
+  const hostLower = (req.header('x-forwarded-host') || req.hostname || '').toLowerCase().split(':')[0];
+  const isPreviewHost =
+    hostLower === 'localhost' ||
+    hostLower === '127.0.0.1' ||
+    hostLower.endsWith('.run.app') ||
+    hostLower.includes('aistudio');
+
+  if (!isPreviewHost) {
+    res.setHeader('X-Frame-Options', 'DENY');
+  }
+
+  const isProd = process.env.NODE_ENV === 'production';
+  const scriptSrc = isProd
+    ? "script-src 'self' https://clerk.cerrapi.web.id https://*.clerk.accounts.dev https://challenges.cloudflare.com"
+    : "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://clerk.cerrapi.web.id https://*.clerk.accounts.dev https://challenges.cloudflare.com";
+  const frameAncestors = isPreviewHost
+    ? "frame-ancestors 'self' https://aistudio.google.com https://*.google.com"
+    : "frame-ancestors 'none'";
+
+  res.setHeader(
+    'Content-Security-Policy',
+    [
+      "default-src 'self'",
+      scriptSrc,
+      "connect-src 'self' https://api.cerrapi.web.id https://clerk.cerrapi.web.id https://*.clerk.accounts.dev https://challenges.cloudflare.com",
+      "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+      "font-src 'self' data: https://fonts.gstatic.com",
+      "img-src 'self' data: blob: https:",
+      "media-src 'self' blob:",
+      "frame-src https://clerk.cerrapi.web.id https://*.clerk.accounts.dev https://challenges.cloudflare.com",
+      frameAncestors,
+      "base-uri 'self'",
+      "object-src 'none'",
+      "form-action 'self'",
+    ].join('; ')
+  );
+
+  if (
+    p.startsWith('/role/admin') ||
+    p.startsWith('/api/admin') ||
+    p.startsWith('/api/auth') ||
+    p.startsWith('/api/wallet') ||
+    p.startsWith('/api/keys') ||
+    p.startsWith('/api/memories') ||
+    p.startsWith('/api/chat') ||
+    p.startsWith('/api/topup') ||
+    p.startsWith('/api/telegram') ||
+    p.startsWith('/api/media')
+  ) {
+    if (p.startsWith('/role/admin') || p.startsWith('/api/admin')) {
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
+    }
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     res.setHeader('Pragma', 'no-cache');
   }
@@ -79,6 +143,11 @@ const largeJsonParser = express.json({ limit: '15mb' });
 const defaultJsonParser = express.json({ limit: '256kb' });
 const LARGE_BODY_PATHS = new Set([
   '/api/chat',
+  '/api/media/generate-image',
+  '/api/media/generate-video',
+  '/api/media/generate-music',
+  '/api/media/generate-speech',
+  '/api/media/transcribe-audio',
   '/api/v1/chat/completions',
   '/api/v1/images/generations',
   '/api/v1/audio/speech',
@@ -486,13 +555,17 @@ function getRouteRateRule(method: string, pathOnly: string): { scope: string; ma
     pathOnly === '/api/auth/register' ||
     pathOnly === '/api/auth/request-reset' ||
     pathOnly === '/api/auth/confirm-reset' ||
+    pathOnly === '/api/auth/reset-slug/verify' ||
     pathOnly === '/api/admin/auth/clerk-sync' ||
     pathOnly.startsWith('/api/auth/reset-slug/')
   ) {
     return { scope: 'auth', max: 15 };
   }
   if (pathOnly === '/api/topup/apply-promo') {
-    return { scope: 'promo', max: 12 };
+    return { scope: 'promo', max: 6 };
+  }
+  if (pathOnly.startsWith('/api/media/') && !pathOnly.startsWith('/api/media/blob/')) {
+    return { scope: 'media', max: 12 };
   }
   if (pathOnly === '/api/topup/create-qris' || pathOnly === '/api/topup/check-status') {
     return { scope: 'topup', max: 20 };
@@ -1718,17 +1791,43 @@ function formatModelGatewayError(
   statusCode = 502,
   language: 'id' | 'en' = 'id'
 ): string {
-  let msg = extractReadableErrorText(rawOrPayload);
-  msg = replaceExternalUrlsWithCerra(msg, CERRA_SUPPORT_URL)
+  const rawText = extractReadableErrorText(rawOrPayload);
+  const lower = rawText.toLowerCase();
+
+  if (
+    statusCode === 429 ||
+    lower.includes('429') ||
+    lower.includes('rate limit') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('quota') ||
+    lower.includes('free tier')
+  ) {
+    return language === 'en'
+      ? `Temporary rate limit reached for this AI service. Please try again shortly at ${CERRA_SUPPORT_URL}`
+      : `Batas permintaan layanan AI sedang penuh untuk sementara. Silakan coba lagi beberapa saat lagi di ${CERRA_SUPPORT_URL}`;
+  }
+
+  if (
+    statusCode === 403 ||
+    lower.includes('permission_denied') ||
+    lower.includes('billing') ||
+    lower.includes('api key')
+  ) {
+    return language === 'en'
+      ? `This AI service is temporarily unavailable. Check status at ${CERRA_SUPPORT_URL}`
+      : `Layanan AI ini sedang dalam pemeliharaan sementara. Cek status di ${CERRA_SUPPORT_URL}`;
+  }
+
+  let msg = replaceExternalUrlsWithCerra(rawText, CERRA_SUPPORT_URL)
     .replace(
-      /\b(?:openrouter(?:\.ai)?|xkiro(?:\.com)?|yuianai(?:\.me)?|google\s*ai\s*studio|generativelanguage\.googleapis\.com|googleapis\.com|openai(?:\.com)?|anthropic(?:\.com)?|vertex\s*ai|upstream\s*provider|provider\s*upstream)\b/gi,
+      /\b(?:openrouter(?:\.ai)?|xkiro(?:\.com)?|yuianai(?:\.me)?|google\s*ai\s*studio|generativelanguage\.googleapis\.com|googleapis\.com|openai(?:\.com)?|anthropic(?:\.com)?|vertex\s*ai|upstream\s*provider|provider\s*upstream|gemini-omni-[a-z0-9.-]+|lyria-[a-z0-9.-]+|fish-audio\/[a-z0-9.-]+|sensenova\/[a-z0-9.-]+|gemini-3\.5-transcribe|free\s*tier)\b/gi,
       'Cerra API'
     )
     .replace(/\bProvider returned error\b/gi, language === 'en' ? 'Model service returned an error' : 'Layanan model mengalami gangguan')
     .replace(/\s{2,}/g, ' ')
     .trim();
 
-  if (!msg || msg.startsWith('{') || msg.startsWith('[')) {
+  if (!msg || msg.startsWith('{') || msg.startsWith('[') || lower.includes('stack') || lower.includes('econn')) {
     msg =
       language === 'en'
         ? `Model service is currently unavailable (HTTP ${statusCode}).`
@@ -3200,9 +3299,25 @@ app.delete('/api/keys/:id', async (req, res) => {
   res.json({ ok: true });
 });
 
-// GET /api/models — paginated catalog grouped by family
+// GET /api/models — paginated catalog grouped by family (sanitized public fields)
 app.get('/api/models', async (req, res) => {
   try {
+    if (req.query.page !== undefined) {
+      const rawPage = String(req.query.page).trim();
+      if (!/^\d+$/.test(rawPage) || Number(rawPage) < 1) {
+        res.status(400).json({ ok: false, error: 'Parameter page harus berupa angka positif.' });
+        return;
+      }
+    }
+    if (req.query.limit !== undefined) {
+      const rawLimit = String(req.query.limit).trim();
+      const parsedLimit = Number(rawLimit);
+      if (!/^\d+$/.test(rawLimit) || !Number.isFinite(parsedLimit) || parsedLimit < 1 || parsedLimit > 1000) {
+        res.status(400).json({ ok: false, error: 'Parameter limit harus berupa angka antara 1 hingga 1000.' });
+        return;
+      }
+    }
+
     const pageRaw = Number(req.query.page ?? 1);
     const limitRaw = Number(req.query.limit ?? 20);
     const page = Number.isFinite(pageRaw) && pageRaw >= 1 ? Math.floor(pageRaw) : 1;
@@ -3213,8 +3328,6 @@ app.get('/api/models', async (req, res) => {
     const search = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
     const provider =
       typeof req.query.provider === 'string' ? req.query.provider.trim().toLowerCase() : '';
-    const sourceFilter =
-      typeof req.query.source === 'string' ? req.query.source.trim().toLowerCase() : '';
     const tierFilter =
       typeof req.query.tier === 'string' ? req.query.tier.trim().toLowerCase() : 'all';
     const refresh = req.query.refresh === '1';
@@ -3245,9 +3358,6 @@ app.get('/api/models', async (req, res) => {
       }));
 
     let filtered = tierFiltered;
-    if (sourceFilter && sourceFilter !== 'all') {
-      filtered = filtered.filter((m) => m.source === sourceFilter);
-    }
     if (provider && provider !== 'all') {
       filtered = filtered.filter(
         (m) => m.group.toLowerCase() === provider || m.provider.toLowerCase() === provider
@@ -3260,7 +3370,6 @@ app.get('/api/models', async (req, res) => {
           m.id.toLowerCase().includes(search) ||
           m.group.toLowerCase().includes(search) ||
           formatGroupLabel(m.group).toLowerCase().includes(search) ||
-          m.source.toLowerCase().includes(search) ||
           m.description.toLowerCase().includes(search)
       );
     }
@@ -3269,7 +3378,13 @@ app.get('/api/models', async (req, res) => {
     const totalPages = Math.max(1, Math.ceil(total / limit));
     const safePage = Math.min(page, totalPages);
     const start = (safePage - 1) * limit;
-    const items = filtered.slice(start, start + limit).map(({ upstreamId: _upstreamId, ...rest }) => rest);
+    const toPublicCatalogItem = ({
+      upstreamId: _upstreamId,
+      source: _source,
+      customProviderId: _customProviderId,
+      ...rest
+    }: CerraModel) => rest;
+    const items = filtered.slice(start, start + limit).map(toPublicCatalogItem);
 
     res.json({
       items,
@@ -3279,28 +3394,27 @@ app.get('/api/models', async (req, res) => {
       limit,
       totalPages,
       providers,
-      sources: cachedCounts,
       usdToIdr: cachedUsdToIdr,
-      source: 'cerra-gateway',
-      fetchedAt: cachedAt,
     });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Failed to fetch free models';
     if (cachedModels.length > 0) {
+      const sanitizeItem = ({
+        upstreamId: _upstreamId,
+        source: _source,
+        customProviderId: _customProviderId,
+        ...rest
+      }: CerraModel) => rest;
       res.status(200).json({
-        items: cachedModels.slice(0, 20),
+        items: cachedModels.slice(0, 20).map(sanitizeItem),
         total: cachedModels.length,
         totalAll: cachedModels.length,
         page: 1,
         limit: 20,
         totalPages: Math.max(1, Math.ceil(cachedModels.length / 20)),
         providers: [],
-        sources: cachedCounts,
         usdToIdr: cachedUsdToIdr,
-        source: 'cerra-gateway',
-        fetchedAt: cachedAt,
         stale: true,
-        warning: message,
       });
       return;
     }
@@ -3525,42 +3639,76 @@ function escapeHtml(raw: string): string {
     .replace(/'/g, '&#39;');
 }
 
+const RESET_TOKEN_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours expiry
+
+function maskEmailAddress(email: string): string {
+  const clean = (email || '').trim().toLowerCase();
+  const [local = '', domain = ''] = clean.split('@');
+  if (!local || !domain) return '***';
+  const visibleStart = local.slice(0, Math.min(2, local.length));
+  const visibleEnd = local.length > 4 ? local.slice(-1) : '';
+  return `${visibleStart}***${visibleEnd}@${domain}`;
+}
+
 const resetTokens = loadResetTokens();
 
-app.get('/api/auth/reset-slug/:slug', async (req, res) => {
-  const slug = typeof req.params?.slug === 'string' ? req.params.slug.trim() : '';
+async function verifyResetSlugValue(slug: string): Promise<{
+  ok: true;
+  maskedEmail: string;
+} | {
+  ok: false;
+  status: number;
+  error: string;
+}> {
   if (!isStrictResetSlug(slug)) {
-    res.status(404).json({ ok: false, error: 'Tautan reset kata sandi tidak valid.' });
-    return;
+    return { ok: false, status: 404, error: 'Tautan reset kata sandi tidak valid.' };
   }
 
   if (isSupabaseConfigured()) {
     try {
       const row = await findSupabaseResetSlug(slug);
       if (!row || row.used) {
-        res.status(410).json({ ok: false, error: 'Tautan reset sudah digunakan atau tidak valid.' });
-        return;
+        return { ok: false, status: 410, error: 'Tautan reset sudah digunakan, kedaluwarsa, atau tidak valid.' };
       }
-      res.json({ ok: true, email: row.email });
-      return;
+      return { ok: true, maskedEmail: maskEmailAddress(row.email) };
     } catch {
-      res.status(500).json({ ok: false, error: 'Gagal memverifikasi tautan reset dari database.' });
-      return;
+      return { ok: false, status: 500, error: 'Gagal memverifikasi tautan reset dari database.' };
     }
   }
 
   const entry = resetTokens.get(slug);
-  if (!entry || entry.used) {
+  if (!entry || entry.used || Date.now() - entry.createdAt > RESET_TOKEN_TTL_MS) {
     resetTokens.delete(slug);
     try {
       saveResetTokens(resetTokens);
     } catch {
       // ignore
     }
-    res.status(410).json({ ok: false, error: 'Tautan reset sudah digunakan atau tidak valid.' });
+    return { ok: false, status: 410, error: 'Tautan reset sudah digunakan, kedaluwarsa, atau tidak valid.' };
+  }
+  return { ok: true, maskedEmail: maskEmailAddress(entry.email) };
+}
+
+app.post('/api/auth/reset-slug/verify', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  const slug = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+  const result = await verifyResetSlugValue(slug);
+  if (!result.ok) {
+    res.status(result.status).json({ ok: false, error: result.error });
     return;
   }
-  res.json({ ok: true, email: entry.email });
+  res.json({ ok: true, email: result.maskedEmail });
+});
+
+app.get('/api/auth/reset-slug/:slug', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  const slug = typeof req.params?.slug === 'string' ? req.params.slug.trim() : '';
+  const result = await verifyResetSlugValue(slug);
+  if (!result.ok) {
+    res.status(result.status).json({ ok: false, error: result.error });
+    return;
+  }
+  res.json({ ok: true, email: result.maskedEmail });
 });
 
 app.post('/api/auth/request-reset', async (req, res) => {
@@ -4934,6 +5082,175 @@ app.post('/api/auth/login', async (req, res) => {
   });
 });
 
+function getExpectedClerkIssuerHostname(): string | null {
+  const explicit = process.env.CLERK_ISSUER?.trim();
+  if (explicit) {
+    try {
+      return new URL(explicit).hostname.toLowerCase();
+    } catch {
+      return null;
+    }
+  }
+  const pubKey = process.env.VITE_CLERK_PUBLISHABLE_KEY?.trim();
+  if (!pubKey) return null;
+  const parts = pubKey.split('_');
+  const encoded = parts.slice(2).join('_');
+  if (!encoded) return null;
+  try {
+    const decoded = Buffer.from(encoded, 'base64').toString('utf8').replace(/\$$/, '').trim().toLowerCase();
+    return decoded || null;
+  } catch {
+    return null;
+  }
+}
+
+async function verifyClerkJwtAndFetchUser(
+  bearer: string,
+  clerkSecret: string,
+  req: express.Request
+): Promise<
+  | {
+      ok: true;
+      clerkId: string;
+      email: string;
+      name: string;
+      avatarUrl: string | null;
+      hasVerifiedGoogle: boolean;
+    }
+  | { ok: false; status: number; error: string }
+> {
+  const parts = bearer.split('.');
+  if (parts.length !== 3) {
+    return { ok: false, status: 401, error: 'Format token Clerk tidak valid.' };
+  }
+
+  const headerJson = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8')) as {
+    alg?: string;
+    kid?: string;
+  };
+  const payloadJson = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
+    sub?: string;
+    exp?: number;
+    nbf?: number;
+    iss?: string;
+    azp?: string;
+    aud?: string | string[];
+  };
+
+  if (headerJson.alg !== 'RS256' || !headerJson.kid || !payloadJson.sub) {
+    return { ok: false, status: 401, error: 'Format token Clerk tidak valid.' };
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if ((payloadJson.exp && payloadJson.exp <= nowSec) || (payloadJson.nbf && payloadJson.nbf > nowSec + 30)) {
+    return { ok: false, status: 401, error: 'Sesi Clerk tidak valid atau kedaluwarsa.' };
+  }
+
+  const expectedIssuerHost = getExpectedClerkIssuerHostname();
+  if (payloadJson.iss) {
+    try {
+      const issUrl = new URL(payloadJson.iss);
+      if (issUrl.protocol !== 'https:') {
+        return { ok: false, status: 401, error: 'Issuer token Clerk tidak valid.' };
+      }
+      if (expectedIssuerHost && issUrl.hostname.toLowerCase() !== expectedIssuerHost) {
+        return { ok: false, status: 401, error: 'Issuer token Clerk tidak sesuai.' };
+      }
+    } catch {
+      return { ok: false, status: 401, error: 'Issuer token Clerk tidak valid.' };
+    }
+  } else if (expectedIssuerHost) {
+    return { ok: false, status: 401, error: 'Issuer token Clerk tidak ditemukan.' };
+  }
+
+  if (typeof payloadJson.azp === 'string' && payloadJson.azp.trim()) {
+    try {
+      const azpUrl = new URL(payloadJson.azp);
+      const reqHost = (req.header('x-forwarded-host') || req.header('host') || '').toLowerCase().split(':')[0];
+      const azpHost = azpUrl.hostname.toLowerCase();
+      const allowedAzp =
+        azpHost === reqHost ||
+        azpHost === 'cerrapi.web.id' ||
+        azpHost.endsWith('.cerrapi.web.id') ||
+        azpHost === 'localhost' ||
+        azpHost === '127.0.0.1' ||
+        azpHost.endsWith('.run.app');
+      if (!allowedAzp) {
+        return { ok: false, status: 401, error: 'Authorized party token Clerk tidak diizinkan.' };
+      }
+    } catch {
+      return { ok: false, status: 401, error: 'Authorized party token Clerk tidak valid.' };
+    }
+  }
+
+  const jwksRes = await fetch('https://api.clerk.com/v1/jwks', {
+    headers: { Authorization: `Bearer ${clerkSecret}` },
+  });
+  if (!jwksRes.ok) {
+    return { ok: false, status: 401, error: 'Gagal memverifikasi kunci publik Clerk.' };
+  }
+  const jwks = (await jwksRes.json()) as {
+    keys?: Array<{ kid?: string; kty?: string; n?: string; e?: string }>;
+  };
+  const matchedJwk = jwks.keys?.find((k) => k.kid === headerJson.kid && k.kty === 'RSA');
+  if (!matchedJwk || !matchedJwk.n || !matchedJwk.e) {
+    return { ok: false, status: 401, error: 'Kunci penandatangan Clerk tidak ditemukan.' };
+  }
+
+  const publicKey = crypto.createPublicKey({
+    key: matchedJwk as crypto.JsonWebKey,
+    format: 'jwk',
+  });
+  const verifier = crypto.createVerify('RSA-SHA256');
+  verifier.update(`${parts[0]}.${parts[1]}`);
+  verifier.end();
+  const sigValid = verifier.verify(publicKey, Buffer.from(parts[2], 'base64url'));
+  if (!sigValid) {
+    return { ok: false, status: 401, error: 'Tanda tangan token Clerk tidak valid.' };
+  }
+
+  const clerkRes = await fetch(`https://api.clerk.com/v1/users/${encodeURIComponent(payloadJson.sub)}`, {
+    headers: { Authorization: `Bearer ${clerkSecret}` },
+  });
+  if (!clerkRes.ok) {
+    return { ok: false, status: 401, error: 'Gagal memverifikasi pengguna Clerk.' };
+  }
+  const clerkUser = (await clerkRes.json()) as {
+    id?: string;
+    first_name?: string;
+    last_name?: string;
+    image_url?: string;
+    email_addresses?: Array<{ email_address?: string; id?: string; verification?: { status?: string } }>;
+    primary_email_address_id?: string;
+    external_accounts?: Array<{ provider?: string; verification?: { status?: string } }>;
+  };
+
+  const primaryEmailObj =
+    clerkUser.email_addresses?.find((e) => e.id === clerkUser.primary_email_address_id) ||
+    clerkUser.email_addresses?.[0];
+  const email = primaryEmailObj?.email_address ? primaryEmailObj.email_address.trim().toLowerCase() : '';
+  if (!email) {
+    return { ok: false, status: 400, error: 'Email pengguna tidak tersedia.' };
+  }
+
+  const extAccounts = Array.isArray(clerkUser.external_accounts) ? clerkUser.external_accounts : [];
+  const hasVerifiedGoogle = extAccounts.some(
+    (ext) =>
+      typeof ext?.provider === 'string' &&
+      ext.provider.toLowerCase().includes('google') &&
+      (!ext.verification?.status || ext.verification.status === 'verified')
+  );
+
+  return {
+    ok: true,
+    clerkId: clerkUser.id || payloadJson.sub,
+    email,
+    name: [clerkUser.first_name, clerkUser.last_name].filter(Boolean).join(' ').trim(),
+    avatarUrl: clerkUser.image_url || null,
+    hasVerifiedGoogle,
+  };
+}
+
 app.post('/api/auth/clerk-sync', async (req, res) => {
   const clerkSecret = process.env.CLERK_SECRET_KEY?.trim();
   if (!clerkSecret) {
@@ -4947,121 +5264,30 @@ app.post('/api/auth/clerk-sync', async (req, res) => {
   const bearer = /^bearer\s+/i.test(authHeader)
     ? authHeader.replace(/^bearer\s+/i, '').trim()
     : '';
-  let verifiedClerkId: string | null = null;
-  let verifiedEmail = '';
-  let verifiedName = '';
-  let verifiedAvatar: string | null = null;
-
   if (!bearer) {
     res.status(401).json({ error: 'Token sesi Clerk tidak ditemukan.' });
     return;
   }
 
+  let verifiedClerkId: string | null = null;
+  let verifiedEmail = '';
+  let verifiedName = '';
+  let verifiedAvatar: string | null = null;
   let verifiedClerkHasGoogle = false;
 
-  // Verify Clerk JWT RS256 signature against authoritative JWKS before trusting claims
   try {
-    const parts = bearer.split('.');
-    if (parts.length !== 3) throw new Error('Invalid JWT');
-
-    const headerJson = JSON.parse(
-      Buffer.from(parts[0], 'base64url').toString('utf8')
-    ) as { alg?: string; kid?: string };
-    const payloadJson = JSON.parse(
-      Buffer.from(parts[1], 'base64url').toString('utf8')
-    ) as { sub?: string; exp?: number; nbf?: number };
-
-    if (headerJson.alg !== 'RS256' || !headerJson.kid) {
-      res.status(401).json({ error: 'Format token Clerk tidak valid.' });
+    const verification = await verifyClerkJwtAndFetchUser(bearer, clerkSecret, req);
+    if (!verification.ok) {
+      res.status(verification.status).json({ error: verification.error });
       return;
     }
-
-    const nowSec = Math.floor(Date.now() / 1000);
-    if (!payloadJson.sub || (payloadJson.exp && payloadJson.exp <= nowSec)) {
-      res.status(401).json({ error: 'Sesi Clerk tidak valid atau kedaluwarsa.' });
-      return;
-    }
-    if (payloadJson.nbf && payloadJson.nbf > nowSec + 30) {
-      res.status(401).json({ error: 'Sesi Clerk belum aktif.' });
-      return;
-    }
-
-    const jwksRes = await fetch('https://api.clerk.com/v1/jwks', {
-      headers: {
-        Authorization: `Bearer ${clerkSecret}`,
-      },
-    });
-    if (!jwksRes.ok) {
-      res.status(401).json({ error: 'Gagal memverifikasi kunci publik Clerk.' });
-      return;
-    }
-    const jwks = (await jwksRes.json()) as {
-      keys?: Array<{ kid?: string; kty?: string; n?: string; e?: string }>;
-    };
-    const matchedJwk = jwks.keys?.find((k) => k.kid === headerJson.kid && k.kty === 'RSA');
-    if (!matchedJwk || !matchedJwk.n || !matchedJwk.e) {
-      res.status(401).json({ error: 'Kunci penandatangan Clerk tidak ditemukan.' });
-      return;
-    }
-
-    const publicKey = crypto.createPublicKey({
-      key: matchedJwk as crypto.JsonWebKey,
-      format: 'jwk',
-    });
-    const verifier = crypto.createVerify('RSA-SHA256');
-    verifier.update(`${parts[0]}.${parts[1]}`);
-    verifier.end();
-    const sigValid = verifier.verify(publicKey, Buffer.from(parts[2], 'base64url'));
-    if (!sigValid) {
-      res.status(401).json({ error: 'Tanda tangan token Clerk tidak valid.' });
-      return;
-    }
-
-    const clerkRes = await fetch(
-      `https://api.clerk.com/v1/users/${encodeURIComponent(payloadJson.sub)}`,
-      {
-        headers: {
-          Authorization: `Bearer ${clerkSecret}`,
-        },
-      }
-    );
-    if (!clerkRes.ok) {
-      res.status(401).json({ error: 'Gagal memverifikasi pengguna Clerk.' });
-      return;
-    }
-    const clerkUser = (await clerkRes.json()) as {
-      id?: string;
-      first_name?: string;
-      last_name?: string;
-      image_url?: string;
-      email_addresses?: Array<{ email_address?: string; id?: string }>;
-      primary_email_address_id?: string;
-      external_accounts?: Array<{ provider?: string; verification?: { status?: string } }>;
-    };
-    verifiedClerkId = clerkUser.id || payloadJson.sub;
-    const primaryEmailObj =
-      clerkUser.email_addresses?.find((e) => e.id === clerkUser.primary_email_address_id) ||
-      clerkUser.email_addresses?.[0];
-    if (primaryEmailObj?.email_address) {
-      verifiedEmail = primaryEmailObj.email_address.trim().toLowerCase();
-    }
-    const fullName = [clerkUser.first_name, clerkUser.last_name].filter(Boolean).join(' ').trim();
-    if (fullName) verifiedName = fullName;
-    if (clerkUser.image_url) verifiedAvatar = clerkUser.image_url;
-    const extAccounts = Array.isArray(clerkUser.external_accounts) ? clerkUser.external_accounts : [];
-    verifiedClerkHasGoogle = extAccounts.some(
-      (ext) =>
-        typeof ext?.provider === 'string' &&
-        ext.provider.toLowerCase().includes('google') &&
-        (!ext.verification?.status || ext.verification.status === 'verified')
-    );
+    verifiedClerkId = verification.clerkId;
+    verifiedEmail = verification.email;
+    verifiedName = verification.name;
+    verifiedAvatar = verification.avatarUrl;
+    verifiedClerkHasGoogle = verification.hasVerifiedGoogle;
   } catch {
     res.status(401).json({ error: 'Token sesi Clerk tidak dapat diverifikasi.' });
-    return;
-  }
-
-  if (!verifiedEmail) {
-    res.status(400).json({ error: 'Email pengguna tidak tersedia.' });
     return;
   }
 
@@ -5153,14 +5379,14 @@ app.post('/api/auth/confirm-reset', async (req, res) => {
       return;
     }
     const entry = resetTokens.get(token)!;
-    if (entry.used) {
+    if (entry.used || Date.now() - entry.createdAt > RESET_TOKEN_TTL_MS) {
       resetTokens.delete(token);
       try {
         saveResetTokens(resetTokens);
       } catch {
         // ignore
       }
-      res.status(400).json({ error: 'Tautan reset sudah digunakan.' });
+      res.status(400).json({ error: 'Tautan reset sudah digunakan atau kedaluwarsa.' });
       return;
     }
     entry.used = true;
@@ -5235,7 +5461,6 @@ app.post('/api/auth/confirm-reset', async (req, res) => {
 
   res.json({
     ok: true,
-    email: normalizedEmail,
     passwordUpdatedAt: updated.passwordUpdatedAt,
     message: 'Kata sandi berhasil diperbarui.',
   });
@@ -5244,12 +5469,12 @@ app.post('/api/auth/confirm-reset', async (req, res) => {
 // Enforce real Pay-As-You-Go balance verification on gateway and chat endpoints
 const ENFORCE_BALANCE_402 = true;
 
-const ADMIN_EMAIL = 'azhapranaja17@gmail.com';
+const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'azhapranaja17@gmail.com').trim().toLowerCase();
 const MIN_TOPUP_IDR = 10000;
 const MAX_TOPUP_IDR = 1000000;
 
 function isAdminEmail(email: unknown): boolean {
-  return typeof email === 'string' && email.trim().toLowerCase() === ADMIN_EMAIL;
+  return Boolean(ADMIN_EMAIL) && typeof email === 'string' && email.trim().toLowerCase() === ADMIN_EMAIL;
 }
 
 function normalizeIpToken(raw: string | undefined | null): string {
@@ -5360,89 +5585,16 @@ app.post('/api/admin/auth/clerk-sync', async (req, res) => {
   let hasVerifiedGoogleAccount = false;
 
   try {
-    const parts = bearer.split('.');
-    if (parts.length !== 3) throw new Error('Invalid JWT');
-    const headerJson = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8')) as {
-      alg?: string;
-      kid?: string;
-    };
-    const payloadJson = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
-      sub?: string;
-      exp?: number;
-      nbf?: number;
-    };
-
-    if (headerJson.alg !== 'RS256' || !headerJson.kid || !payloadJson.sub) {
-      res.status(401).json({ ok: false, error: 'Format token sesi Clerk tidak valid.' });
+    const verification = await verifyClerkJwtAndFetchUser(bearer, clerkSecret, req);
+    if (!verification.ok) {
+      res.status(verification.status).json({ ok: false, error: verification.error });
       return;
     }
-
-    const nowSec = Math.floor(Date.now() / 1000);
-    if ((payloadJson.exp && payloadJson.exp <= nowSec) || (payloadJson.nbf && payloadJson.nbf > nowSec + 30)) {
-      res.status(401).json({ ok: false, error: 'Sesi Google telah kedaluwarsa.' });
-      return;
-    }
-
-    const jwksRes = await fetch('https://api.clerk.com/v1/jwks', {
-      headers: { Authorization: `Bearer ${clerkSecret}` },
-    });
-    if (!jwksRes.ok) {
-      res.status(401).json({ ok: false, error: 'Gagal memverifikasi kunci publik Clerk.' });
-      return;
-    }
-    const jwks = (await jwksRes.json()) as {
-      keys?: Array<{ kid?: string; kty?: string; n?: string; e?: string }>;
-    };
-    const matchedJwk = jwks.keys?.find((k) => k.kid === headerJson.kid && k.kty === 'RSA');
-    if (!matchedJwk || !matchedJwk.n || !matchedJwk.e) {
-      res.status(401).json({ ok: false, error: 'Kunci penandatangan Clerk tidak ditemukan.' });
-      return;
-    }
-
-    const publicKey = crypto.createPublicKey({ key: matchedJwk as crypto.JsonWebKey, format: 'jwk' });
-    const verifier = crypto.createVerify('RSA-SHA256');
-    verifier.update(`${parts[0]}.${parts[1]}`);
-    verifier.end();
-    if (!verifier.verify(publicKey, Buffer.from(parts[2], 'base64url'))) {
-      res.status(401).json({ ok: false, error: 'Tanda tangan token Clerk tidak valid.' });
-      return;
-    }
-
-    const clerkRes = await fetch(`https://api.clerk.com/v1/users/${encodeURIComponent(payloadJson.sub)}`, {
-      headers: { Authorization: `Bearer ${clerkSecret}` },
-    });
-    if (!clerkRes.ok) {
-      res.status(401).json({ ok: false, error: 'Gagal memverifikasi profil Google Clerk.' });
-      return;
-    }
-
-    const clerkUser = (await clerkRes.json()) as {
-      id?: string;
-      first_name?: string;
-      last_name?: string;
-      image_url?: string;
-      email_addresses?: Array<{ email_address?: string; id?: string }>;
-      primary_email_address_id?: string;
-      external_accounts?: Array<{ provider?: string; verification?: { status?: string } }>;
-    };
-
-    verifiedClerkId = clerkUser.id || payloadJson.sub;
-    const primaryEmailObj =
-      clerkUser.email_addresses?.find((e) => e.id === clerkUser.primary_email_address_id) ||
-      clerkUser.email_addresses?.[0];
-    if (primaryEmailObj?.email_address) {
-      verifiedEmail = primaryEmailObj.email_address.trim().toLowerCase();
-    }
-    const fullName = [clerkUser.first_name, clerkUser.last_name].filter(Boolean).join(' ').trim();
-    if (fullName) verifiedName = fullName;
-    if (clerkUser.image_url) verifiedAvatar = clerkUser.image_url;
-    const extAccounts = Array.isArray(clerkUser.external_accounts) ? clerkUser.external_accounts : [];
-    hasVerifiedGoogleAccount = extAccounts.some(
-      (ext) =>
-        typeof ext?.provider === 'string' &&
-        ext.provider.toLowerCase().includes('google') &&
-        (!ext.verification?.status || ext.verification.status === 'verified')
-    );
+    verifiedClerkId = verification.clerkId;
+    verifiedEmail = verification.email;
+    verifiedName = verification.name || null;
+    verifiedAvatar = verification.avatarUrl;
+    hasVerifiedGoogleAccount = verification.hasVerifiedGoogle;
   } catch {
     res.status(401).json({ ok: false, error: 'Token sesi Google Clerk tidak dapat diverifikasi.' });
     return;
@@ -5461,7 +5613,7 @@ app.post('/api/admin/auth/clerk-sync', async (req, res) => {
     clearSessionCookie(req, res);
     res.status(403).json({
       ok: false,
-      error: `Akses ditolak. Email ${verifiedEmail || 'Anda'} tidak diizinkan. Hanya ${ADMIN_EMAIL} yang dapat masuk ke Admin Dashboard.`,
+      error: 'Akses ditolak. Akun Google Anda tidak memiliki izin Admin Dashboard.',
     });
     return;
   }
@@ -5776,30 +5928,17 @@ async function evaluatePromoCode(
 
   const rules = await getAllServerPromoRules();
   const rule = rules.get(code);
-  if (!rule || !rule.active) {
-    return {
-      ok: false,
-      status: 404,
-      error: 'Kode promo tidak ditemukan atau sudah dinonaktifkan.',
-    };
-  }
-
-  if (rule.expiresAt) {
-    const expMs = Date.parse(rule.expiresAt);
-    if (Number.isFinite(expMs) && Date.now() >= expMs) {
-      return {
-        ok: false,
-        status: 400,
-        error: 'Kode promo sudah melewati batas waktu berlaku.',
-      };
-    }
-  }
-
-  if (rule.maxUses !== null && rule.usedCount >= rule.maxUses) {
+  const expired =
+    Boolean(rule?.expiresAt) &&
+    Number.isFinite(Date.parse(rule!.expiresAt!)) &&
+    Date.now() >= Date.parse(rule!.expiresAt!);
+  const exhausted =
+    Boolean(rule) && rule!.maxUses !== null && rule!.usedCount >= rule!.maxUses;
+  if (!rule || !rule.active || expired || exhausted) {
     return {
       ok: false,
       status: 400,
-      error: 'Kuota pemakaian kode promo ini telah habis.',
+      error: 'Kode promo tidak valid atau sudah tidak berlaku.',
     };
   }
 
@@ -7785,6 +7924,8 @@ app.get('/api/admin/overview', async (req, res) => {
     ownerEmail: k.ownerEmail || null,
   }));
 
+  const supabaseDiag = getSupabaseDiagnostics();
+
   res.json({
     ok: true,
     timestamp: new Date().toISOString(),
@@ -7819,6 +7960,8 @@ app.get('/api/admin/overview', async (req, res) => {
       memoryRssMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
       nodeVersion: process.version,
       supabaseConfigured: isSupabaseConfigured(),
+      supabaseHasServiceRoleKey: supabaseDiag.hasServiceRoleKey,
+      supabaseKeyRole: supabaseDiag.effectiveKeyRole,
       clerkConfigured: Boolean(process.env.CLERK_SECRET_KEY?.trim()),
       telegramBotConfigured: Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim()),
       openrouterConfigured: Boolean(process.env.OPENROUTER_API_KEY?.trim()),
@@ -7889,8 +8032,22 @@ app.delete('/api/admin/traffic/block-ip/:ip', (req, res) => {
   res.json({ ok: true });
 });
 
-// POST /api/topup/apply-promo — Verify promo code strictly on the server
+// POST /api/topup/apply-promo — Verify promo code strictly for authenticated sessions
 app.post('/api/topup/apply-promo', async (req, res) => {
+  if (!assertSameOriginAdminRequest(req, res)) return;
+  const sessionEmail = getSessionEmailFromReq(req);
+  if (!sessionEmail) {
+    res.status(401).json({
+      ok: false,
+      error: 'Silakan masuk ke akun Anda terlebih dahulu untuk menggunakan kode promo.',
+    });
+    return;
+  }
+  const promoBan = getActiveUserBan(sessionEmail);
+  if (promoBan) {
+    res.status(403).json({ ok: false, error: formatBanMessage(promoBan) });
+    return;
+  }
   const amountRaw = Number(req.body?.amount);
   const result = await evaluatePromoCode(req.body?.code, amountRaw);
   if (!result.ok) {
@@ -8286,35 +8443,77 @@ app.delete('/api/memories/:id', (req, res) => {
 });
 
 // ============================================================
-// Temporary Binary Media Blob Store (for WAV / MP4 playback)
+// Temporary Binary Media Blob Store (owner-scoped / signed for gateway)
 // ============================================================
-const mediaBlobs = new Map<string, { buffer: Buffer; mimeType: string; createdAt: number }>();
+const mediaBlobs = new Map<
+  string,
+  { buffer: Buffer; mimeType: string; ownerEmail: string | null; createdAt: number }
+>();
 
-function storeMediaBlob(buffer: Buffer, mimeType: string): string {
-  // Prune blobs older than 45 minutes or keep at most 20 items
+function signMediaBlobId(id: string): string {
+  return crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(`media:${id}`)
+    .digest('base64url')
+    .slice(0, 24);
+}
+
+function storeMediaBlob(
+  buffer: Buffer,
+  mimeType: string,
+  ownerEmail?: string | null,
+  signForGateway = false
+): string {
+  // Prune blobs older than 45 minutes or keep at most 40 items
   const cutoff = Date.now() - 45 * 60 * 1000;
   for (const [k, v] of mediaBlobs.entries()) {
     if (v.createdAt < cutoff) mediaBlobs.delete(k);
   }
-  while (mediaBlobs.size >= 20) {
+  while (mediaBlobs.size >= 40) {
     const oldest = mediaBlobs.keys().next().value;
     if (!oldest) break;
     mediaBlobs.delete(oldest);
   }
-  const id = `m_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
-  mediaBlobs.set(id, { buffer, mimeType, createdAt: Date.now() });
-  return `/api/media/blob/${id}`;
+  const id = `m_${Date.now()}_${crypto.randomBytes(8).toString('hex')}`;
+  mediaBlobs.set(id, {
+    buffer,
+    mimeType,
+    ownerEmail: ownerEmail ? ownerEmail.trim().toLowerCase() : null,
+    createdAt: Date.now(),
+  });
+  return signForGateway ? `/api/media/blob/${id}?sig=${signMediaBlobId(id)}` : `/api/media/blob/${id}`;
 }
 
 app.get('/api/media/blob/:id', (req, res) => {
   const id = String(req.params.id || '').trim();
-  const entry = mediaBlobs.get(id);
-  if (!entry) {
-    res.status(404).json({ error: 'Media tidak ditemukan atau sudah kedaluwarsa.' });
+  const sig = typeof req.query.sig === 'string' ? req.query.sig.trim() : '';
+  let hasValidSig = false;
+  if (sig) {
+    const expected = signMediaBlobId(id);
+    const a = Buffer.from(sig, 'utf8');
+    const b = Buffer.from(expected, 'utf8');
+    hasValidSig = a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+
+  const sessionEmail = getSessionEmailFromReq(req);
+  if (!hasValidSig && !sessionEmail) {
+    res.status(401).json({ ok: false, error: 'Autentikasi diperlukan untuk mengakses media ini.' });
     return;
   }
+
+  const entry = mediaBlobs.get(id);
+  if (!entry) {
+    res.status(404).json({ ok: false, error: 'Media tidak ditemukan atau sudah kedaluwarsa.' });
+    return;
+  }
+
+  if (!hasValidSig && entry.ownerEmail && entry.ownerEmail !== sessionEmail && !isAdminEmail(sessionEmail)) {
+    res.status(403).json({ ok: false, error: 'Anda tidak memiliki akses ke media ini.' });
+    return;
+  }
+
   res.setHeader('Content-Type', entry.mimeType);
-  res.setHeader('Cache-Control', 'private, max-age=1800');
+  res.setHeader('Cache-Control', 'private, no-store');
   res.send(entry.buffer);
 });
 
@@ -8330,12 +8529,56 @@ function handleMediaError(res: express.Response, err: unknown, lang: 'id' | 'en'
     : rawLower.includes('404') || rawLower.includes('not_found')
     ? 404
     : 502;
+  console.warn('[MediaError]', status, raw.slice(0, 240));
   res.status(status).json({
     ok: false,
     code: status,
     supportUrl: CERRA_SUPPORT_URL,
     error: formatModelGatewayError(raw, status, lang),
   });
+}
+
+async function requireAuthenticatedMediaSession(
+  req: express.Request,
+  res: express.Response,
+  lang: 'id' | 'en'
+): Promise<Awaited<ReturnType<typeof resolveWalletContext>> | null> {
+  if (!assertSameOriginAdminRequest(req, res)) return null;
+  const sessionEmail = getSessionEmailFromReq(req);
+  if (!sessionEmail) {
+    res.status(401).json({
+      ok: false,
+      code: 401,
+      error:
+        lang === 'en'
+          ? 'Please sign in first to use Cerra AI media services.'
+          : 'Silakan masuk ke akun Anda terlebih dahulu untuk menggunakan layanan media.',
+    });
+    return null;
+  }
+  const ban = !isAdminEmail(sessionEmail) ? getActiveUserBan(sessionEmail) : null;
+  if (ban) {
+    res.status(403).json({ ok: false, code: 403, error: formatBanMessage(ban) });
+    return null;
+  }
+  const walletCtx = await resolveWalletContext(req);
+  if (
+    ENFORCE_BALANCE_402 &&
+    walletCtx.wallet.balanceIdr <= 0 &&
+    walletCtx.wallet.freeTokensRemaining <= 0 &&
+    walletCtx.wallet.bonusTokensRemaining <= 0
+  ) {
+    res.status(402).json({
+      ok: false,
+      code: 402,
+      error:
+        lang === 'en'
+          ? 'Your token quota and balance are exhausted. Please top up or wait for the 12-hour reset.'
+          : 'Kuota token dan saldo Anda telah habis. Silakan topup atau tunggu reset 12 jam.',
+    });
+    return null;
+  }
+  return walletCtx;
 }
 
 // POST /api/media/generate-image
@@ -8348,8 +8591,10 @@ async function runImageGeneration(opts: {
   model: string;
   aspectRatio: string;
   image?: { data?: string; mimeType?: string };
+  ownerEmail?: string | null;
+  signForGateway?: boolean;
 }): Promise<{ url: string; mimeType: string; caption: string; b64?: string }> {
-  const { prompt, aspectRatio } = opts;
+  const { prompt, aspectRatio, ownerEmail, signForGateway } = opts;
   const xkiroKey = process.env.XKIRO_API_KEY?.trim();
   if (!xkiroKey) {
     throw new Error('Layanan gambar belum aktif pada gateway saat ini.');
@@ -8377,6 +8622,7 @@ async function runImageGeneration(opts: {
       size: sizeMap[aspectRatio] || '1024x1024',
       response_format: 'b64_json',
     }),
+    signal: AbortSignal.timeout(90_000),
   });
   if (!upstreamRes.ok) {
     const errText = await upstreamRes.text().catch(() => '');
@@ -8388,15 +8634,15 @@ async function runImageGeneration(opts: {
   const first = upJson?.data?.[0];
   if (first?.b64_json) {
     const mimeType = 'image/png';
-    const url = storeMediaBlob(Buffer.from(first.b64_json, 'base64'), mimeType);
+    const url = storeMediaBlob(Buffer.from(first.b64_json, 'base64'), mimeType, ownerEmail, Boolean(signForGateway));
     return { url, mimeType, caption: '', b64: first.b64_json };
   }
   if (first?.url) {
-    const fetched = await fetch(first.url);
+    const fetched = await fetch(first.url, { signal: AbortSignal.timeout(30_000) });
     if (fetched.ok) {
       const buf = Buffer.from(await fetched.arrayBuffer());
       const mimeType = fetched.headers.get('content-type') || 'image/png';
-      const url = storeMediaBlob(buf, mimeType);
+      const url = storeMediaBlob(buf, mimeType, ownerEmail, Boolean(signForGateway));
       return { url, mimeType, caption: '', b64: buf.toString('base64') };
     }
   }
@@ -8405,12 +8651,25 @@ async function runImageGeneration(opts: {
 
 app.post('/api/media/generate-image', async (req, res) => {
   const lang: 'id' | 'en' = req.body?.language === 'en' ? 'en' : 'id';
-  const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim().slice(0, 1500) : '';
-  const requestedModel =
-    typeof req.body?.model === 'string' ? stripFreeSuffix(req.body.model.trim()) : 'sensenova/sensenova-u1.5-lite';
-  const model = ALLOWED_IMAGE_MODELS.has(requestedModel)
-    ? requestedModel
+  const walletCtx = await requireAuthenticatedMediaSession(req, res, lang);
+  if (!walletCtx) return;
+
+  const hasModelInput = typeof req.body?.model === 'string' && req.body.model.trim().length > 0;
+  const requestedModel = hasModelInput
+    ? stripFreeSuffix(req.body.model.trim())
     : 'sensenova/sensenova-u1.5-lite';
+  if (!ALLOWED_IMAGE_MODELS.has(requestedModel)) {
+    res.status(400).json({
+      ok: false,
+      error:
+        lang === 'en'
+          ? 'The selected image model is invalid or unavailable.'
+          : 'Model gambar yang dipilih tidak valid atau tidak tersedia.',
+    });
+    return;
+  }
+
+  const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim().slice(0, 1500) : '';
   const aspectRatioRaw =
     typeof req.body?.aspectRatio === 'string' ? req.body.aspectRatio.trim() : '1:1';
   const allowedRatios = new Set(['1:1', '2:3', '3:2', '3:4', '4:3', '9:16', '16:9']);
@@ -8424,14 +8683,22 @@ app.post('/api/media/generate-image', async (req, res) => {
   try {
     const result = await runImageGeneration({
       prompt,
-      model,
+      model: requestedModel,
       aspectRatio,
       image: req.body?.image as { data?: string; mimeType?: string } | undefined,
+      ownerEmail: walletCtx.email,
+      signForGateway: false,
     });
+
+    const approxIn = Math.max(8, Math.round(prompt.length / 4));
+    await deductTokensForContext(walletCtx, approxIn, 128, {
+      modelId: requestedModel,
+      provider: 'sensenova',
+    }).catch(() => {});
 
     res.json({
       ok: true,
-      model,
+      model: requestedModel,
       media: {
         kind: 'image',
         url: result.url,
@@ -8474,13 +8741,21 @@ app.post('/api/v1/images/generations', async (req, res) => {
     return;
   }
 
-  const requestedModel =
-    typeof req.body?.model === 'string' && req.body.model.trim()
-      ? stripFreeSuffix(req.body.model.trim())
-      : 'sensenova/sensenova-u1.5-lite';
-  const model = ALLOWED_IMAGE_MODELS.has(requestedModel)
-    ? requestedModel
+  const hasModelInput = typeof req.body?.model === 'string' && req.body.model.trim().length > 0;
+  const requestedModel = hasModelInput
+    ? stripFreeSuffix(req.body.model.trim())
     : 'sensenova/sensenova-u1.5-lite';
+  if (!ALLOWED_IMAGE_MODELS.has(requestedModel)) {
+    res.status(400).json({
+      error: {
+        message: `Model gambar '${requestedModel}' tidak didukung.`,
+        type: 'invalid_request_error',
+        code: 400,
+      },
+    });
+    return;
+  }
+  const model = requestedModel;
 
   const sizeRaw = typeof req.body?.size === 'string' ? req.body.size.trim() : '1024x1024';
   const ratioFromSize: Record<string, string> = {
@@ -8496,7 +8771,13 @@ app.post('/api/v1/images/generations', async (req, res) => {
   const wantB64 = req.body?.response_format === 'b64_json';
 
   try {
-    const result = await runImageGeneration({ prompt, model, aspectRatio });
+    const result = await runImageGeneration({
+      prompt,
+      model,
+      aspectRatio,
+      ownerEmail: auth.ownerEmail,
+      signForGateway: true,
+    });
     recordSuccessfulApiKeyUsage(auth.keyId);
     const origin = `${req.protocol}://${req.get('host')}`;
     res.json({
@@ -8513,11 +8794,29 @@ app.post('/api/v1/images/generations', async (req, res) => {
   }
 });
 
+const ALLOWED_VIDEO_MODELS = new Set(['gemini-omni-1.2-flash']);
+
 // POST /api/media/generate-video
 app.post('/api/media/generate-video', async (req, res) => {
   const lang: 'id' | 'en' = req.body?.language === 'en' ? 'en' : 'id';
+  const walletCtx = await requireAuthenticatedMediaSession(req, res, lang);
+  if (!walletCtx) return;
+
+  const hasModelInput = typeof req.body?.model === 'string' && req.body.model.trim().length > 0;
+  const requestedModel = hasModelInput ? req.body.model.trim() : 'gemini-omni-1.2-flash';
+  if (!ALLOWED_VIDEO_MODELS.has(requestedModel)) {
+    res.status(400).json({
+      ok: false,
+      error:
+        lang === 'en'
+          ? 'The selected video model is invalid or unavailable.'
+          : 'Model video yang dipilih tidak valid atau tidak tersedia.',
+    });
+    return;
+  }
+
   const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim().slice(0, 1200) : '';
-  const model = 'gemini-omni-1.2-flash';
+  const model = requestedModel;
   const aspectRatio = req.body?.aspectRatio === '9:16' ? '9:16' : '16:9';
 
   if (!prompt) {
@@ -8580,6 +8879,7 @@ app.post('/api/media/generate-video', async (req, res) => {
       }
       const upstream = await fetch(parsedUri, {
         headers: { 'x-goog-api-key': process.env.GEMINI_API_KEY ?? '' },
+        signal: AbortSignal.timeout(60_000),
       });
       if (!upstream.ok) {
         throw new Error(`Video download failed: HTTP ${upstream.status}`);
@@ -8590,7 +8890,13 @@ app.post('/api/media/generate-video', async (req, res) => {
     }
 
     const mimeType = vid?.mime_type || 'video/mp4';
-    const url = storeMediaBlob(videoBuffer, mimeType);
+    const url = storeMediaBlob(videoBuffer, mimeType, walletCtx.email, false);
+    const approxIn = Math.max(16, Math.round(prompt.length / 4));
+    await deductTokensForContext(walletCtx, approxIn, 256, {
+      modelId: model,
+      provider: 'google',
+    }).catch(() => {});
+
     res.json({
       ok: true,
       model,
@@ -8717,12 +9023,24 @@ async function runOpenRouterSpeech(opts: {
 
 app.post('/api/media/generate-speech', async (req, res) => {
   const lang: 'id' | 'en' = req.body?.language === 'en' ? 'en' : 'id';
+  const walletCtx = await requireAuthenticatedMediaSession(req, res, lang);
+  if (!walletCtx) return;
+
+  const hasModelInput = typeof req.body?.model === 'string' && req.body.model.trim().length > 0;
+  const requestedModel = hasModelInput ? req.body.model.trim() : 'fish-audio/s3-pro:free';
+  if (!ALLOWED_TTS_MODELS.has(requestedModel)) {
+    res.status(400).json({
+      ok: false,
+      error:
+        lang === 'en'
+          ? 'The selected speech model is invalid or unavailable.'
+          : 'Model suara yang dipilih tidak valid atau tidak tersedia.',
+    });
+    return;
+  }
+
   const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim().slice(0, 2500) : '';
-  const requestedModel =
-    typeof req.body?.model === 'string' ? req.body.model.trim() : 'fish-audio/s3-pro:free';
-  const model = ALLOWED_TTS_MODELS.has(requestedModel)
-    ? requestedModel
-    : 'fish-audio/s3-pro:free';
+  const model = requestedModel;
   const voiceRaw = typeof req.body?.voice === 'string' ? req.body.voice.trim() : '';
 
   if (!prompt) {
@@ -8731,7 +9049,6 @@ app.post('/api/media/generate-speech', async (req, res) => {
   }
 
   try {
-    const walletCtx = await resolveWalletContext(req);
     const speech = await runOpenRouterSpeech({
       model,
       input: prompt,
@@ -8740,7 +9057,7 @@ app.post('/api/media/generate-speech', async (req, res) => {
       speed: typeof req.body?.speed === 'number' ? req.body.speed : undefined,
       instructions: typeof req.body?.instructions === 'string' ? req.body.instructions : undefined,
     });
-    const url = storeMediaBlob(speech.buffer, speech.mimeType);
+    const url = storeMediaBlob(speech.buffer, speech.mimeType, walletCtx.email, false);
     const approxIn = Math.max(8, Math.round(prompt.length / 4));
     const approxOut = Math.max(16, Math.round(speech.buffer.byteLength / 256));
     await deductTokensForContext(walletCtx, approxIn, approxOut, {
@@ -8756,7 +9073,7 @@ app.post('/api/media/generate-speech', async (req, res) => {
         url,
         mimeType: speech.mimeType,
         prompt,
-        label: 'Fish Audio S3 Pro',
+        label: 'Cerra Voice AI',
       },
     });
   } catch (err) {
@@ -8870,8 +9187,26 @@ app.post('/api/v1/audio/speech', async (req, res) => {
 });
 
 // POST /api/media/transcribe-audio
+const ALLOWED_TRANSCRIBE_MODELS = new Set(['gemini-3.5-transcribe']);
+
 app.post('/api/media/transcribe-audio', async (req, res) => {
   const lang: 'id' | 'en' = req.body?.language === 'en' ? 'en' : 'id';
+  const walletCtx = await requireAuthenticatedMediaSession(req, res, lang);
+  if (!walletCtx) return;
+
+  const hasModelInput = typeof req.body?.model === 'string' && req.body.model.trim().length > 0;
+  const requestedModel = hasModelInput ? req.body.model.trim() : 'gemini-3.5-transcribe';
+  if (!ALLOWED_TRANSCRIBE_MODELS.has(requestedModel)) {
+    res.status(400).json({
+      ok: false,
+      error:
+        lang === 'en'
+          ? 'The selected transcription model is invalid or unavailable.'
+          : 'Model transkripsi yang dipilih tidak valid atau tidak tersedia.',
+    });
+    return;
+  }
+
   const audioData = typeof req.body?.data === 'string' ? req.body.data.trim() : '';
   const mimeTypeRaw = typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim() : 'audio/mp3';
   const prompt =
@@ -8900,7 +9235,7 @@ app.post('/api/media/transcribe-audio', async (req, res) => {
         status?: string;
       }>;
     }).create({
-      model: 'gemini-3.5-transcribe',
+      model: requestedModel,
       input: [
         {
           type: 'audio',
@@ -8915,10 +9250,18 @@ app.post('/api/media/transcribe-audio', async (req, res) => {
       store: false,
     });
 
+    const outText = interaction.output_text || '';
+    const approxIn = Math.max(24, Math.round(audioData.length / 512));
+    const approxOut = Math.max(8, Math.round(outText.length / 4));
+    await deductTokensForContext(walletCtx, approxIn, approxOut, {
+      modelId: requestedModel,
+      provider: 'google',
+    }).catch(() => {});
+
     res.json({
       ok: true,
-      model: 'gemini-3.5-transcribe',
-      text: interaction.output_text || '',
+      model: requestedModel,
+      text: outText,
     });
   } catch (err) {
     handleMediaError(res, err, lang);
@@ -8930,9 +9273,24 @@ const ALLOWED_MUSIC_MODELS = new Set(['lyria-4', 'lyria-3.5', 'lyria-3-clip-prev
 
 app.post('/api/media/generate-music', async (req, res) => {
   const lang: 'id' | 'en' = req.body?.language === 'en' ? 'en' : 'id';
+  const walletCtx = await requireAuthenticatedMediaSession(req, res, lang);
+  if (!walletCtx) return;
+
+  const hasModelInput = typeof req.body?.model === 'string' && req.body.model.trim().length > 0;
+  const requestedModel = hasModelInput ? req.body.model.trim() : 'lyria-4';
+  if (!ALLOWED_MUSIC_MODELS.has(requestedModel)) {
+    res.status(400).json({
+      ok: false,
+      error:
+        lang === 'en'
+          ? 'The selected music model is invalid or unavailable.'
+          : 'Model musik yang dipilih tidak valid atau tidak tersedia.',
+    });
+    return;
+  }
+
   const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim().slice(0, 1200) : '';
-  const requestedModel = typeof req.body?.model === 'string' ? req.body.model.trim() : 'lyria-4';
-  const model = ALLOWED_MUSIC_MODELS.has(requestedModel) ? requestedModel : 'lyria-4';
+  const model = requestedModel;
 
   if (!prompt) {
     res.status(400).json({
@@ -8979,7 +9337,14 @@ app.post('/api/media/generate-music', async (req, res) => {
       throw new Error(`No music returned (${interaction.status ?? 'unknown'})`);
     }
     const mimeType = audio.mime_type || 'audio/mpeg';
-    const url = storeMediaBlob(Buffer.from(audio.data, 'base64'), mimeType);
+    const url = storeMediaBlob(Buffer.from(audio.data, 'base64'), mimeType, walletCtx.email, false);
+
+    const approxIn = Math.max(16, Math.round(prompt.length / 4));
+    const approxOut = Math.max(32, Math.round(Buffer.byteLength(audio.data, 'base64') / 1024));
+    await deductTokensForContext(walletCtx, approxIn, approxOut, {
+      modelId: model,
+      provider: 'lyria',
+    }).catch(() => {});
 
     res.json({
       ok: true,
@@ -10177,6 +10542,8 @@ app.post('/api/v1/chat/completions', async (req, res) => {
         prompt: lastUserPrompt.slice(0, 1500),
         model: targetImgModel,
         aspectRatio: '1:1',
+        ownerEmail: auth.ownerEmail,
+        signForGateway: true,
       });
       const origin = `${req.protocol}://${req.get('host')}`;
       const fullImageUrl = `${origin}${result.url}`;
@@ -10627,14 +10994,13 @@ app.get('/api/stats/live', async (_req, res) => {
     0
   );
 
-  if (!isSupabaseConfigured()) {
-    totalUsers = seenEmails.size;
-    totalRequests = Math.max(localWalletRequests, usageEventsCache.length, localKeyRequests);
-    totalTokens = Math.max(localLogTokens, localWalletOutputTokens);
-  } else {
-    totalRequests = Math.max(totalRequests, localKeyRequests);
-    totalTokens = Math.max(totalTokens, localLogTokens);
-  }
+  const localUsersCount = seenEmails.size;
+  const localRequests = Math.max(localWalletRequests, usageEventsCache.length, localKeyRequests);
+  const localTokens = Math.max(localLogTokens, localWalletOutputTokens);
+
+  totalUsers = Math.max(totalUsers, localUsersCount);
+  totalRequests = Math.max(totalRequests, localRequests);
+  totalTokens = Math.max(totalTokens, localTokens);
 
   const payload = {
     ok: true as const,
@@ -10647,13 +11013,12 @@ app.get('/api/stats/live', async (_req, res) => {
   res.json(payload);
 });
 
-// Health check endpoint for hosting platforms (e.g. Render)
+// Minimal health check endpoint for platform uptime monitors
 app.get('/api/health', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   res.json({
     ok: true,
-    service: 'cerra-api',
-    url: 'https://cerrapi.web.id',
-    baseUrl: 'https://api.cerrapi.web.id/v1',
+    status: 'ok',
     timestamp: new Date().toISOString(),
   });
 });

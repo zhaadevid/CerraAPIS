@@ -579,3 +579,149 @@ html[data-theme="dark"] .cerra-skeleton-shimmer {
   transform: translate3d(-5px, 0, 0);
 }
 
+/* Admin Dashboard purposeful compositor-only animations */
+@keyframes cerraAdminSectionIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes cerraAdminCardIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0) scale(0.985);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes cerraAdminRowIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(6px, 0, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes cerraAdminToastIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -10px, 0) scale(0.98);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes cerraBackdropFade {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+.cerra-admin-section {
+  animation: cerraAdminSectionIn 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.cerra-admin-card {
+  animation: cerraAdminCardIn 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  transition:
+    transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 180ms ease,
+    box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.cerra-admin-card-lift:hover {
+  transform: translate3d(0, -2px, 0);
+  border-color: rgba(6, 71, 52, 0.28);
+  box-shadow: 0 12px 28px -18px rgba(6, 71, 52, 0.32);
+}
+
+.cerra-admin-subtile {
+  animation: cerraAdminCardIn 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  transition:
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 180ms ease;
+}
+
+.cerra-admin-subtile:hover {
+  transform: translate3d(0, -1px, 0);
+}
+
+.cerra-admin-row {
+  animation: cerraAdminRowIn 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  transition: background-color 150ms ease;
+}
+
+.cerra-admin-row:hover {
+  background-color: rgba(230, 240, 236, 0.35);
+}
+
+.cerra-admin-nav-btn {
+  transition:
+    transform 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 180ms ease,
+    color 180ms ease,
+    box-shadow 180ms ease;
+}
+
+.cerra-admin-nav-btn:hover {
+  transform: translate3d(2px, 0, 0);
+}
+
+.cerra-admin-nav-btn:active {
+  transform: scale(0.985);
+}
+
+.cerra-admin-btn {
+  transition:
+    transform 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 160ms ease,
+    border-color 160ms ease,
+    color 160ms ease,
+    box-shadow 160ms ease;
+}
+
+.cerra-admin-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.cerra-admin-toast {
+  animation: cerraAdminToastIn 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.cerra-admin-backdrop {
+  animation: cerraBackdropFade 180ms ease-out both;
+}
+
+.cerra-admin-drawer {
+  animation: cerraSidebarEnter 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.cerra-admin-expand {
+  animation: cerraPanelIn 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+html[data-theme="dark"] .cerra-admin-row:hover {
+  background-color: rgba(19, 44, 35, 0.55);
+}
+
+html[data-theme="dark"] .cerra-admin-card-lift:hover {
+  border-color: rgba(122, 217, 179, 0.35);
+  box-shadow: 0 12px 28px -18px rgba(0, 0, 0, 0.7);
+}
+

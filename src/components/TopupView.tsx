@@ -145,6 +145,8 @@ export function TopupView({
     try {
       const res = await fetch('/api/topup/apply-promo', {
         method: 'POST',
+        credentials: 'include',
+        cache: 'no-store',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ code, amount: effectiveAmount }),
       });

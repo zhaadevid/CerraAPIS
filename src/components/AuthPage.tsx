@@ -405,16 +405,28 @@ function extractClerkError(err: unknown, fallback: string): string {
 export function ClerkAutoSessionSync({
   disabled,
   onSessionRestored,
+  onNotSignedIn,
 }: {
   disabled: boolean;
   onSessionRestored: (payload: AuthSuccessPayload) => void;
+  onNotSignedIn?: () => void;
 }) {
-  const { isSignedIn, getToken } = useAuth();
+  const { isLoaded, isSignedIn, getToken } = useAuth();
   const { user } = useUser();
   const restoredRef = useRef<string | null>(null);
+  const notSignedNotifiedRef = useRef(false);
 
   useEffect(() => {
-    if (disabled || !isSignedIn || !user) return;
+    if (disabled || !isLoaded) return;
+    if (!isSignedIn) {
+      if (!notSignedNotifiedRef.current) {
+        notSignedNotifiedRef.current = true;
+        onNotSignedIn?.();
+      }
+      return;
+    }
+    notSignedNotifiedRef.current = false;
+    if (!user) return;
     const primaryEmail = user.primaryEmailAddress?.emailAddress?.trim().toLowerCase();
     if (!primaryEmail || restoredRef.current === user.id) return;
     restoredRef.current = user.id;
@@ -427,28 +439,38 @@ export function ClerkAutoSessionSync({
     void (async () => {
       try {
         const token = await getToken();
-        await fetch('/api/auth/clerk-sync', {
+        if (!token) {
+          restoredRef.current = null;
+          onNotSignedIn?.();
+          return;
+        }
+        const res = await fetch('/api/auth/clerk-sync', {
           method: 'POST',
           credentials: 'include',
+          cache: 'no-store',
           headers: {
             'Content-Type': 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            Authorization: `Bearer ${token}`,
           },
           body: JSON.stringify({
-            email: primaryEmail,
             name: fullName,
           }),
         });
+        if (!res.ok) {
+          restoredRef.current = null;
+          onNotSignedIn?.();
+          return;
+        }
+        onSessionRestored({
+          email: primaryEmail,
+          name: fullName,
+          avatarUrl: user.imageUrl || undefined,
+        });
       } catch {
-        // Non-fatal
+        restoredRef.current = null;
       }
-      onSessionRestored({
-        email: primaryEmail,
-        name: fullName,
-        avatarUrl: user.imageUrl || undefined,
-      });
     })();
-  }, [disabled, isSignedIn, user, getToken, onSessionRestored]);
+  }, [disabled, isLoaded, isSignedIn, user, getToken, onSessionRestored, onNotSignedIn]);
 
   return null;
 }
