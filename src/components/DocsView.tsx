@@ -46,7 +46,7 @@ export function DocsView({ language, onBack }: DocsViewProps) {
         : 'Request HTTP langsung memakai cURL. Ubah "stream": true untuk streaming SSE.',
       code: `curl -X POST "${BASE_URL}/chat/completions" \\
   -H "Content-Type: application/json" \\
-  -H "Authorization: Bearer crr_live_your_api_key" \\
+  -H "Authorization: Bearer sk-crra-your_api_key" \\
   -d '{
     "model": "${SAMPLE_MODEL}",
     "stream": false,
@@ -66,7 +66,7 @@ export function DocsView({ language, onBack }: DocsViewProps) {
   method: 'POST',
   headers: {
     'Content-Type': 'application/json',
-    Authorization: 'Bearer crr_live_your_api_key',
+    Authorization: 'Bearer sk-crra-your_api_key',
   },
   body: JSON.stringify({
     model: '${SAMPLE_MODEL}',
@@ -98,7 +98,7 @@ res = requests.post(
     "${BASE_URL}/chat/completions",
     headers={
         "Content-Type": "application/json",
-        "Authorization": "Bearer crr_live_your_api_key",
+        "Authorization": "Bearer sk-crra-your_api_key",
     },
     json={
         "model": "${SAMPLE_MODEL}",
@@ -123,7 +123,7 @@ print(data["choices"][0]["message"]["content"])`,
       code: `import OpenAI from 'openai';
 
 const client = new OpenAI({
-  apiKey: process.env.CERRA_API_KEY, // crr_live_...
+  apiKey: process.env.CERRA_API_KEY, // sk-crra-...
   baseURL: '${BASE_URL}',
 });
 
@@ -159,7 +159,7 @@ curl_setopt_array($ch, [
     CURLOPT_POSTFIELDS => $payload,
     CURLOPT_HTTPHEADER => [
         'Content-Type: application/json',
-        'Authorization: Bearer crr_live_your_api_key',
+        'Authorization: Bearer sk-crra-your_api_key',
     ],
 ]);
 
@@ -349,8 +349,8 @@ data: [DONE]`;
       num: '01',
       title: isEn ? 'Create an API Key' : 'Buat API Key',
       desc: isEn
-        ? 'Open the API Keys menu and generate a secret key starting with crr_live_.'
-        : 'Buka menu API Keys lalu buat kunci baru berawalan crr_live_.',
+        ? 'Open the API Keys menu and generate a secret key starting with sk-crra-.'
+        : 'Buka menu API Keys lalu buat kunci baru berawalan sk-crra-.',
     },
     {
       num: '02',
@@ -530,7 +530,7 @@ data: [DONE]`;
               <KeyRound className="h-4 w-4 text-[#064734]" />
               <span>{isEn ? 'API Key Authentication' : 'Autentikasi API Key'}</span>
             </div>
-            <span className="font-mono text-[11px] text-[#064734]">crr_live_...</span>
+            <span className="font-mono text-[11px] text-[#064734]">sk-crra-...</span>
           </div>
 
           <p className="mt-2.5 text-xs leading-relaxed text-[#52605A]">
@@ -541,8 +541,8 @@ data: [DONE]`;
 
           <div className="mt-4 space-y-2.5">
             {[
-              { id: 'auth-bearer', value: 'Authorization: Bearer crr_live_your_api_key' },
-              { id: 'auth-xkey', value: 'X-API-Key: crr_live_your_api_key' },
+              { id: 'auth-bearer', value: 'Authorization: Bearer sk-crra-your_api_key' },
+              { id: 'auth-xkey', value: 'X-API-Key: sk-crra-your_api_key' },
             ].map((h) => (
               <div
                 key={h.id}

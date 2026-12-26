@@ -52,7 +52,7 @@ type CodeLang = 'curl' | 'js' | 'py';
 
 const CODE_SNIPPETS: Record<CodeLang, string> = {
   curl: `curl ${BASE_URL}/chat/completions \\
-  -H "Authorization: Bearer crr_live_your_key" \\
+  -H "Authorization: Bearer sk-crra-your_key" \\
   -H "Content-Type: application/json" \\
   -d '{
     "model": "cerra-chat",
@@ -63,7 +63,7 @@ const CODE_SNIPPETS: Record<CodeLang, string> = {
   js: `const res = await fetch("${BASE_URL}/chat/completions", {
   method: "POST",
   headers: {
-    Authorization: "Bearer crr_live_your_key",
+    Authorization: "Bearer sk-crra-your_key",
     "Content-Type": "application/json",
   },
   body: JSON.stringify({
@@ -78,7 +78,7 @@ console.log(data.choices[0].message.content);`,
 
 res = requests.post(
     "${BASE_URL}/chat/completions",
-    headers={"Authorization": "Bearer crr_live_your_key"},
+    headers={"Authorization": "Bearer sk-crra-your_key"},
     json={
         "model": "cerra-chat",
         "messages": [{"role": "user", "content": "Ringkas catatan rapat hari ini."}],

@@ -2009,12 +2009,14 @@ function authenticateGatewayRequest(req: express.Request): {
   const token = extractRequestApiKey(req);
 
   if (token) {
-    if (!token.startsWith('crr_live_')) {
+    const isNewFormat = /^sk-crra-[A-Za-z0-9]{35}$/.test(token);
+    const isLegacyFormat = token.startsWith('crr_live_');
+    if (!isNewFormat && !isLegacyFormat) {
       return {
         ok: false,
         status: 401,
         code: 'api_key_invalid',
-        error: 'API key tidak valid. Gunakan API key berawalan crr_live_.',
+        error: 'API key tidak valid. Gunakan API key berawalan sk-crra-.',
       };
     }
 
@@ -2233,8 +2235,13 @@ app.post('/api/keys', (req, res) => {
     expiresAt = new Date(parsedMs).toISOString();
   }
 
-  const prefix = 'crr_live_';
-  const secretKey = `${prefix}${crypto.randomBytes(24).toString('base64url')}`;
+  const prefix = 'sk-crra-';
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  let randomSuffix = '';
+  for (let i = 0; i < 35; i++) {
+    randomSuffix += alphabet[crypto.randomInt(0, alphabet.length)];
+  }
+  const secretKey = `${prefix}${randomSuffix}`;
   const last4 = secretKey.slice(-4);
   const record: StoredApiKey = {
     id: `key_${crypto.randomBytes(8).toString('hex')}`,

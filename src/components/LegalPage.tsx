@@ -60,7 +60,7 @@ export function LegalPage({ type, language, onBack }: LegalPageProps) {
             id: 'api-keys',
             title: '4. API Keys & Acceptable Use',
             body: [
-              'Secret API keys (crr_live_...) are shown once upon creation and verified via SHA-256 hashes on the server. You are solely responsible for safeguarding keys, setting optional rate limits or expiration dates, and revoking compromised keys immediately.',
+              'Secret API keys (sk-crra-...) are shown once upon creation and verified via SHA-256 hashes on the server. You are solely responsible for safeguarding keys, setting optional rate limits or expiration dates, and revoking compromised keys immediately.',
               'You may not use Cerra API for illegal activities, malware generation, credential harvesting, automated spam, denial-of-service traffic, bypassing free quota controls via duplicate accounts, or abusive scraping.',
             ],
           },
@@ -116,7 +116,7 @@ export function LegalPage({ type, language, onBack }: LegalPageProps) {
             id: 'api-key',
             title: '4. Keamanan API Key & Penggunaan yang Dilarang',
             body: [
-              'Kunci API (crr_live_...) hanya ditampilkan penuh satu kali saat dibuat dan disimpan sebagai hash SHA-256 di server. Anda wajib menjaga kerahasiaan kunci, mengatur batas RPM atau masa berlaku bila diperlukan, dan segera mencabut kunci yang terindikasi bocor.',
+              'Kunci API (sk-crra-...) hanya ditampilkan penuh satu kali saat dibuat dan disimpan sebagai hash SHA-256 di server. Anda wajib menjaga kerahasiaan kunci, mengatur batas RPM atau masa berlaku bila diperlukan, dan segera mencabut kunci yang terindikasi bocor.',
               'Pengguna dilarang memanfaatkan Cerra API untuk aktivitas melanggar hukum, pembuatan malware, spam otomatis, serangan DoS, manipulasi kuota gratis dengan akun ganda, maupun penyalahgunaan infrastruktur.',
             ],
           },
