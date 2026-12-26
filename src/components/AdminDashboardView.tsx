@@ -5,10 +5,12 @@ import {
   AlertCircle,
   Ban,
   Boxes,
+  Check,
   CheckCircle2,
   ChevronDown,
   Clock,
   Coins,
+  Gift,
   KeyRound,
   LayoutDashboard,
   LogOut,
@@ -19,6 +21,7 @@ import {
   Power,
   RefreshCw,
   Search,
+  Send,
   Server,
   ShieldCheck,
   Tag,
@@ -175,14 +178,29 @@ interface AdminPromoRow {
   createdAt: string;
 }
 
+interface AdminGiftRow {
+  id: string;
+  mode: 'single' | 'all';
+  targetLabel: string;
+  recipientCount: number;
+  amountPerUser: number;
+  totalTokens: number;
+  note: string | null;
+  sentBy: string;
+  createdAt: string;
+}
+
 interface AdminOverviewResponse {
   ok: boolean;
   timestamp: string;
+  dataSource?: 'supabase' | 'local' | 'hybrid';
+  dbError?: string | null;
   kpis: AdminKpis;
   realtimeSeries: RealtimePoint[];
   users: AdminUserRow[];
   apiKeys?: AdminApiKeyRow[];
   providers?: AdminProviderRow[];
+  recentGifts?: AdminGiftRow[];
   recentDeposits: AdminDepositRow[];
   recentUsage: AdminUsageRow[];
   topModels: Array<{
@@ -206,7 +224,7 @@ interface AdminOverviewResponse {
   };
 }
 
-type AdminSection = 'overview' | 'users' | 'promos' | 'models';
+type AdminSection = 'overview' | 'users' | 'gift' | 'promos' | 'models';
 
 const SIDEBAR_ITEMS: Array<{
   key: AdminSection;
@@ -216,8 +234,18 @@ const SIDEBAR_ITEMS: Array<{
 }> = [
   { key: 'overview', label: 'Overview', hint: 'Pantau sistem', icon: LayoutDashboard },
   { key: 'users', label: 'Daftar Pengguna', hint: 'Kelola & ban', icon: Users },
+  { key: 'gift', label: 'Gift Token', hint: 'Kirim token user', icon: Gift },
   { key: 'promos', label: 'Code Promo', hint: 'Diskon & durasi', icon: Tag },
   { key: 'models', label: 'Models', hint: 'Provider AI', icon: Boxes },
+];
+
+const GIFT_TOKEN_PRESETS = [
+  { label: '100K', value: 100_000 },
+  { label: '500K', value: 500_000 },
+  { label: '1M', value: 1_000_000 },
+  { label: '5M', value: 5_000_000 },
+  { label: '10M', value: 10_000_000 },
+  { label: '20M', value: 20_000_000 },
 ];
 
 const PROMO_DURATION_OPTIONS = [
@@ -546,6 +574,15 @@ export function AdminDashboardView() {
   // API keys busy state
   const [keyBusyId, setKeyBusyId] = useState<string | null>(null);
 
+  // Gift Token state
+  const [giftMode, setGiftMode] = useState<'single' | 'all'>('single');
+  const [giftAmount, setGiftAmount] = useState<string>('1000000');
+  const [giftEmail, setGiftEmail] = useState<string>('');
+  const [giftUserSearch, setGiftUserSearch] = useState<string>('');
+  const [giftNote, setGiftNote] = useState<string>('');
+  const [giftSubmitting, setGiftSubmitting] = useState(false);
+  const [giftConfirmAllOpen, setGiftConfirmAllOpen] = useState(false);
+
   // Promo form state
   const [promoCode, setPromoCode] = useState('');
   const [promoType, setPromoType] = useState<'percent' | 'fixed'>('percent');
@@ -599,13 +636,16 @@ export function AdminDashboardView() {
   }, []);
 
   useEffect(() => {
-    if (!banTarget) return;
+    if (!banTarget && !giftConfirmAllOpen) return;
     function onKeyDown(e: KeyboardEvent) {
-      if (e.key === 'Escape') setBanTarget(null);
+      if (e.key === 'Escape') {
+        setBanTarget(null);
+        setGiftConfirmAllOpen(false);
+      }
     }
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
-  }, [banTarget]);
+  }, [banTarget, giftConfirmAllOpen]);
 
   const fetchOverview = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
@@ -746,6 +786,73 @@ export function AdminDashboardView() {
     }
   }
 
+  async function executeGiftTokens() {
+    const parsedAmount = Math.floor(Number(giftAmount.replace(/[^0-9]/g, '')));
+    if (!Number.isFinite(parsedAmount) || parsedAmount < 1 || parsedAmount > 1_000_000_000) {
+      showToast('err', 'Jumlah token harus antara 1 hingga 1.000.000.000.');
+      return;
+    }
+    if (giftMode === 'single' && !giftEmail.trim()) {
+      showToast('err', 'Pilih pengguna tujuan terlebih dahulu.');
+      return;
+    }
+    setGiftSubmitting(true);
+    try {
+      const res = await fetch('/api/admin/gift-tokens', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: giftMode,
+          email: giftMode === 'single' ? giftEmail.trim().toLowerCase() : undefined,
+          amount: parsedAmount,
+          note: giftNote.trim() || undefined,
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        recipientCount?: number;
+        totalGiftedTokens?: number;
+      };
+      if (!res.ok || !json.ok) {
+        showToast('err', json.error || 'Gagal mengirim gift token.');
+        return;
+      }
+      setGiftConfirmAllOpen(false);
+      setGiftNote('');
+      showToast(
+        'ok',
+        giftMode === 'all'
+          ? `Berhasil kirim ${parsedAmount.toLocaleString('id-ID')} token ke ${json.recipientCount ?? 0} pengguna!`
+          : `Berhasil kirim ${parsedAmount.toLocaleString('id-ID')} token ke ${giftEmail}.`
+      );
+      void fetchOverview(true);
+    } catch {
+      showToast('err', 'Gagal terhubung ke server.');
+    } finally {
+      setGiftSubmitting(false);
+    }
+  }
+
+  function handleGiftSubmit(e: FormEvent) {
+    e.preventDefault();
+    const parsedAmount = Math.floor(Number(giftAmount.replace(/[^0-9]/g, '')));
+    if (!Number.isFinite(parsedAmount) || parsedAmount < 1 || parsedAmount > 1_000_000_000) {
+      showToast('err', 'Jumlah token harus antara 1 hingga 1.000.000.000.');
+      return;
+    }
+    if (giftMode === 'all') {
+      setGiftConfirmAllOpen(true);
+      return;
+    }
+    if (!giftEmail.trim()) {
+      showToast('err', 'Pilih pengguna tujuan atau aktifkan "Semua Pengguna".');
+      return;
+    }
+    void executeGiftTokens();
+  }
+
   async function handleCreatePromo(e: FormEvent) {
     e.preventDefault();
     const cleanCode = promoCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
@@ -852,6 +959,8 @@ export function AdminDashboardView() {
         ok?: boolean;
         syncOk?: boolean;
         syncError?: string | null;
+        skippedDuplicates?: number;
+        skippedTier?: number;
         error?: string;
         provider?: AdminProviderRow;
       };
@@ -860,7 +969,20 @@ export function AdminDashboardView() {
         return;
       }
       if (json.syncOk) {
-        showToast('ok', `${json.provider?.modelCount ?? 0} model (${provTier.toUpperCase()}) diimpor.`);
+        const notes: string[] = [];
+        if ((json.skippedDuplicates ?? 0) > 0) notes.push(`${json.skippedDuplicates} duplikat dilewati`);
+        if ((json.skippedTier ?? 0) > 0) {
+          notes.push(
+            provTier === 'free'
+              ? `${json.skippedTier} non-:free dilewati`
+              : `${json.skippedTier} model :free dilewati`
+          );
+        }
+        const suffix = notes.length > 0 ? ` (${notes.join(', ')})` : '';
+        showToast(
+          'ok',
+          `${json.provider?.modelCount ?? 0} model ${provTier === 'free' ? 'Free' : 'Paid'} baru diimpor${suffix}.`
+        );
       } else {
         showToast('err', json.syncError || 'Provider tersimpan, tetapi sinkronisasi model gagal.');
       }
@@ -885,12 +1007,24 @@ export function AdminDashboardView() {
       const json = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         error?: string;
+        skippedDuplicates?: number;
+        skippedTier?: number;
         provider?: AdminProviderRow;
       };
       if (!json.ok) {
         showToast('err', json.error || 'Sinkronisasi gagal.');
       } else {
-        showToast('ok', `${json.provider?.modelCount ?? 0} model disinkronkan.`);
+        const notes: string[] = [];
+        if ((json.skippedDuplicates ?? 0) > 0) notes.push(`${json.skippedDuplicates} duplikat dilewati`);
+        if ((json.skippedTier ?? 0) > 0) {
+          notes.push(
+            prov.tier === 'free'
+              ? `${json.skippedTier} non-:free dilewati`
+              : `${json.skippedTier} model :free dilewati`
+          );
+        }
+        const suffix = notes.length > 0 ? ` (${notes.join(', ')})` : '';
+        showToast('ok', `${json.provider?.modelCount ?? 0} model disinkronkan${suffix}.`);
       }
       void fetchOverview(true);
     } catch {
@@ -912,12 +1046,27 @@ export function AdminDashboardView() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(patch),
       });
-      const json = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        skippedDuplicates?: number;
+        skippedTier?: number;
+        provider?: AdminProviderRow;
+      };
       if (!res.ok || !json.ok) {
         showToast('err', json.error || 'Gagal memperbarui provider.');
         return;
       }
-      showToast('ok', 'Provider diperbarui.');
+      if (patch.tier) {
+        const dup = json.skippedDuplicates ?? 0;
+        const suffix = dup > 0 ? ` (${dup} duplikat dilewati)` : '';
+        showToast(
+          'ok',
+          `Diubah ke ${patch.tier === 'free' ? 'Free' : 'Paid'} · ${json.provider?.modelCount ?? 0} model baru${suffix}.`
+        );
+      } else {
+        showToast('ok', 'Provider diperbarui.');
+      }
       void fetchOverview(true);
     } catch {
       showToast('err', 'Gagal memperbarui provider.');
@@ -958,6 +1107,30 @@ export function AdminDashboardView() {
         (u.telegramUsername || '').toLowerCase().includes(q)
     );
   }, [overview?.users, userSearch]);
+
+  const selectableGiftUsers = useMemo(() => {
+    const list = (overview?.users || []).filter((u) => u.email && u.email !== '-');
+    const q = giftUserSearch.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter(
+      (u) => u.email.toLowerCase().includes(q) || u.name.toLowerCase().includes(q)
+    );
+  }, [overview?.users, giftUserSearch]);
+
+  const validGiftEmailUsersCount = useMemo(
+    () => (overview?.users || []).filter((u) => u.email && u.email !== '-').length,
+    [overview?.users]
+  );
+
+  const parsedGiftAmount = useMemo(() => {
+    const n = Math.floor(Number(giftAmount.replace(/[^0-9]/g, '')));
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }, [giftAmount]);
+
+  const selectedGiftUser = useMemo(
+    () => (overview?.users || []).find((u) => u.email.toLowerCase() === giftEmail.toLowerCase()) || null,
+    [overview?.users, giftEmail]
+  );
 
   const activeNav = SIDEBAR_ITEMS.find((i) => i.key === section) ?? SIDEBAR_ITEMS[0];
 
@@ -1148,9 +1321,10 @@ export function AdminDashboardView() {
               <h1 className="text-2xl font-bold tracking-tight text-[#0D1F18]">{activeNav.label}</h1>
               <p className="mt-0.5 text-xs text-[#52605A]">
                 {section === 'overview' && 'Pantau metrik, trafik, dan kontrol API keys.'}
-                {section === 'users' && 'Daftar seluruh akun terdaftar dan kontrol blokir.'}
+                {section === 'users' && 'Seluruh pengguna dari database SQL dan kontrol blokir.'}
+                {section === 'gift' && 'Kirim bonus token langsung ke satu user atau semua pengguna.'}
                 {section === 'promos' && 'Buat dan atur masa berlaku kode promo.'}
-                {section === 'models' && 'Tambah provider AI Paid / Free dengan deteksi fitur otomatis.'}
+                {section === 'models' && 'Tambah provider AI khusus Free atau Paid dengan deteksi fitur otomatis.'}
               </p>
             </div>
             {overview?.timestamp && (
@@ -1469,9 +1643,18 @@ export function AdminDashboardView() {
           {section === 'users' && (
             <section className="rounded-3xl border border-[#E2E4EC] bg-white p-5">
               <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                <h2 className="text-sm font-semibold">
-                  Total {filteredUsers.length} pengguna
-                </h2>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-sm font-semibold">
+                    Total {filteredUsers.length} pengguna
+                  </h2>
+                  <span className="rounded-full bg-[#E6F0EC] px-2.5 py-0.5 text-[10px] font-semibold text-[#064734]">
+                    {overview?.dataSource === 'supabase'
+                      ? 'Sumber: SQL'
+                      : overview?.dataSource === 'hybrid'
+                      ? 'Sumber: SQL + Lokal'
+                      : 'Sumber: Lokal'}
+                  </span>
+                </div>
                 <div className="relative w-full sm:w-72">
                   <Search className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-[#52605A]" />
                   <input
@@ -1484,7 +1667,15 @@ export function AdminDashboardView() {
                 </div>
               </div>
 
-              <div className="overflow-x-auto">
+              {overview?.dbError && (
+                <div className="mb-4 flex items-center gap-2 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-800">
+                  <AlertCircle className="h-4 w-4 shrink-0" />
+                  <span>Peringatan SQL: {overview.dbError}</span>
+                </div>
+              )}
+
+              {/* Desktop Table */}
+              <div className="hidden overflow-x-auto md:block">
                 <table className="w-full text-left text-xs">
                   <thead className="border-b border-[#ECEEF3] text-[#52605A]">
                     <tr>
@@ -1500,6 +1691,7 @@ export function AdminDashboardView() {
                   <tbody className="divide-y divide-[#ECEEF3]">
                     {filteredUsers.map((u) => {
                       const isMainAdmin = u.email.toLowerCase() === ADMIN_ALLOWED_EMAIL;
+                      const canActEmail = Boolean(u.email && u.email !== '-');
                       return (
                         <tr key={u.id}>
                           <td className="py-3">
@@ -1547,31 +1739,49 @@ export function AdminDashboardView() {
                           </td>
                           <td className="py-3 text-right font-mono tabular-nums">{u.totalRequests}</td>
                           <td className="py-3 text-right">
-                            {isMainAdmin ? (
-                              <span className="text-[11px] font-semibold text-[#064734]">Admin</span>
-                            ) : u.banned ? (
-                              <button
-                                type="button"
-                                disabled={banBusy}
-                                onClick={() => void handleUnbanUser(u.email)}
-                                className="inline-flex h-8 items-center rounded-full border border-emerald-200 bg-emerald-50 px-3 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-600 hover:text-white"
-                              >
-                                Buka Ban
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setBanTarget(u);
-                                  setBanDurationHours(24);
-                                  setBanReason('');
-                                }}
-                                className="inline-flex h-8 items-center gap-1 rounded-full border border-red-200 bg-red-50 px-3 text-[11px] font-semibold text-red-700 transition-colors hover:bg-red-600 hover:text-white"
-                              >
-                                <Ban className="h-3 w-3" />
-                                <span>Banned</span>
-                              </button>
-                            )}
+                            <div className="inline-flex items-center gap-1.5">
+                              {canActEmail && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setGiftMode('single');
+                                    setGiftEmail(u.email);
+                                    setSection('gift');
+                                  }}
+                                  className="inline-flex h-8 items-center gap-1 rounded-full border border-[#E2E4EC] bg-[#F7F7FF] px-3 text-[11px] font-semibold text-[#064734] transition-colors hover:border-[#064734] hover:bg-[#E6F0EC]"
+                                >
+                                  <Gift className="h-3 w-3" />
+                                  <span>Gift</span>
+                                </button>
+                              )}
+                              {isMainAdmin ? (
+                                <span className="px-2 text-[11px] font-semibold text-[#064734]">Admin</span>
+                              ) : !canActEmail ? (
+                                <span className="px-2 text-[11px] text-[#52605A]">-</span>
+                              ) : u.banned ? (
+                                <button
+                                  type="button"
+                                  disabled={banBusy}
+                                  onClick={() => void handleUnbanUser(u.email)}
+                                  className="inline-flex h-8 items-center rounded-full border border-emerald-200 bg-emerald-50 px-3 text-[11px] font-semibold text-emerald-700 transition-colors hover:bg-emerald-600 hover:text-white"
+                                >
+                                  Buka Ban
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setBanTarget(u);
+                                    setBanDurationHours(24);
+                                    setBanReason('');
+                                  }}
+                                  className="inline-flex h-8 items-center gap-1 rounded-full border border-red-200 bg-red-50 px-3 text-[11px] font-semibold text-red-700 transition-colors hover:bg-red-600 hover:text-white"
+                                >
+                                  <Ban className="h-3 w-3" />
+                                  <span>Ban</span>
+                                </button>
+                              )}
+                            </div>
                           </td>
                         </tr>
                       );
@@ -1586,7 +1796,370 @@ export function AdminDashboardView() {
                   </tbody>
                 </table>
               </div>
+
+              {/* Mobile User Cards (Ban & Gift buttons always visible without horizontal scroll) */}
+              <div className="space-y-3 md:hidden">
+                {filteredUsers.map((u) => {
+                  const isMainAdmin = u.email.toLowerCase() === ADMIN_ALLOWED_EMAIL;
+                  const canActEmail = Boolean(u.email && u.email !== '-');
+                  return (
+                    <div
+                      key={u.id}
+                      className="rounded-2xl border border-[#ECEEF3] bg-[#F7F7FF]/60 p-4"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="truncate text-sm font-semibold text-[#0D1F18]">{u.name}</p>
+                          <p className="truncate text-[11px] text-[#52605A]">{u.email}</p>
+                        </div>
+                        {u.banned ? (
+                          <span className="shrink-0 rounded-full bg-red-50 px-2.5 py-0.5 text-[10px] font-semibold text-red-700">
+                            Banned
+                          </span>
+                        ) : (
+                          <span className="shrink-0 rounded-full bg-emerald-50 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-700">
+                            Aktif
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="mt-3 grid grid-cols-3 gap-2 rounded-xl bg-white p-2.5 text-center">
+                        <div>
+                          <p className="text-[10px] text-[#52605A]">Saldo</p>
+                          <p className="font-mono text-[11px] font-semibold tabular-nums">
+                            {formatIDR(u.balanceIdr)}
+                          </p>
+                        </div>
+                        <div>
+                          <p className="text-[10px] text-[#52605A]">Token</p>
+                          <p className="font-mono text-[11px] font-semibold tabular-nums">
+                            {formatCompactNumber(u.freeTokensRemaining + u.bonusTokensRemaining)}
+                          </p>
+                        </div>
+                        <div>
+                          <p className="text-[10px] text-[#52605A]">Req</p>
+                          <p className="font-mono text-[11px] font-semibold tabular-nums">
+                            {u.totalRequests}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="mt-3 flex items-center gap-2">
+                        {canActEmail && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setGiftMode('single');
+                              setGiftEmail(u.email);
+                              setSection('gift');
+                            }}
+                            className="inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-full border border-[#E2E4EC] bg-white text-xs font-semibold text-[#064734]"
+                          >
+                            <Gift className="h-3.5 w-3.5" />
+                            <span>Gift Token</span>
+                          </button>
+                        )}
+                        {isMainAdmin ? (
+                          <span className="inline-flex h-9 flex-1 items-center justify-center rounded-full bg-[#E6F0EC] text-xs font-semibold text-[#064734]">
+                            Admin Utama
+                          </span>
+                        ) : !canActEmail ? null : u.banned ? (
+                          <button
+                            type="button"
+                            disabled={banBusy}
+                            onClick={() => void handleUnbanUser(u.email)}
+                            className="inline-flex h-9 flex-1 items-center justify-center rounded-full border border-emerald-200 bg-emerald-50 text-xs font-semibold text-emerald-700"
+                          >
+                            Buka Ban
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setBanTarget(u);
+                              setBanDurationHours(24);
+                              setBanReason('');
+                            }}
+                            className="inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-full border border-red-200 bg-red-50 text-xs font-semibold text-red-700"
+                          >
+                            <Ban className="h-3.5 w-3.5" />
+                            <span>Ban</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+                {filteredUsers.length === 0 && (
+                  <p className="py-10 text-center text-xs text-[#52605A]">
+                    Tidak ada pengguna ditemukan.
+                  </p>
+                )}
+              </div>
             </section>
+          )}
+
+          {/* GIFT TOKEN */}
+          {section === 'gift' && (
+            <div className="grid grid-cols-1 gap-5 lg:grid-cols-5">
+              <form
+                onSubmit={handleGiftSubmit}
+                className="space-y-5 rounded-3xl border border-[#E2E4EC] bg-white p-6 lg:col-span-3"
+              >
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <span className="flex h-10 w-10 items-center justify-center rounded-2xl bg-[#E6F0EC] text-[#064734]">
+                      <Gift className="h-5 w-5" />
+                    </span>
+                    <div>
+                      <h2 className="text-sm font-semibold text-[#0D1F18]">Kirim Gift Token</h2>
+                      <p className="text-[11px] text-[#52605A]">
+                        Token ditambahkan ke saldo bonus permanen pengguna.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Berapa Token */}
+                <div>
+                  <label
+                    htmlFor="admin-gift-amount-input"
+                    className="mb-1.5 block text-xs font-medium text-[#52605A]"
+                  >
+                    Berapa Token
+                  </label>
+                  <input
+                    id="admin-gift-amount-input"
+                    type="text"
+                    inputMode="numeric"
+                    required
+                    value={giftAmount}
+                    onChange={(e) => setGiftAmount(e.target.value.replace(/[^0-9]/g, ''))}
+                    placeholder="1000000"
+                    className="h-12 w-full rounded-full border border-[#E2E4EC] bg-[#F7F7FF] px-5 font-mono text-base font-semibold text-[#064734] focus:border-[#064734] focus:bg-white focus:outline-none"
+                  />
+                  <div className="mt-2.5 flex flex-wrap gap-2">
+                    {GIFT_TOKEN_PRESETS.map((preset) => {
+                      const active = parsedGiftAmount === preset.value;
+                      return (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          onClick={() => setGiftAmount(String(preset.value))}
+                          className={`rounded-full border px-3.5 py-1.5 font-mono text-[11px] font-semibold transition-colors ${
+                            active
+                              ? 'border-[#064734] bg-[#064734] text-white'
+                              : 'border-[#E2E4EC] bg-[#F7F7FF] text-[#0D1F18] hover:border-[#064734]/40'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <p className="mt-2 text-[11px] text-[#52605A]">
+                    Nominal:{' '}
+                    <span className="font-mono font-semibold text-[#064734]">
+                      {parsedGiftAmount.toLocaleString('id-ID')} token
+                    </span>
+                    {giftMode === 'all' && validGiftEmailUsersCount > 0 && parsedGiftAmount > 0 && (
+                      <>
+                        {' '}
+                        · Total distribusi:{' '}
+                        <span className="font-mono font-semibold text-[#0D1F18]">
+                          {(parsedGiftAmount * validGiftEmailUsersCount).toLocaleString('id-ID')} token
+                        </span>
+                      </>
+                    )}
+                  </p>
+                </div>
+
+                {/* Usernya + Tombol Semua Pengguna */}
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="text-xs font-medium text-[#52605A]">Usernya</label>
+                    <button
+                      type="button"
+                      id="admin-gift-all-users-btn"
+                      onClick={() => setGiftMode((m) => (m === 'all' ? 'single' : 'all'))}
+                      className={`inline-flex h-9 items-center gap-1.5 rounded-full border px-4 text-xs font-semibold transition-all ${
+                        giftMode === 'all'
+                          ? 'border-[#064734] bg-[#064734] text-white shadow-sm'
+                          : 'border-[#E2E4EC] bg-[#F7F7FF] text-[#064734] hover:border-[#064734]/50 hover:bg-[#E6F0EC]'
+                      }`}
+                    >
+                      <Users className="h-3.5 w-3.5" />
+                      <span>Semua Pengguna</span>
+                      {giftMode === 'all' && <Check className="h-3.5 w-3.5" />}
+                    </button>
+                  </div>
+
+                  {giftMode === 'all' ? (
+                    <div className="flex items-start gap-3 rounded-2xl border border-[#064734]/20 bg-[#E6F0EC]/70 p-4 text-xs text-[#064734]">
+                      <Users className="mt-0.5 h-4 w-4 shrink-0" />
+                      <div>
+                        <p className="font-semibold">
+                          Target: Semua Pengguna ({validGiftEmailUsersCount} akun)
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-[#064734]/80">
+                          Setiap pengguna di database SQL akan menerima{' '}
+                          <span className="font-mono font-semibold">
+                            {parsedGiftAmount.toLocaleString('id-ID')}
+                          </span>{' '}
+                          bonus token.
+                        </p>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-2.5 rounded-2xl border border-[#E2E4EC] bg-[#F7F7FF]/60 p-3.5">
+                      {selectedGiftUser && (
+                        <div className="flex items-center justify-between gap-2 rounded-xl border border-[#064734]/25 bg-white px-3.5 py-2.5">
+                          <div className="min-w-0">
+                            <p className="truncate text-xs font-semibold text-[#0D1F18]">
+                              {selectedGiftUser.name}
+                            </p>
+                            <p className="truncate text-[11px] text-[#52605A]">
+                              {selectedGiftUser.email} · Bonus:{' '}
+                              {formatCompactNumber(selectedGiftUser.bonusTokensRemaining)}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setGiftEmail('')}
+                            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[#52605A] hover:bg-[#F7F7FF]"
+                            aria-label="Hapus pilihan pengguna"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      )}
+
+                      <div className="relative">
+                        <Search className="pointer-events-none absolute top-1/2 left-3.5 h-3.5 w-3.5 -translate-y-1/2 text-[#52605A]" />
+                        <input
+                          type="text"
+                          value={giftUserSearch}
+                          onChange={(e) => setGiftUserSearch(e.target.value)}
+                          placeholder="Cari nama atau email pengguna dari SQL..."
+                          className="h-10 w-full rounded-full border border-[#E2E4EC] bg-white pr-4 pl-9 text-xs focus:border-[#064734] focus:outline-none"
+                        />
+                      </div>
+
+                      <div className="max-h-56 space-y-1 overflow-y-auto pr-1">
+                        {selectableGiftUsers.map((u) => {
+                          const isSelected = giftEmail.toLowerCase() === u.email.toLowerCase();
+                          return (
+                            <button
+                              key={u.id}
+                              type="button"
+                              onClick={() => setGiftEmail(u.email)}
+                              className={`flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-xs transition-colors ${
+                                isSelected
+                                  ? 'bg-[#064734] text-white'
+                                  : 'bg-white text-[#0D1F18] hover:bg-[#E6F0EC]/70'
+                              }`}
+                            >
+                              <div className="min-w-0">
+                                <p className="truncate font-semibold">{u.name}</p>
+                                <p
+                                  className={`truncate text-[10px] ${
+                                    isSelected ? 'text-white/80' : 'text-[#52605A]'
+                                  }`}
+                                >
+                                  {u.email}
+                                </p>
+                              </div>
+                              <span
+                                className={`shrink-0 font-mono text-[10px] font-semibold tabular-nums ${
+                                  isSelected ? 'text-emerald-200' : 'text-[#064734]'
+                                }`}
+                              >
+                                {formatCompactNumber(u.bonusTokensRemaining)}
+                              </span>
+                            </button>
+                          );
+                        })}
+                        {selectableGiftUsers.length === 0 && (
+                          <p className="py-6 text-center text-xs text-[#52605A]">
+                            Tidak ada pengguna ditemukan.
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Catatan */}
+                <div>
+                  <label
+                    htmlFor="admin-gift-note-input"
+                    className="mb-1.5 block text-xs font-medium text-[#52605A]"
+                  >
+                    Catatan (Opsional)
+                  </label>
+                  <input
+                    id="admin-gift-note-input"
+                    type="text"
+                    maxLength={120}
+                    value={giftNote}
+                    onChange={(e) => setGiftNote(e.target.value)}
+                    placeholder="Contoh: Bonus event akhir tahun"
+                    className="h-11 w-full rounded-full border border-[#E2E4EC] bg-[#F7F7FF] px-5 text-xs focus:border-[#064734] focus:bg-white focus:outline-none"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={giftSubmitting || parsedGiftAmount < 1}
+                  className="inline-flex h-12 w-full items-center justify-center gap-2 rounded-full bg-[#064734] text-sm font-semibold text-white transition-colors hover:bg-[#043627] disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  <Send className="h-4 w-4" />
+                  <span>
+                    {giftSubmitting
+                      ? 'Mengirim...'
+                      : giftMode === 'all'
+                      ? `Kirim ke Semua Pengguna (${validGiftEmailUsersCount})`
+                      : 'Kirim Gift Token'}
+                  </span>
+                </button>
+              </form>
+
+              {/* Riwayat Gift Token */}
+              <section className="rounded-3xl border border-[#E2E4EC] bg-white p-6 lg:col-span-2">
+                <h2 className="text-sm font-semibold text-[#0D1F18]">Riwayat Gift Token</h2>
+                <div className="mt-4 space-y-3">
+                  {(overview?.recentGifts || []).map((g) => (
+                    <div
+                      key={g.id}
+                      className="rounded-2xl border border-[#ECEEF3] bg-[#F7F7FF]/60 p-3.5"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <p className="min-w-0 truncate text-xs font-semibold text-[#0D1F18]">
+                          {g.targetLabel}
+                        </p>
+                        <span className="shrink-0 rounded-full bg-emerald-100 px-2.5 py-0.5 font-mono text-[10px] font-bold text-emerald-800">
+                          +{formatCompactNumber(g.amountPerUser)}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-[11px] text-[#52605A]">
+                        Total {g.totalTokens.toLocaleString('id-ID')} token · {g.recipientCount} user
+                      </p>
+                      {g.note && (
+                        <p className="mt-1 text-[11px] text-[#064734]">"{g.note}"</p>
+                      )}
+                      <p className="mt-1 font-mono text-[10px] text-[#52605A]">
+                        {new Date(g.createdAt).toLocaleString('id-ID')}
+                      </p>
+                    </div>
+                  ))}
+                  {(!overview?.recentGifts || overview.recentGifts.length === 0) && (
+                    <p className="py-10 text-center text-xs text-[#52605A]">
+                      Belum ada riwayat gift token.
+                    </p>
+                  )}
+                </div>
+              </section>
+            </div>
           )}
 
           {/* CODE PROMO */}
@@ -1881,8 +2454,8 @@ export function AdminDashboardView() {
                   </div>
                   <p className="mt-2 text-[11px] text-[#52605A]">
                     {provTier === 'free'
-                      ? 'Semua model diimpor sebagai gratis.'
-                      : 'Semua model diimpor sebagai berbayar.'}
+                      ? 'Hanya impor model ber-tag :free (tag :free otomatis dihapus di web). Model yang sudah ada tidak diimpor ulang.'
+                      : 'Hanya impor model tanpa tag :free sebagai berbayar. Model yang sudah ada tidak diimpor ulang.'}
                   </p>
                 </div>
 
@@ -2022,7 +2595,18 @@ export function AdminDashboardView() {
                                 {prov.sampleModels.map((m) => (
                                   <div key={m.id} className="flex items-center justify-between gap-2 py-2 text-[11px]">
                                     <div className="min-w-0">
-                                      <p className="truncate font-semibold text-[#0D1F18]">{m.name}</p>
+                                      <div className="flex items-center gap-1.5">
+                                        <p className="truncate font-semibold text-[#0D1F18]">{m.name}</p>
+                                        <span
+                                          className={`shrink-0 rounded-full px-1.5 py-0.5 text-[9px] font-bold uppercase ${
+                                            m.tier === 'paid'
+                                              ? 'bg-amber-100 text-amber-800'
+                                              : 'bg-emerald-100 text-emerald-800'
+                                          }`}
+                                        >
+                                          {m.tier === 'paid' ? 'Paid' : 'Free'}
+                                        </span>
+                                      </div>
                                       <p className="truncate font-mono text-[10px] text-[#52605A]">
                                         {m.id}
                                       </p>
@@ -2158,6 +2742,69 @@ export function AdminDashboardView() {
                 </button>
               </div>
             </form>
+          </div>,
+          document.body
+        )}
+
+      {/* Confirm Gift to All Users Centered Modal */}
+      {giftConfirmAllOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="gift-all-modal-title"
+            className="fixed inset-0 z-[120] flex items-center justify-center bg-[#0D1F18]/50 p-4 backdrop-blur-xs"
+            onClick={() => setGiftConfirmAllOpen(false)}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="animate-cerra-panel w-full max-w-md rounded-3xl border border-[#E2E4EC] bg-white p-6 shadow-[0_28px_70px_-24px_rgba(13,31,24,0.45)]"
+            >
+              <div className="flex items-start gap-3">
+                <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl bg-[#E6F0EC] text-[#064734]">
+                  <Gift className="h-5 w-5" />
+                </span>
+                <div>
+                  <h3 id="gift-all-modal-title" className="text-lg font-semibold text-[#0D1F18]">
+                    Kirim ke Semua Pengguna?
+                  </h3>
+                  <p className="mt-1 text-xs leading-relaxed text-[#52605A]">
+                    Sebanyak{' '}
+                    <span className="font-mono font-semibold text-[#064734]">
+                      {parsedGiftAmount.toLocaleString('id-ID')} token
+                    </span>{' '}
+                    akan dikirim ke seluruh{' '}
+                    <span className="font-semibold text-[#0D1F18]">
+                      {validGiftEmailUsersCount} pengguna
+                    </span>{' '}
+                    (total{' '}
+                    <span className="font-mono font-semibold text-[#0D1F18]">
+                      {(parsedGiftAmount * validGiftEmailUsersCount).toLocaleString('id-ID')} token
+                    </span>
+                    ).
+                  </p>
+                </div>
+              </div>
+
+              <div className="mt-6 flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => setGiftConfirmAllOpen(false)}
+                  className="h-11 flex-1 rounded-full border border-[#E2E4EC] bg-white text-sm font-medium text-[#0D1F18] hover:bg-[#F7F7FF]"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  disabled={giftSubmitting}
+                  onClick={() => void executeGiftTokens()}
+                  className="h-11 flex-1 rounded-full bg-[#064734] text-sm font-semibold text-white hover:bg-[#043627] disabled:opacity-60"
+                >
+                  {giftSubmitting ? 'Mengirim...' : 'Ya, Kirim Semua'}
+                </button>
+              </div>
+            </div>
           </div>,
           document.body
         )}

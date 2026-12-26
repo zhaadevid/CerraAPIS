@@ -413,15 +413,17 @@ export function CerraAIView({
           const cleanedItems = json.items
             .filter(
               (m) =>
-                (m.tier !== 'paid' || m.source === 'yuianai') &&
+                (m.tier === 'free' || m.tier === 'paid') &&
                 !m.id.toLowerCase().includes('iceman') &&
                 !m.name.toLowerCase().includes('iceman') &&
                 !(m.outputModalities?.length === 1 && m.outputModalities[0] === 'image')
             )
             .map((m) => {
               const group = normalizeGroupSlug(m.group || m.provider, m.id);
+              const strictTier: 'free' | 'paid' = m.tier === 'paid' ? 'paid' : 'free';
               return {
                 ...m,
+                tier: strictTier,
                 provider: group,
                 group,
                 name: cleanModelName(m.name || m.id) || m.id,

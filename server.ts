@@ -22,6 +22,7 @@ import {
   findSupabaseUserByEmail,
   getOrCreateSupabaseWalletByEmail,
   getSupabaseAdminOverviewData,
+  giftSupabaseTokensToUsers,
   incrementSupabasePromoCodeUsage,
   insertSupabaseUsageLog,
   getSupabasePublicLiveStats,
@@ -210,6 +211,7 @@ export interface CerraModel {
   group: string;
   source: ModelSource;
   customProviderId?: string;
+  upstreamId?: string;
   description: string;
   contextLength: number;
   maxOutputTokens: number | null;
@@ -1725,20 +1727,25 @@ function isDisallowedNonXKiroQwen(m: CerraModel): boolean {
 async function fetchAllFreeModels(): Promise<CerraModel[]> {
   const now = Date.now();
   if (cachedModels.length > 0 && now - cachedAt < CACHE_TTL_MS) {
-    // Keep runtime maintenance flags live even between upstream syncs
+    // Keep runtime maintenance flags live and enforce strict free/paid tiers only
     return cachedModels
       .filter(
         (m) =>
           !isBlockedModel(m.id, m.name) &&
           !isDisallowedNonXKiroQwen(m) &&
-          (m.tier === 'free' || m.source === 'yuianai' || m.source === 'custom')
+          (m.tier === 'free' || m.tier === 'paid')
       )
       .map((m) => {
+        const strictTier: 'free' | 'paid' = m.tier === 'paid' ? 'paid' : 'free';
         const rt = getRuntimeMaintenanceUntil(m.id);
-        if (rt && m.status !== 'maintenance') {
-          return { ...m, status: 'maintenance', maintenanceUntil: rt };
-        }
-        return m;
+        return {
+          ...m,
+          tier: strictTier,
+          inputPrice: strictTier === 'free' ? '0' : m.inputPrice || '0',
+          outputPrice: strictTier === 'free' ? '0' : m.outputPrice || '0',
+          status: rt && m.status !== 'maintenance' ? 'maintenance' : m.status,
+          maintenanceUntil: rt && m.status !== 'maintenance' ? rt : m.maintenanceUntil,
+        };
       });
   }
 
@@ -1779,11 +1786,17 @@ async function fetchAllFreeModels(): Promise<CerraModel[]> {
     if (m.source !== 'custom' && isBlockedModel(m.id, m.name)) continue;
     if (m.source !== 'custom' && isDisallowedNonXKiroQwen(m)) continue;
     if (m.source !== 'custom' && m.source !== 'yuianai' && m.tier !== 'free') continue;
+    const strictTier: 'free' | 'paid' = m.tier === 'paid' ? 'paid' : 'free';
     const canon = canonicalModelKey(m.id);
     if (seenIds.has(m.id) || (m.source !== 'custom' && seenCanonical.has(canon))) continue;
     seenIds.add(m.id);
     seenCanonical.add(canon);
-    merged.push(m);
+    merged.push({
+      ...m,
+      tier: strictTier,
+      inputPrice: strictTier === 'free' ? '0' : m.inputPrice || '0',
+      outputPrice: strictTier === 'free' ? '0' : m.outputPrice || '0',
+    });
     if (m.source === 'yuianai') yuianaiImportedCount += 1;
   }
 
@@ -2430,7 +2443,7 @@ app.get('/api/models', async (req, res) => {
     const totalPages = Math.max(1, Math.ceil(total / limit));
     const safePage = Math.min(page, totalPages);
     const start = (safePage - 1) * limit;
-    const items = filtered.slice(start, start + limit);
+    const items = filtered.slice(start, start + limit).map(({ upstreamId: _upstreamId, ...rest }) => rest);
 
     res.json({
       items,
@@ -4886,6 +4899,7 @@ app.delete('/api/admin/promos/:code', async (req, res) => {
 
 const USER_BANS_FILE = path.resolve(DATA_DIR, 'user-bans.json');
 const CUSTOM_PROVIDERS_FILE = path.resolve(DATA_DIR, 'custom-providers.json');
+const TOKEN_GIFTS_FILE = path.resolve(DATA_DIR, 'token-gifts.json');
 
 interface StoredUserBan {
   email: string;
@@ -5125,18 +5139,90 @@ function loadCustomProviders(): StoredCustomProvider[] {
     const raw = fs.readFileSync(CUSTOM_PROVIDERS_FILE, 'utf8');
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (item): item is StoredCustomProvider =>
-        Boolean(item) &&
-        typeof item === 'object' &&
-        typeof (item as StoredCustomProvider).id === 'string' &&
-        typeof (item as StoredCustomProvider).baseUrl === 'string' &&
-        typeof (item as StoredCustomProvider).apiKeyEncrypted === 'string'
-    );
+    return parsed
+      .filter(
+        (item): item is StoredCustomProvider =>
+          Boolean(item) &&
+          typeof item === 'object' &&
+          typeof (item as StoredCustomProvider).id === 'string' &&
+          typeof (item as StoredCustomProvider).baseUrl === 'string' &&
+          typeof (item as StoredCustomProvider).apiKeyEncrypted === 'string'
+      )
+      .map((item) => {
+        const strictTier: 'paid' | 'free' = item.tier === 'paid' ? 'paid' : 'free';
+        const normalizedModels = Array.isArray(item.importedModels)
+          ? item.importedModels
+              .filter((m) => Boolean(m) && typeof m.id === 'string')
+              .map((m) => {
+                const rawUpstream = typeof m.upstreamId === 'string' && m.upstreamId.trim() ? m.upstreamId.trim() : m.id.trim();
+                const cleanId = strictTier === 'free' ? stripFreeSuffix(rawUpstream) : m.id.trim();
+                const cleanName = cleanDisplayName(m.name || cleanId).replace(/:free\b/gi, '').trim() || cleanId;
+                return {
+                  ...m,
+                  id: cleanId,
+                  name: cleanName,
+                  upstreamId: rawUpstream,
+                  source: 'custom' as const,
+                  customProviderId: item.id,
+                  tier: strictTier,
+                  inputPrice: strictTier === 'free' ? '0' : m.inputPrice || '0',
+                  outputPrice: strictTier === 'free' ? '0' : m.outputPrice || '0',
+                };
+              })
+          : [];
+        return {
+          ...item,
+          tier: strictTier,
+          modelCount: normalizedModels.length,
+          importedModels: normalizedModels,
+        };
+      });
   } catch {
     return [];
   }
 }
+
+interface StoredTokenGift {
+  id: string;
+  mode: 'single' | 'all';
+  targetLabel: string;
+  recipientCount: number;
+  amountPerUser: number;
+  totalTokens: number;
+  note: string | null;
+  sentBy: string;
+  createdAt: string;
+}
+
+function loadTokenGifts(): StoredTokenGift[] {
+  try {
+    if (!fs.existsSync(TOKEN_GIFTS_FILE)) return [];
+    const raw = fs.readFileSync(TOKEN_GIFTS_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (g): g is StoredTokenGift =>
+          Boolean(g) &&
+          typeof g === 'object' &&
+          typeof (g as StoredTokenGift).id === 'string' &&
+          typeof (g as StoredTokenGift).amountPerUser === 'number'
+      )
+      .slice(0, 100);
+  } catch {
+    return [];
+  }
+}
+
+function saveTokenGifts(items: StoredTokenGift[]): void {
+  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+  const tmp = path.resolve(DATA_DIR, `token-gifts.${process.pid}.${Date.now()}.tmp`);
+  if (!tmp.startsWith(DATA_DIR + path.sep)) return;
+  fs.writeFileSync(tmp, JSON.stringify(items.slice(0, 100), null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, TOKEN_GIFTS_FILE);
+}
+
+let tokenGiftsStore: StoredTokenGift[] = loadTokenGifts();
 
 function saveCustomProviders(items: StoredCustomProvider[]): void {
   fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
@@ -5153,15 +5239,19 @@ function getEnabledCustomProviderModels(): CerraModel[] {
   for (const prov of customProvidersStore) {
     if (!prov.enabled || !Array.isArray(prov.importedModels)) continue;
     for (const m of prov.importedModels) {
+      const rawUpstream = typeof m.upstreamId === 'string' && m.upstreamId.trim() ? m.upstreamId.trim() : m.id.trim();
+      const cleanId = prov.tier === 'free' ? stripFreeSuffix(m.id) : m.id;
       out.push({
         ...m,
+        id: cleanId,
+        upstreamId: rawUpstream,
         source: 'custom',
         customProviderId: prov.id,
         tier: prov.tier,
         inputPrice: prov.tier === 'free' ? '0' : m.inputPrice || '0',
         outputPrice: prov.tier === 'free' ? '0' : m.outputPrice || '0',
-        status: getRuntimeMaintenanceUntil(m.id) ? 'maintenance' : 'active',
-        maintenanceUntil: getRuntimeMaintenanceUntil(m.id) ?? null,
+        status: getRuntimeMaintenanceUntil(cleanId) || getRuntimeMaintenanceUntil(rawUpstream) ? 'maintenance' : 'active',
+        maintenanceUntil: getRuntimeMaintenanceUntil(cleanId) ?? getRuntimeMaintenanceUntil(rawUpstream) ?? null,
       });
     }
   }
@@ -5379,14 +5469,18 @@ function autoDetectCustomModel(
   const upstreamIn = pricing.prompt ?? pricing.input ?? '0';
   const upstreamOut = pricing.completion ?? pricing.output ?? '0';
 
+  const strictTier: 'paid' | 'free' = prov.tier === 'paid' ? 'paid' : 'free';
+  const publicId = strictTier === 'free' ? stripFreeSuffix(rawId) : rawId;
+  const publicName = name.replace(/:free\b/gi, '').replace(/\(\s*free\s*\)/gi, '').trim() || publicId;
   const desc =
     typeof rawItem.description === 'string' && rawItem.description.trim()
       ? rawItem.description.trim().slice(0, 320)
-      : `Model ${name} dari provider ${prov.name} (${prov.tier === 'paid' ? 'Berbayar' : 'Gratis'}).`;
+      : `Model ${publicName} dari provider ${prov.name} (${strictTier === 'paid' ? 'Berbayar' : 'Gratis'}).`;
 
   return {
-    id: rawId,
-    name,
+    id: publicId,
+    upstreamId: rawId,
+    name: publicName,
     provider: group || prov.name.toLowerCase().replace(/[^a-z0-9-]+/g, '-'),
     group: group || 'other',
     source: 'custom',
@@ -5394,9 +5488,9 @@ function autoDetectCustomModel(
     description: desc,
     contextLength: Number.isFinite(ctxVal) && ctxVal > 0 ? Math.floor(ctxVal) : 128000,
     maxOutputTokens: Number.isFinite(maxOutVal) && maxOutVal > 0 ? Math.floor(maxOutVal) : null,
-    inputPrice: prov.tier === 'free' ? '0' : String(upstreamIn ?? '0'),
-    outputPrice: prov.tier === 'free' ? '0' : String(upstreamOut ?? '0'),
-    tier: prov.tier,
+    inputPrice: strictTier === 'free' ? '0' : String(upstreamIn ?? '0'),
+    outputPrice: strictTier === 'free' ? '0' : String(upstreamOut ?? '0'),
+    tier: strictTier,
     status: 'active',
     maintenanceUntil: null,
     inputModalities: Array.from(inputSet),
@@ -5406,9 +5500,16 @@ function autoDetectCustomModel(
   };
 }
 
+function hasFreeTag(rawId: string): boolean {
+  return /:free$/i.test((rawId || '').trim());
+}
+
 async function syncCustomProviderModels(
   prov: StoredCustomProvider
-): Promise<{ ok: true; count: number } | { ok: false; error: string }> {
+): Promise<
+  | { ok: true; count: number; skippedDuplicates: number; skippedTier: number }
+  | { ok: false; error: string }
+> {
   const urlCheck = await validateProviderBaseUrl(prov.baseUrl);
   if (!urlCheck.ok) {
     prov.lastError = urlCheck.error;
@@ -5421,6 +5522,31 @@ async function syncCustomProviderModels(
   } catch {
     prov.lastError = 'Gagal membaca kredensial provider.';
     return { ok: false, error: prov.lastError };
+  }
+
+  // Ensure existing catalog is populated so duplicate detection catches all existing models
+  if (cachedModels.length === 0) {
+    await fetchAllFreeModels().catch(() => []);
+  }
+
+  const existingCleanIds = new Set<string>();
+  const existingCanonKeys = new Set<string>();
+
+  for (const m of cachedModels) {
+    if (m.source === 'custom' && m.customProviderId === prov.id) continue;
+    const clean = stripFreeSuffix(m.id).toLowerCase();
+    if (clean) existingCleanIds.add(clean);
+    const canon = canonicalModelKey(m.id);
+    if (canon) existingCanonKeys.add(canon);
+  }
+  for (const other of customProvidersStore) {
+    if (other.id === prov.id || !Array.isArray(other.importedModels)) continue;
+    for (const m of other.importedModels) {
+      const clean = stripFreeSuffix(m.id).toLowerCase();
+      if (clean) existingCleanIds.add(clean);
+      const canon = canonicalModelKey(m.id);
+      if (canon) existingCanonKeys.add(canon);
+    }
   }
 
   const endpoint = buildCustomModelsEndpoint(urlCheck.normalizedUrl);
@@ -5456,12 +5582,45 @@ async function syncCustomProviderModels(
       : [];
 
     const detected: CerraModel[] = [];
-    const seen = new Set<string>();
+    const seenClean = new Set<string>();
+    const seenCanon = new Set<string>();
+    let skippedTier = 0;
+    let skippedDuplicates = 0;
+
     for (const item of rawList) {
       if (!item || typeof item !== 'object') continue;
-      const model = autoDetectCustomModel(item as Record<string, unknown>, prov);
-      if (!model || seen.has(model.id)) continue;
-      seen.add(model.id);
+      const rec = item as Record<string, unknown>;
+      const rawId = typeof rec.id === 'string' ? rec.id.trim() : '';
+      if (!rawId) continue;
+
+      const isTaggedFree = hasFreeTag(rawId);
+      // Free provider imports ONLY :free tagged models; Paid provider skips :free tagged models
+      if (prov.tier === 'free' && !isTaggedFree) {
+        skippedTier += 1;
+        continue;
+      }
+      if (prov.tier === 'paid' && isTaggedFree) {
+        skippedTier += 1;
+        continue;
+      }
+
+      const cleanId = stripFreeSuffix(rawId).toLowerCase();
+      const canon = canonicalModelKey(cleanId);
+      if (
+        existingCleanIds.has(cleanId) ||
+        existingCanonKeys.has(canon) ||
+        seenClean.has(cleanId) ||
+        seenCanon.has(canon)
+      ) {
+        skippedDuplicates += 1;
+        continue;
+      }
+
+      const model = autoDetectCustomModel(rec, prov);
+      if (!model || isBlockedModel(model.id, model.name)) continue;
+
+      seenClean.add(cleanId);
+      seenCanon.add(canon);
       detected.push(model);
     }
 
@@ -5469,9 +5628,21 @@ async function syncCustomProviderModels(
     prov.importedModels = detected;
     prov.modelCount = detected.length;
     prov.lastSyncedAt = new Date().toISOString();
-    prov.lastError = detected.length === 0 ? 'Tidak ada model yang dikembalikan provider.' : null;
+    if (detected.length === 0) {
+      if (skippedDuplicates > 0 && prov.tier === 'free') {
+        prov.lastError = `Semua model :free (${skippedDuplicates}) sudah ada di katalog web.`;
+      } else if (skippedDuplicates > 0) {
+        prov.lastError = `Semua model yang cocok (${skippedDuplicates}) sudah ada di katalog web.`;
+      } else if (prov.tier === 'free' && skippedTier > 0) {
+        prov.lastError = `Tidak ditemukan model ber-tag :free dari provider ini (${skippedTier} model lain dilewati).`;
+      } else {
+        prov.lastError = 'Tidak ada model baru yang cocok dari provider.';
+      }
+    } else {
+      prov.lastError = null;
+    }
     cachedAt = 0;
-    return { ok: true, count: detected.length };
+    return { ok: true, count: detected.length, skippedDuplicates, skippedTier };
   } catch {
     prov.lastError = 'Gagal terhubung ke endpoint /models provider.';
     return { ok: false, error: prov.lastError };
@@ -5546,6 +5717,128 @@ app.delete('/api/admin/users/ban/:email', (req, res) => {
     return;
   }
   res.json({ ok: true });
+});
+
+// POST /api/admin/gift-tokens — Gift bonus tokens to a single user or all SQL users
+app.post('/api/admin/gift-tokens', async (req, res) => {
+  const session = requireAdminSession(req, res);
+  if (!session) return;
+  if (!assertSameOriginAdminRequest(req, res)) return;
+
+  const mode = req.body?.mode === 'all' ? 'all' : req.body?.mode === 'single' ? 'single' : null;
+  if (!mode) {
+    res.status(400).json({ ok: false, error: 'Mode pengiriman harus single atau all.' });
+    return;
+  }
+
+  const rawAmount = Number(req.body?.amount);
+  const amount = Math.floor(rawAmount);
+  if (!Number.isFinite(rawAmount) || amount < 1 || amount > 1_000_000_000) {
+    res.status(400).json({ ok: false, error: 'Jumlah token harus antara 1 hingga 1.000.000.000.' });
+    return;
+  }
+
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  if (mode === 'single' && !isStrictEmail(email)) {
+    res.status(400).json({ ok: false, error: 'Pilih email pengguna yang valid.' });
+    return;
+  }
+
+  const note =
+    typeof req.body?.note === 'string' && req.body.note.trim()
+      ? req.body.note.trim().slice(0, 120)
+      : null;
+
+  let recipients: Array<{ email: string; name: string; newBonusTokens: number }> = [];
+  const mirroredEmails = new Set<string>();
+
+  if (isSupabaseConfigured()) {
+    const dbRes = await giftSupabaseTokensToUsers({
+      mode,
+      email: mode === 'single' ? email : undefined,
+      amount,
+    });
+    if (dbRes.error && dbRes.recipients.length === 0) {
+      res.status(mode === 'single' ? 404 : 500).json({ ok: false, error: dbRes.error });
+      return;
+    }
+    for (const r of dbRes.recipients) {
+      const clean = r.email.trim().toLowerCase();
+      mirroredEmails.add(clean);
+      const prevLocal = walletsByEmailStore[clean] || createDefaultWalletState();
+      walletsByEmailStore[clean] = {
+        ...prevLocal,
+        bonusTokensRemaining: r.newBonusTokens,
+      };
+      recipients.push({ email: clean, name: r.name, newBonusTokens: r.newBonusTokens });
+    }
+  }
+
+  // Handle local-only users (or when Supabase is not configured)
+  if (!isSupabaseConfigured()) {
+    if (mode === 'single') {
+      const prevLocal = walletsByEmailStore[email] || createDefaultWalletState();
+      const nextBonus = Math.max(0, Math.round(prevLocal.bonusTokensRemaining || 0)) + amount;
+      walletsByEmailStore[email] = { ...prevLocal, bonusTokensRemaining: nextBonus };
+      recipients.push({ email, name: email.split('@')[0] || 'User', newBonusTokens: nextBonus });
+      mirroredEmails.add(email);
+    } else {
+      const targetEmails = new Set<string>();
+      for (const u of loadLocalUsers()) targetEmails.add(u.email.trim().toLowerCase());
+      for (const e of Object.keys(walletsByEmailStore)) targetEmails.add(e.trim().toLowerCase());
+      for (const targetEmail of targetEmails) {
+        if (!targetEmail) continue;
+        const prevLocal = walletsByEmailStore[targetEmail] || createDefaultWalletState();
+        const nextBonus = Math.max(0, Math.round(prevLocal.bonusTokensRemaining || 0)) + amount;
+        walletsByEmailStore[targetEmail] = { ...prevLocal, bonusTokensRemaining: nextBonus };
+        recipients.push({
+          email: targetEmail,
+          name: targetEmail.split('@')[0] || 'User',
+          newBonusTokens: nextBonus,
+        });
+        mirroredEmails.add(targetEmail);
+      }
+    }
+  }
+
+  if (mirroredEmails.size > 0) {
+    try {
+      saveWalletsByEmail(walletsByEmailStore);
+    } catch {
+      // Non-fatal if SQL already updated
+    }
+  }
+
+  if (recipients.length === 0) {
+    res.status(404).json({ ok: false, error: 'Tidak ada pengguna yang menerima gift token.' });
+    return;
+  }
+
+  const gift: StoredTokenGift = {
+    id: `gft_${crypto.randomBytes(6).toString('hex')}`,
+    mode,
+    targetLabel: mode === 'all' ? `Semua Pengguna (${recipients.length})` : recipients[0].email,
+    recipientCount: recipients.length,
+    amountPerUser: amount,
+    totalTokens: amount * recipients.length,
+    note,
+    sentBy: session.email,
+    createdAt: new Date().toISOString(),
+  };
+
+  tokenGiftsStore = [gift, ...tokenGiftsStore].slice(0, 100);
+  try {
+    saveTokenGifts(tokenGiftsStore);
+  } catch {
+    // Non-fatal log persistence error
+  }
+
+  res.json({
+    ok: true,
+    gift,
+    recipientCount: recipients.length,
+    totalGiftedTokens: gift.totalTokens,
+  });
 });
 
 // POST /api/admin/keys/:id/toggle — Admin enable/disable any API key
@@ -5631,7 +5924,12 @@ app.post('/api/admin/providers', async (req, res) => {
   const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
   const rawBaseUrl = typeof req.body?.baseUrl === 'string' ? req.body.baseUrl.trim() : '';
   const rawApiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
-  const rawTier = req.body?.tier === 'paid' ? 'paid' : 'free';
+  const rawTierInput = typeof req.body?.tier === 'string' ? req.body.tier.trim().toLowerCase() : '';
+  if (rawTierInput !== 'paid' && rawTierInput !== 'free') {
+    res.status(400).json({ ok: false, error: 'Jenis model wajib dipilih: "free" atau "paid".' });
+    return;
+  }
+  const rawTier: 'paid' | 'free' = rawTierInput;
 
   if (rawApiKey.length < 4 || rawApiKey.length > 512) {
     res.status(400).json({ ok: false, error: 'API Key provider wajib diisi.' });
@@ -5678,10 +5976,12 @@ app.post('/api/admin/providers', async (req, res) => {
   cachedAt = 0;
   await fetchAllFreeModels().catch(() => []);
 
-  res.status(syncRes.ok ? 201 : 201).json({
+  res.status(201).json({
     ok: true,
     syncOk: syncRes.ok,
     syncError: syncRes.ok ? null : syncRes.error,
+    skippedDuplicates: syncRes.ok ? syncRes.skippedDuplicates : 0,
+    skippedTier: syncRes.ok ? syncRes.skippedTier : 0,
     provider: toPublicCustomProvider(prov),
   });
 });
@@ -5700,17 +6000,31 @@ app.patch('/api/admin/providers/:id', async (req, res) => {
   }
 
   if (typeof req.body?.enabled === 'boolean') target.enabled = req.body.enabled;
-  if (req.body?.tier === 'paid' || req.body?.tier === 'free') {
-    target.tier = req.body.tier;
-    target.importedModels = (target.importedModels || []).map((m) => ({
-      ...m,
-      tier: target.tier,
-      inputPrice: target.tier === 'free' ? '0' : m.inputPrice || '0',
-      outputPrice: target.tier === 'free' ? '0' : m.outputPrice || '0',
-    }));
+  let tierChanged = false;
+  if (req.body?.tier !== undefined) {
+    const nextTier = typeof req.body.tier === 'string' ? req.body.tier.trim().toLowerCase() : '';
+    if (nextTier !== 'paid' && nextTier !== 'free') {
+      res.status(400).json({ ok: false, error: 'Jenis model hanya boleh "free" atau "paid".' });
+      return;
+    }
+    if (nextTier !== target.tier) {
+      target.tier = nextTier;
+      tierChanged = true;
+    }
   }
   if (typeof req.body?.name === 'string' && req.body.name.trim()) {
     target.name = req.body.name.trim().slice(0, 60);
+  }
+
+  let syncStats: { skippedDuplicates: number; skippedTier: number } | null = null;
+  if (tierChanged) {
+    const resync = await syncCustomProviderModels(target);
+    if (resync.ok) {
+      syncStats = {
+        skippedDuplicates: resync.skippedDuplicates,
+        skippedTier: resync.skippedTier,
+      };
+    }
   }
 
   try {
@@ -5721,7 +6035,12 @@ app.patch('/api/admin/providers/:id', async (req, res) => {
   }
   cachedAt = 0;
   await fetchAllFreeModels().catch(() => []);
-  res.json({ ok: true, provider: toPublicCustomProvider(target) });
+  res.json({
+    ok: true,
+    skippedDuplicates: syncStats?.skippedDuplicates ?? 0,
+    skippedTier: syncStats?.skippedTier ?? 0,
+    provider: toPublicCustomProvider(target),
+  });
 });
 
 // POST /api/admin/providers/:id/sync — Re-fetch & auto-detect models
@@ -5749,6 +6068,8 @@ app.post('/api/admin/providers/:id/sync', async (req, res) => {
   res.json({
     ok: syncRes.ok,
     error: syncRes.ok ? undefined : syncRes.error,
+    skippedDuplicates: syncRes.ok ? syncRes.skippedDuplicates : 0,
+    skippedTier: syncRes.ok ? syncRes.skippedTier : 0,
     provider: toPublicCustomProvider(target),
   });
 });
@@ -5833,9 +6154,14 @@ app.get('/api/admin/overview', async (req, res) => {
     createdAt: string;
   }> = [];
 
+  let dataSource: 'supabase' | 'local' | 'hybrid' = 'local';
+  let dbError: string | null = null;
+  const seenEmailsFromSql = new Set<string>();
+
   if (isSupabaseConfigured()) {
     try {
       const db = await getSupabaseAdminOverviewData();
+      dbError = db.dbError;
       const walletByUserId = new Map<string, SupabaseWalletRow>();
       for (const w of db.wallets) walletByUserId.set(w.user_id, w);
 
@@ -5867,26 +6193,58 @@ app.get('/api/admin/overview', async (req, res) => {
       }
 
       for (const u of db.users) {
+        const cleanEmail = (u.email || '').trim().toLowerCase();
+        if (cleanEmail) seenEmailsFromSql.add(cleanEmail);
         const w = walletByUserId.get(u.id);
         const depStat = depStatsByUserId.get(u.id) || { count: 0, total: 0 };
         usersList.push({
           id: u.id,
-          name: u.name,
-          email: u.email,
+          name: u.name || cleanEmail.split('@')[0] || 'User',
+          email: cleanEmail || u.email,
           avatarUrl: u.avatar_url || null,
           balanceIdr: Number(w?.balance_idr) || 0,
-          freeTokensRemaining: Number(w?.free_tokens_remaining) ?? UNVERIFIED_FREE_TOKENS_LIMIT,
-          freeTokensLimit: Number(w?.free_tokens_limit) || UNVERIFIED_FREE_TOKENS_LIMIT,
-          bonusTokensRemaining: Number(w?.bonus_tokens_remaining) || 0,
-          telegramVerified: Boolean(w?.telegram_verified),
+          freeTokensRemaining: w
+            ? Math.max(0, Number(w.free_tokens_remaining) || 0)
+            : UNVERIFIED_FREE_TOKENS_LIMIT,
+          freeTokensLimit: w
+            ? Math.max(UNVERIFIED_FREE_TOKENS_LIMIT, Number(w.free_tokens_limit) || UNVERIFIED_FREE_TOKENS_LIMIT)
+            : UNVERIFIED_FREE_TOKENS_LIMIT,
+          bonusTokensRemaining: Math.max(0, Number(w?.bonus_tokens_remaining) || 0),
+          telegramVerified: Boolean(w?.telegram_verified || w?.telegram_status === 'verified'),
           telegramStatus: (w?.telegram_status as 'unverified' | 'pending' | 'verified') || 'unverified',
           telegramUsername: w?.telegram_username || null,
-          totalRequests: Number(w?.total_requests) || 0,
-          totalOutputTokens: Number(w?.total_output_tokens) || 0,
-          totalSpendIdr: Number(w?.total_spend_idr) || 0,
+          totalRequests: Math.max(0, Number(w?.total_requests) || 0),
+          totalOutputTokens: Math.max(0, Number(w?.total_output_tokens) || 0),
+          totalSpendIdr: Math.max(0, Number(w?.total_spend_idr) || 0),
           depositsCount: depStat.count,
           totalDepositedIdr: depStat.total,
           createdAt: u.created_at,
+        });
+      }
+
+      // Include any orphan wallet rows not matched to public.users
+      const seenUserIds = new Set(db.users.map((u) => u.id));
+      for (const w of db.wallets) {
+        if (seenUserIds.has(w.user_id)) continue;
+        const depStat = depStatsByUserId.get(w.user_id) || { count: 0, total: 0 };
+        usersList.push({
+          id: w.user_id,
+          name: w.telegram_username ? `@${w.telegram_username}` : `User ${w.user_id.slice(0, 6)}`,
+          email: '-',
+          avatarUrl: null,
+          balanceIdr: Number(w.balance_idr) || 0,
+          freeTokensRemaining: Math.max(0, Number(w.free_tokens_remaining) || 0),
+          freeTokensLimit: Math.max(UNVERIFIED_FREE_TOKENS_LIMIT, Number(w.free_tokens_limit) || UNVERIFIED_FREE_TOKENS_LIMIT),
+          bonusTokensRemaining: Math.max(0, Number(w.bonus_tokens_remaining) || 0),
+          telegramVerified: Boolean(w.telegram_verified || w.telegram_status === 'verified'),
+          telegramStatus: (w.telegram_status as 'unverified' | 'pending' | 'verified') || 'unverified',
+          telegramUsername: w.telegram_username || null,
+          totalRequests: Math.max(0, Number(w.total_requests) || 0),
+          totalOutputTokens: Math.max(0, Number(w.total_output_tokens) || 0),
+          totalSpendIdr: Math.max(0, Number(w.total_spend_idr) || 0),
+          depositsCount: depStat.count,
+          totalDepositedIdr: depStat.total,
+          createdAt: w.updated_at || new Date().toISOString(),
         });
       }
 
@@ -5902,91 +6260,99 @@ app.get('/api/admin/overview', async (req, res) => {
           createdAt: log.created_at,
         });
       }
-    } catch {
-      // Fall back cleanly if DB query fails
+      dataSource = usersList.length > 0 ? 'supabase' : 'local';
+    } catch (err) {
+      dbError = err instanceof Error ? err.message : 'Gagal membaca pengguna dari SQL.';
     }
   }
 
-  // Merge or fallback to local server files when Supabase is not configured or local dev accounts exist
-  if (usersList.length === 0) {
-    const localUsers = loadLocalUsers();
-    const seenEmails = new Set<string>();
-    for (const u of localUsers) {
-      const email = u.email.trim().toLowerCase();
-      seenEmails.add(email);
-      const rawWallet = walletsByEmailStore[email];
-      const w = rawWallet ? normalizeWalletState(rawWallet).wallet : createDefaultWalletState();
-      const completedDeps = w.deposits.filter((d) => d.status === 'completed');
-      for (const d of w.deposits) {
-        depositsList.push({
-          id: d.id,
-          reference: d.reference,
-          userEmail: email,
-          method: d.method,
-          amount: d.amount,
-          promoCode: null,
-          status: d.status,
-          date: d.date,
-        });
-      }
-      usersList.push({
-        id: u.id,
-        name: u.name,
-        email,
-        avatarUrl: null,
-        balanceIdr: w.balanceIdr,
-        freeTokensRemaining: w.freeTokensRemaining,
-        freeTokensLimit: w.freeTokensLimit,
-        bonusTokensRemaining: w.bonusTokensRemaining,
-        telegramVerified: w.telegramVerified,
-        telegramStatus: w.telegramStatus,
-        telegramUsername: w.telegramUsername,
-        totalRequests: w.totalRequests,
-        totalOutputTokens: w.totalOutputTokens,
-        totalSpendIdr: w.totalSpendIdr,
-        depositsCount: completedDeps.length,
-        totalDepositedIdr: completedDeps.reduce((s, d) => s + d.amount, 0),
-        createdAt: u.createdAt,
+  // Merge any local dev accounts missing from SQL (or full fallback when Supabase isn't configured)
+  const localUsers = loadLocalUsers();
+  const seenEmails = new Set<string>(seenEmailsFromSql);
+  let mergedLocalCount = 0;
+  for (const u of localUsers) {
+    const email = u.email.trim().toLowerCase();
+    if (!email || seenEmails.has(email)) continue;
+    seenEmails.add(email);
+    mergedLocalCount += 1;
+    const rawWallet = walletsByEmailStore[email];
+    const w = rawWallet ? normalizeWalletState(rawWallet).wallet : createDefaultWalletState();
+    const completedDeps = w.deposits.filter((d) => d.status === 'completed');
+    for (const d of w.deposits) {
+      depositsList.push({
+        id: d.id,
+        reference: d.reference,
+        userEmail: email,
+        method: d.method,
+        amount: d.amount,
+        promoCode: null,
+        status: d.status,
+        date: d.date,
       });
     }
+    usersList.push({
+      id: u.id,
+      name: u.name,
+      email,
+      avatarUrl: null,
+      balanceIdr: w.balanceIdr,
+      freeTokensRemaining: w.freeTokensRemaining,
+      freeTokensLimit: w.freeTokensLimit,
+      bonusTokensRemaining: w.bonusTokensRemaining,
+      telegramVerified: w.telegramVerified,
+      telegramStatus: w.telegramStatus,
+      telegramUsername: w.telegramUsername,
+      totalRequests: w.totalRequests,
+      totalOutputTokens: w.totalOutputTokens,
+      totalSpendIdr: w.totalSpendIdr,
+      depositsCount: completedDeps.length,
+      totalDepositedIdr: completedDeps.reduce((s, d) => s + d.amount, 0),
+      createdAt: u.createdAt,
+    });
+  }
 
-    for (const [email, rawWallet] of Object.entries(walletsByEmailStore)) {
-      const clean = email.trim().toLowerCase();
-      if (seenEmails.has(clean)) continue;
-      const w = normalizeWalletState(rawWallet).wallet;
-      const completedDeps = w.deposits.filter((d) => d.status === 'completed');
-      for (const d of w.deposits) {
-        depositsList.push({
-          id: d.id,
-          reference: d.reference,
-          userEmail: clean,
-          method: d.method,
-          amount: d.amount,
-          promoCode: null,
-          status: d.status,
-          date: d.date,
-        });
-      }
-      usersList.push({
-        id: `wallet_${clean}`,
-        name: clean.split('@')[0] || 'User',
-        email: clean,
-        avatarUrl: null,
-        balanceIdr: w.balanceIdr,
-        freeTokensRemaining: w.freeTokensRemaining,
-        freeTokensLimit: w.freeTokensLimit,
-        bonusTokensRemaining: w.bonusTokensRemaining,
-        telegramVerified: w.telegramVerified,
-        telegramStatus: w.telegramStatus,
-        telegramUsername: w.telegramUsername,
-        totalRequests: w.totalRequests,
-        totalOutputTokens: w.totalOutputTokens,
-        totalSpendIdr: w.totalSpendIdr,
-        depositsCount: completedDeps.length,
-        totalDepositedIdr: completedDeps.reduce((s, d) => s + d.amount, 0),
-        createdAt: w.freeTokensResetAt || new Date().toISOString(),
+  for (const [email, rawWallet] of Object.entries(walletsByEmailStore)) {
+    const clean = email.trim().toLowerCase();
+    if (!clean || seenEmails.has(clean)) continue;
+    seenEmails.add(clean);
+    mergedLocalCount += 1;
+    const w = normalizeWalletState(rawWallet).wallet;
+    const completedDeps = w.deposits.filter((d) => d.status === 'completed');
+    for (const d of w.deposits) {
+      depositsList.push({
+        id: d.id,
+        reference: d.reference,
+        userEmail: clean,
+        method: d.method,
+        amount: d.amount,
+        promoCode: null,
+        status: d.status,
+        date: d.date,
       });
     }
+    usersList.push({
+      id: `wallet_${clean}`,
+      name: clean.split('@')[0] || 'User',
+      email: clean,
+      avatarUrl: null,
+      balanceIdr: w.balanceIdr,
+      freeTokensRemaining: w.freeTokensRemaining,
+      freeTokensLimit: w.freeTokensLimit,
+      bonusTokensRemaining: w.bonusTokensRemaining,
+      telegramVerified: w.telegramVerified,
+      telegramStatus: w.telegramStatus,
+      telegramUsername: w.telegramUsername,
+      totalRequests: w.totalRequests,
+      totalOutputTokens: w.totalOutputTokens,
+      totalSpendIdr: w.totalSpendIdr,
+      depositsCount: completedDeps.length,
+      totalDepositedIdr: completedDeps.reduce((s, d) => s + d.amount, 0),
+      createdAt: w.freeTokensResetAt || new Date().toISOString(),
+    });
+  }
+
+  if (seenEmailsFromSql.size > 0 && mergedLocalCount > 0) {
+    dataSource = 'hybrid';
   }
 
   if (usageList.length === 0 && usageEventsCache.length > 0) {
@@ -6083,7 +6449,7 @@ app.get('/api/admin/overview', async (req, res) => {
   const totalBonusRemaining = usersList.reduce((sum, u) => sum + u.bonusTokensRemaining, 0);
   const activeApiKeysCount = apiKeysStore.filter((k) => !k.revoked && !isKeyExpired(k)).length;
   const activePromoCount = promos.filter((p) => p.status === 'active').length;
-  const enrichedUsers = usersList.slice(0, 300).map((u) => {
+  const enrichedUsers = usersList.map((u) => {
     const ban = getActiveUserBan(u.email);
     return {
       ...u,
@@ -6100,6 +6466,8 @@ app.get('/api/admin/overview', async (req, res) => {
   res.json({
     ok: true,
     timestamp: new Date().toISOString(),
+    dataSource,
+    dbError,
     kpis: {
       totalUsers: usersList.length,
       telegramVerifiedCount,
@@ -6116,6 +6484,7 @@ app.get('/api/admin/overview', async (req, res) => {
     users: enrichedUsers,
     apiKeys: adminApiKeys,
     providers: customProvidersStore.map(toPublicCustomProvider),
+    recentGifts: tokenGiftsStore.slice(0, 30),
     recentDeposits: depositsList.slice(0, 40),
     recentUsage: usageList.slice(0, 30),
     topModels: Array.from(topModelsMap.values())
@@ -7350,7 +7719,7 @@ app.post('/api/chat', async (req, res) => {
   }
 
   const cachedMatch = resolveCatalogModel(selectedModel, cachedModels);
-  const upstreamModel = cachedMatch?.id || selectedModel;
+  const upstreamModel = cachedMatch?.upstreamId || cachedMatch?.id || selectedModel;
   if (cachedModels.length > 0 && !cachedMatch) {
     res.status(404).json({
       code: 404,
@@ -8288,7 +8657,7 @@ app.post('/api/v1/chat/completions', async (req, res) => {
   }
 
   const cachedMatch = resolveCatalogModel(model, cachedModels);
-  const upstreamModel = cachedMatch?.id || model;
+  const upstreamModel = cachedMatch?.upstreamId || cachedMatch?.id || model;
   const publicModelId = stripFreeSuffix(upstreamModel);
   if (cachedModels.length > 0 && !cachedMatch) {
     res.status(404).json({

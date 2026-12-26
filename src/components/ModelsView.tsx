@@ -68,13 +68,8 @@ interface ModelsViewProps {
 
 const MODELS_PER_PAGE = 20;
 
-const PAID_FAMILY_RE =
-  /(deepseek|gpt|openai|anthropic|claude|amazon|ergo|kimi|moonshot|minimax|gemini|glm|z-ai|zhipu|mimo|xiaomi)/i;
-
 function isPaidCatalogModel(model: CerraModel): boolean {
-  if (model.tier === 'paid' || model.source === 'yuianai') return true;
-  if (Number(model.inputPrice ?? 0) > 0 || Number(model.outputPrice ?? 0) > 0) return true;
-  return PAID_FAMILY_RE.test(`${model.id} ${model.name} ${model.provider} ${model.group ?? ''}`);
+  return model.tier === 'paid';
 }
 
 interface ModelDailyUsagePoint {
@@ -615,10 +610,18 @@ export function ModelsView({
                             </div>
                           </div>
 
-                          {isMaintenance && (
+                          {isMaintenance ? (
                             <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-400/25 px-2.5 py-0.5 text-[10px] font-semibold text-amber-100 ring-1 ring-amber-300/35">
                               <Wrench className="h-2.5 w-2.5" />
                               <span>Maintenance</span>
+                            </span>
+                          ) : isPaidCatalogModel(model) ? (
+                            <span className="inline-flex shrink-0 items-center rounded-full bg-amber-400/20 px-2.5 py-0.5 text-[10px] font-bold tracking-wide text-amber-200 uppercase ring-1 ring-amber-300/35">
+                              Paid
+                            </span>
+                          ) : (
+                            <span className="inline-flex shrink-0 items-center rounded-full bg-emerald-400/20 px-2.5 py-0.5 text-[10px] font-bold tracking-wide text-emerald-200 uppercase ring-1 ring-emerald-300/35">
+                              Free
                             </span>
                           )}
                         </div>
@@ -875,11 +878,15 @@ export function ModelsView({
                         <Wrench className="h-3.5 w-3.5 text-amber-700" />
                         <span>Maintenance</span>
                       </span>
-                    ) : !isPaidCatalogModel(selectedModel) ? (
-                      <span className="inline-flex items-center rounded-full bg-[#E6F0EC] px-3 py-1 text-xs font-semibold text-[#064734]">
-                        {language === 'en' ? 'Free Model' : 'Model Gratis'}
+                    ) : isPaidCatalogModel(selectedModel) ? (
+                      <span className="inline-flex items-center rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold text-amber-800">
+                        Paid
                       </span>
-                    ) : null}
+                    ) : (
+                      <span className="inline-flex items-center rounded-full bg-[#E6F0EC] px-3 py-1 text-xs font-semibold text-[#064734]">
+                        Free
+                      </span>
+                    )}
 
                     <button
                       type="button"
@@ -989,7 +996,7 @@ export function ModelsView({
                       {formatPerMillionIdr(selectedModel.inputPrice, usdToIdr)}
                     </p>
                     <p className="mt-0.5 text-[11px] text-[#52605A]">
-                      {Number(selectedModel.inputPrice ?? 0) > 0 || isPaidCatalogModel(selectedModel)
+                      {isPaidCatalogModel(selectedModel)
                         ? language === 'en'
                           ? 'Input cost per 1M tokens'
                           : 'Biaya input per 1M token'
@@ -1010,7 +1017,7 @@ export function ModelsView({
                       {formatPerMillionIdr(selectedModel.outputPrice, usdToIdr)}
                     </p>
                     <p className="mt-0.5 text-[11px] text-[#52605A]">
-                      {Number(selectedModel.outputPrice ?? 0) > 0 || isPaidCatalogModel(selectedModel)
+                      {isPaidCatalogModel(selectedModel)
                         ? language === 'en'
                           ? 'Output cost per 1M tokens'
                           : 'Biaya output per 1M token'

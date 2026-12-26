@@ -763,30 +763,196 @@ export interface SupabaseAdminUsageLogRow {
   created_at: string;
 }
 
+async function fetchAllSupabaseRows<T>(
+  client: SupabaseClient,
+  table: string,
+  selectCols: string,
+  orderCol?: string,
+  ascending = false
+): Promise<{ rows: T[]; error: string | null }> {
+  const PAGE_SIZE = 1000;
+  const allRows: T[] = [];
+  let from = 0;
+
+  while (from < 50_000) {
+    let query = client.from(table).select(selectCols).range(from, from + PAGE_SIZE - 1);
+    if (orderCol) {
+      query = query.order(orderCol, { ascending });
+    }
+    const { data, error } = await query;
+    if (error) {
+      return { rows: allRows, error: error.message || `Gagal membaca tabel ${table}.` };
+    }
+    const batch = Array.isArray(data) ? (data as T[]) : [];
+    allRows.push(...batch);
+    if (batch.length < PAGE_SIZE) break;
+    from += PAGE_SIZE;
+  }
+
+  return { rows: allRows, error: null };
+}
+
 export async function getSupabaseAdminOverviewData(): Promise<{
   users: SupabaseUserRow[];
   wallets: SupabaseWalletRow[];
   deposits: SupabaseDepositRow[];
   usageLogs: SupabaseAdminUsageLogRow[];
+  dbError: string | null;
 }> {
   const client = getSupabaseAdmin();
   if (!client) {
-    return { users: [], wallets: [], deposits: [], usageLogs: [] };
+    return { users: [], wallets: [], deposits: [], usageLogs: [], dbError: null };
   }
 
   const [usersRes, walletsRes, depositsRes, logsRes] = await Promise.all([
-    client.from('users').select('id, clerk_user_id, name, email, avatar_url, terms_accepted_at, created_at, updated_at').order('created_at', { ascending: false }).limit(500),
-    client.from('wallets').select('*').limit(500),
-    client.from('deposits').select('*').order('created_at', { ascending: false }).limit(300),
-    client.from('usage_logs').select('*').order('created_at', { ascending: false }).limit(500),
+    fetchAllSupabaseRows<SupabaseUserRow>(
+      client,
+      'users',
+      'id, clerk_user_id, name, email, avatar_url, terms_accepted_at, created_at, updated_at',
+      'created_at',
+      false
+    ),
+    fetchAllSupabaseRows<SupabaseWalletRow>(client, 'wallets', '*'),
+    client.from('deposits').select('*').order('created_at', { ascending: false }).limit(500),
+    client.from('usage_logs').select('*').order('created_at', { ascending: false }).limit(1000),
   ]);
 
+  const errors = [usersRes.error, walletsRes.error].filter(Boolean);
+
   return {
-    users: Array.isArray(usersRes.data) ? (usersRes.data as SupabaseUserRow[]) : [],
-    wallets: Array.isArray(walletsRes.data) ? (walletsRes.data as SupabaseWalletRow[]) : [],
+    users: usersRes.rows,
+    wallets: walletsRes.rows,
     deposits: Array.isArray(depositsRes.data) ? (depositsRes.data as SupabaseDepositRow[]) : [],
     usageLogs: Array.isArray(logsRes.data) ? (logsRes.data as SupabaseAdminUsageLogRow[]) : [],
+    dbError: errors.length > 0 ? errors.join(' | ') : null,
   };
+}
+
+export async function giftSupabaseTokensToUsers(input: {
+  mode: 'single' | 'all';
+  email?: string;
+  amount: number;
+}): Promise<{
+  recipients: Array<{ userId: string; email: string; name: string; newBonusTokens: number }>;
+  error?: string;
+}> {
+  const client = getSupabaseAdmin();
+  if (!client) {
+    return { recipients: [], error: 'Supabase belum dikonfigurasi.' };
+  }
+
+  const safeAmount = Math.floor(Number(input.amount));
+  if (!Number.isFinite(safeAmount) || safeAmount < 1) {
+    return { recipients: [], error: 'Jumlah token tidak valid.' };
+  }
+
+  const nowIso = new Date().toISOString();
+  const defaultResetIso = new Date(Date.now() + FREE_TOKEN_RESET_INTERVAL_MS).toISOString();
+
+  if (input.mode === 'single') {
+    const cleanEmail = (input.email || '').trim().toLowerCase();
+    if (!isStrictEmail(cleanEmail)) {
+      return { recipients: [], error: 'Email penerima tidak valid.' };
+    }
+    const bundle = await getOrCreateSupabaseWalletByEmail(cleanEmail);
+    if (!bundle) {
+      return { recipients: [], error: 'Pengguna tidak ditemukan di database SQL.' };
+    }
+    const nextBonus = Math.max(0, Math.round(Number(bundle.wallet.bonus_tokens_remaining) || 0)) + safeAmount;
+    const { data: updated, error: updErr } = await client
+      .from('wallets')
+      .update({
+        bonus_tokens_remaining: nextBonus,
+        updated_at: nowIso,
+      })
+      .eq('user_id', bundle.user.id)
+      .select('bonus_tokens_remaining')
+      .single();
+
+    if (updErr || !updated) {
+      return { recipients: [], error: 'Gagal memperbarui saldo token di SQL.' };
+    }
+
+    return {
+      recipients: [
+        {
+          userId: bundle.user.id,
+          email: bundle.user.email,
+          name: bundle.user.name,
+          newBonusTokens: Math.round(Number(updated.bonus_tokens_remaining) || nextBonus),
+        },
+      ],
+    };
+  }
+
+  // mode === 'all'
+  const [usersRes, walletsRes] = await Promise.all([
+    fetchAllSupabaseRows<SupabaseUserRow>(client, 'users', 'id, name, email', 'created_at', false),
+    fetchAllSupabaseRows<SupabaseWalletRow>(client, 'wallets', 'user_id, bonus_tokens_remaining'),
+  ]);
+
+  if (usersRes.error) {
+    return { recipients: [], error: `Gagal membaca daftar pengguna SQL: ${usersRes.error}` };
+  }
+
+  const walletByUserId = new Map<string, number>();
+  for (const w of walletsRes.rows) {
+    walletByUserId.set(w.user_id, Math.max(0, Math.round(Number(w.bonus_tokens_remaining) || 0)));
+  }
+
+  const recipients: Array<{ userId: string; email: string; name: string; newBonusTokens: number }> = [];
+  const BATCH = 20;
+
+  for (let i = 0; i < usersRes.rows.length; i += BATCH) {
+    const chunk = usersRes.rows.slice(i, i + BATCH);
+    const settled = await Promise.allSettled(
+      chunk.map(async (u) => {
+        const hasWallet = walletByUserId.has(u.id);
+        const currentBonus = walletByUserId.get(u.id) ?? 0;
+        const nextBonus = currentBonus + safeAmount;
+
+        if (hasWallet) {
+          const { error } = await client
+            .from('wallets')
+            .update({
+              bonus_tokens_remaining: nextBonus,
+              updated_at: nowIso,
+            })
+            .eq('user_id', u.id);
+          if (error) return null;
+        } else {
+          const { error } = await client
+            .from('wallets')
+            .upsert(
+              {
+                user_id: u.id,
+                free_tokens_limit: UNVERIFIED_FREE_TOKENS_LIMIT,
+                free_tokens_remaining: UNVERIFIED_FREE_TOKENS_LIMIT,
+                free_tokens_reset_at: defaultResetIso,
+                bonus_tokens_remaining: nextBonus,
+                updated_at: nowIso,
+              },
+              { onConflict: 'user_id' }
+            );
+          if (error) return null;
+        }
+
+        return {
+          userId: u.id,
+          email: u.email,
+          name: u.name,
+          newBonusTokens: nextBonus,
+        };
+      })
+    );
+    for (const r of settled) {
+      if (r.status === 'fulfilled' && r.value) {
+        recipients.push(r.value);
+      }
+    }
+  }
+
+  return { recipients };
 }
 
 export async function getSupabasePublicLiveStats(): Promise<{
