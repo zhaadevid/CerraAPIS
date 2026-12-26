@@ -23,6 +23,7 @@ import {
   Search,
   Send,
   Server,
+  ShieldAlert,
   ShieldCheck,
   Tag,
   Trash2,
@@ -190,6 +191,45 @@ interface AdminGiftRow {
   createdAt: string;
 }
 
+interface AdminTrafficSource {
+  ip: string;
+  email: string | null;
+  req1m: number;
+  req5m: number;
+  blocked1m: number;
+  errors1m: number;
+  uniquePaths: number;
+  lastPath: string;
+  lastSeenAt: string;
+  status: 'normal' | 'suspect' | 'attack';
+  ipBlocked: boolean;
+}
+
+interface AdminTrafficBlockedIp {
+  ip: string;
+  reason: string;
+  blockedAt: string;
+  expiresAt: string | null;
+  blockedBy: string;
+}
+
+interface AdminTrafficMonitor {
+  threatLevel: 'normal' | 'elevated' | 'critical';
+  rpsNow: number;
+  peakRps: number;
+  rpm1m: number;
+  total5m: number;
+  uniqueIps1m: number;
+  uniqueUsers1m: number;
+  blocked1m: number;
+  errors1m: number;
+  alerts: string[];
+  timeline: Array<{ label: string; requests: number; blocked: number; errors: number }>;
+  topSources: AdminTrafficSource[];
+  topEndpoints: Array<{ path: string; count: number; blocked: number; errors: number }>;
+  blockedIps: AdminTrafficBlockedIp[];
+}
+
 interface AdminOverviewResponse {
   ok: boolean;
   timestamp: string;
@@ -211,6 +251,7 @@ interface AdminOverviewResponse {
     costIdr: number;
   }>;
   promos: AdminPromoRow[];
+  trafficMonitor?: AdminTrafficMonitor;
   systemHealth: {
     uptimeSeconds: number;
     memoryRssMb: number;
@@ -353,7 +394,7 @@ function ClerkAdminAuthGate({
     syncedIdRef.current = `${user.id}:${primaryEmail}`;
 
     if (primaryEmail !== ADMIN_ALLOWED_EMAIL) {
-      setError(`Akun ${primaryEmail} ditolak. Hanya ${ADMIN_ALLOWED_EMAIL} yang dapat masuk.`);
+      setError('Akun Google ini tidak memiliki akses Admin.');
       return;
     }
 
@@ -532,7 +573,7 @@ function AdminLoginShell({
 
         <div className="mt-6 flex items-center gap-2 border-t border-[#ECEEF3] pt-4 text-[11px] text-[#52605A]">
           <ShieldCheck className="h-3.5 w-3.5 text-[#064734]" />
-          <span>Akses terbatas: {ADMIN_ALLOWED_EMAIL}</span>
+          <span>Akses terbatas khusus akun Google admin terotorisasi</span>
         </div>
       </div>
     </div>
@@ -573,6 +614,7 @@ export function AdminDashboardView() {
 
   // API keys busy state
   const [keyBusyId, setKeyBusyId] = useState<string | null>(null);
+  const [ipBusy, setIpBusy] = useState<string | null>(null);
 
   // Gift Token state
   const [giftMode, setGiftMode] = useState<'single' | 'all'>('single');
@@ -783,6 +825,54 @@ export function AdminDashboardView() {
       showToast('err', 'Gagal terhubung ke server.');
     } finally {
       setBanBusy(false);
+    }
+  }
+
+  async function handleBlockIp(ip: string) {
+    setIpBusy(ip);
+    try {
+      const res = await fetch('/api/admin/traffic/block-ip', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ip,
+          durationMinutes: 60,
+          reason: 'Lonjakan trafik / indikasi DDoS.',
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!res.ok || !json.ok) {
+        showToast('err', json.error || 'Gagal memblokir IP.');
+        return;
+      }
+      showToast('ok', `IP ${ip} diblokir sementara (60 menit).`);
+      void fetchOverview(true);
+    } catch {
+      showToast('err', 'Gagal terhubung ke server.');
+    } finally {
+      setIpBusy(null);
+    }
+  }
+
+  async function handleUnblockIp(ip: string) {
+    setIpBusy(ip);
+    try {
+      const res = await fetch(`/api/admin/traffic/block-ip/${encodeURIComponent(ip)}`, {
+        method: 'DELETE',
+        credentials: 'include',
+      });
+      const json = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!res.ok || !json.ok) {
+        showToast('err', json.error || 'Gagal membuka blokir IP.');
+        return;
+      }
+      showToast('ok', `Blokir IP ${ip} dibuka.`);
+      void fetchOverview(true);
+    } catch {
+      showToast('err', 'Gagal terhubung ke server.');
+    } finally {
+      setIpBusy(null);
     }
   }
 
@@ -1169,6 +1259,7 @@ export function AdminDashboardView() {
 
   const kpis = overview?.kpis;
   const health = overview?.systemHealth;
+  const traffic = overview?.trafficMonitor;
   const apiKeys = overview?.apiKeys || [];
   const providers = overview?.providers || [];
 
@@ -1407,6 +1498,363 @@ export function AdminDashboardView() {
                   </p>
                 </div>
               </div>
+
+              {/* Live Traffic & DDoS Monitor */}
+              <section
+                className={`rounded-3xl border bg-white p-5 transition-colors ${
+                  traffic?.threatLevel === 'critical'
+                    ? 'border-red-300 shadow-[0_0_0_3px_rgba(239,68,68,0.08)]'
+                    : traffic?.threatLevel === 'elevated'
+                    ? 'border-amber-300'
+                    : 'border-[#E2E4EC]'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <span
+                      className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl ${
+                        traffic?.threatLevel === 'critical'
+                          ? 'bg-red-50 text-red-600'
+                          : traffic?.threatLevel === 'elevated'
+                          ? 'bg-amber-50 text-amber-700'
+                          : 'bg-[#E6F0EC] text-[#064734]'
+                      }`}
+                    >
+                      <ShieldAlert className="h-4 w-4" />
+                    </span>
+                    <div>
+                      <h2 className="text-sm font-semibold text-[#0D1F18]">
+                        Monitor Trafik &amp; DDoS
+                      </h2>
+                      <p className="text-[11px] text-[#52605A]">
+                        Pantau lonjakan request dan aktivitas IP mencurigakan (60 dtk terakhir).
+                      </p>
+                    </div>
+                  </div>
+
+                  <span
+                    className={`rounded-full px-3 py-1 text-[11px] font-semibold ${
+                      traffic?.threatLevel === 'critical'
+                        ? 'bg-red-100 text-red-700'
+                        : traffic?.threatLevel === 'elevated'
+                        ? 'bg-amber-100 text-amber-800'
+                        : 'bg-emerald-50 text-emerald-700'
+                    }`}
+                  >
+                    {traffic?.threatLevel === 'critical'
+                      ? 'Bahaya DDoS'
+                      : traffic?.threatLevel === 'elevated'
+                      ? 'Waspada Lonjakan'
+                      : 'Trafik Aman'}
+                  </span>
+                </div>
+
+                {traffic && traffic.alerts.length > 0 && (
+                  <div
+                    className={`mt-4 space-y-1 rounded-2xl border px-4 py-3 text-xs ${
+                      traffic.threatLevel === 'critical'
+                        ? 'border-red-200 bg-red-50 text-red-800'
+                        : 'border-amber-200 bg-amber-50 text-amber-900'
+                    }`}
+                  >
+                    {traffic.alerts.map((msg, idx) => (
+                      <div key={idx} className="flex items-center gap-2 font-medium">
+                        <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                        <span>{msg}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
+                  <div className="rounded-2xl bg-[#F7F7FF] p-3.5">
+                    <p className="text-[11px] font-medium text-[#52605A]">Req / Detik (RPS)</p>
+                    <p className="mt-1 font-mono text-xl font-bold tabular-nums text-[#0D1F18]">
+                      {traffic?.rpsNow ?? 0}
+                    </p>
+                    <p className="mt-0.5 font-mono text-[10px] text-[#52605A]">
+                      Peak {traffic?.peakRps ?? 0}/dtk
+                    </p>
+                  </div>
+
+                  <div className="rounded-2xl bg-[#F7F7FF] p-3.5">
+                    <p className="text-[11px] font-medium text-[#52605A]">Req / Menit</p>
+                    <p className="mt-1 font-mono text-xl font-bold tabular-nums text-[#0D1F18]">
+                      {traffic?.rpm1m ?? 0}
+                    </p>
+                    <p className="mt-0.5 font-mono text-[10px] text-[#52605A]">
+                      {traffic?.total5m ?? 0} dlm 5 mnt
+                    </p>
+                  </div>
+
+                  <div className="rounded-2xl bg-[#F7F7FF] p-3.5">
+                    <p className="text-[11px] font-medium text-[#52605A]">IP &amp; User Aktif</p>
+                    <p className="mt-1 font-mono text-xl font-bold tabular-nums text-[#0D1F18]">
+                      {traffic?.uniqueIps1m ?? 0}
+                    </p>
+                    <p className="mt-0.5 font-mono text-[10px] text-[#52605A]">
+                      {traffic?.uniqueUsers1m ?? 0} akun login
+                    </p>
+                  </div>
+
+                  <div className="rounded-2xl bg-[#F7F7FF] p-3.5">
+                    <p className="text-[11px] font-medium text-[#52605A]">Ditolak (403/429)</p>
+                    <p
+                      className={`mt-1 font-mono text-xl font-bold tabular-nums ${
+                        (traffic?.blocked1m ?? 0) > 0 ? 'text-red-600' : 'text-[#0D1F18]'
+                      }`}
+                    >
+                      {traffic?.blocked1m ?? 0}
+                    </p>
+                    <p className="mt-0.5 font-mono text-[10px] text-[#52605A]">
+                      {traffic?.errors1m ?? 0} error 4xx/5xx
+                    </p>
+                  </div>
+                </div>
+
+                {/* Live 60s Burst Chart */}
+                <div className="mt-4">
+                  <div className="mb-2 flex items-center justify-between">
+                    <p className="text-xs font-semibold text-[#0D1F18]">
+                      Grafik Lonjakan (60 Detik Terakhir)
+                    </p>
+                    <div className="flex items-center gap-3 text-[10px] text-[#52605A]">
+                      <span className="inline-flex items-center gap-1">
+                        <span className="h-2 w-2 rounded-full bg-[#064734]" /> Request
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        <span className="h-2 w-2 rounded-full bg-red-500" /> Ditolak
+                      </span>
+                    </div>
+                  </div>
+                  <div className="h-44 w-full">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <AreaChart data={traffic?.timeline || []}>
+                        <defs>
+                          <linearGradient id="trafficReqGrad" x1="0" y1="0" x2="0" y2="1">
+                            <stop offset="5%" stopColor="#064734" stopOpacity={0.28} />
+                            <stop offset="95%" stopColor="#064734" stopOpacity={0.02} />
+                          </linearGradient>
+                          <linearGradient id="trafficBlkGrad" x1="0" y1="0" x2="0" y2="1">
+                            <stop offset="5%" stopColor="#ef4444" stopOpacity={0.3} />
+                            <stop offset="95%" stopColor="#ef4444" stopOpacity={0.02} />
+                          </linearGradient>
+                        </defs>
+                        <CartesianGrid strokeDasharray="3 3" stroke="#ECEEF3" />
+                        <XAxis dataKey="label" tick={{ fontSize: 10, fill: '#52605A' }} />
+                        <YAxis allowDecimals={false} tick={{ fontSize: 10, fill: '#52605A' }} width={30} />
+                        <Tooltip
+                          contentStyle={{
+                            borderRadius: '14px',
+                            border: '1px solid #E2E4EC',
+                            fontSize: '12px',
+                          }}
+                        />
+                        <Area
+                          type="monotone"
+                          dataKey="requests"
+                          name="Request"
+                          stroke="#064734"
+                          strokeWidth={2}
+                          fill="url(#trafficReqGrad)"
+                        />
+                        <Area
+                          type="monotone"
+                          dataKey="blocked"
+                          name="Ditolak (403/429)"
+                          stroke="#ef4444"
+                          strokeWidth={2}
+                          fill="url(#trafficBlkGrad)"
+                        />
+                      </AreaChart>
+                    </ResponsiveContainer>
+                  </div>
+                </div>
+
+                {/* Top Sources & Endpoints */}
+                <div className="mt-5 grid grid-cols-1 gap-4 lg:grid-cols-3">
+                  <div className="lg:col-span-2">
+                    <div className="mb-2 flex items-center justify-between">
+                      <h3 className="text-xs font-semibold text-[#0D1F18]">
+                        Sumber Trafik Teratas (IP / User)
+                      </h3>
+                      <span className="text-[10px] text-[#52605A]">
+                        Urutan request 1 mnt terakhir
+                      </span>
+                    </div>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left text-xs">
+                        <thead className="border-b border-[#ECEEF3] text-[#52605A]">
+                          <tr>
+                            <th className="pb-2 font-medium">IP / Akun</th>
+                            <th className="pb-2 text-right font-medium">1 mnt</th>
+                            <th className="pb-2 text-right font-medium">Ditolak</th>
+                            <th className="pb-2 font-medium">Status</th>
+                            <th className="pb-2 text-right font-medium">Aksi</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#ECEEF3]">
+                          {(traffic?.topSources || []).map((src) => {
+                            const isLocal =
+                              src.ip === '127.0.0.1' ||
+                              src.ip === '::1' ||
+                              src.ip === 'localhost' ||
+                              src.ip === 'unknown';
+                            const isAdminSelf =
+                              src.email?.toLowerCase() === ADMIN_ALLOWED_EMAIL;
+                            return (
+                              <tr key={src.ip}>
+                                <td className="py-2.5 pr-2">
+                                  <p className="font-mono text-[11px] font-semibold text-[#0D1F18]">
+                                    {src.ip}
+                                  </p>
+                                  <p className="max-w-[200px] truncate text-[10px] text-[#52605A]">
+                                    {src.email ? `${src.email} · ` : ''}
+                                    {src.lastPath}
+                                  </p>
+                                </td>
+                                <td className="py-2.5 text-right font-mono tabular-nums font-semibold">
+                                  {src.req1m}
+                                  <span className="block text-[10px] font-normal text-[#52605A]">
+                                    {src.req5m}/5m
+                                  </span>
+                                </td>
+                                <td className="py-2.5 text-right font-mono tabular-nums">
+                                  <span
+                                    className={
+                                      src.blocked1m > 0 ? 'font-semibold text-red-600' : 'text-[#52605A]'
+                                    }
+                                  >
+                                    {src.blocked1m}
+                                  </span>
+                                </td>
+                                <td className="py-2.5">
+                                  {src.ipBlocked ? (
+                                    <span className="rounded-full bg-red-100 px-2 py-0.5 text-[10px] font-semibold text-red-700">
+                                      Diblokir
+                                    </span>
+                                  ) : src.status === 'attack' ? (
+                                    <span className="rounded-full bg-red-50 px-2 py-0.5 text-[10px] font-semibold text-red-700">
+                                      Serangan
+                                    </span>
+                                  ) : src.status === 'suspect' ? (
+                                    <span className="rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800">
+                                      Waspada
+                                    </span>
+                                  ) : (
+                                    <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
+                                      Normal
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-2.5 text-right">
+                                  <div className="inline-flex items-center gap-1">
+                                    {src.ipBlocked ? (
+                                      <button
+                                        type="button"
+                                        disabled={ipBusy === src.ip}
+                                        onClick={() => void handleUnblockIp(src.ip)}
+                                        className="inline-flex h-7 items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 text-[10px] font-semibold text-emerald-700 hover:bg-emerald-600 hover:text-white disabled:opacity-45"
+                                      >
+                                        Buka IP
+                                      </button>
+                                    ) : (
+                                      <button
+                                        type="button"
+                                        disabled={isLocal || isAdminSelf || ipBusy === src.ip}
+                                        title={
+                                          isLocal
+                                            ? 'IP lokal tidak bisa diblokir'
+                                            : isAdminSelf
+                                            ? 'IP admin tidak bisa diblokir'
+                                            : 'Blokir IP selama 60 menit'
+                                        }
+                                        onClick={() => void handleBlockIp(src.ip)}
+                                        className="inline-flex h-7 items-center gap-1 rounded-full border border-red-200 bg-red-50 px-2.5 text-[10px] font-semibold text-red-700 hover:bg-red-600 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+                                      >
+                                        <Ban className="h-3 w-3" />
+                                        <span>Blokir IP</span>
+                                      </button>
+                                    )}
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                          {(!traffic || traffic.topSources.length === 0) && (
+                            <tr>
+                              <td colSpan={5} className="py-6 text-center text-[#52605A]">
+                                Belum ada trafik API tercatat dalam 5 menit terakhir.
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+
+                  <div className="space-y-4">
+                    <div>
+                      <h3 className="mb-2 text-xs font-semibold text-[#0D1F18]">
+                        Endpoint Terpadat (1 Mnt)
+                      </h3>
+                      <div className="space-y-1.5 text-[11px]">
+                        {(traffic?.topEndpoints || []).map((ep) => (
+                          <div
+                            key={ep.path}
+                            className="flex items-center justify-between gap-2 rounded-xl bg-[#F7F7FF] px-3 py-2"
+                          >
+                            <span className="truncate font-mono text-[#0D1F18]" title={ep.path}>
+                              {ep.path}
+                            </span>
+                            <span className="shrink-0 font-mono font-semibold tabular-nums text-[#064734]">
+                              {ep.count}
+                            </span>
+                          </div>
+                        ))}
+                        {(!traffic || traffic.topEndpoints.length === 0) && (
+                          <p className="rounded-xl bg-[#F7F7FF] px-3 py-3 text-center text-[#52605A]">
+                            Menunggu request masuk...
+                          </p>
+                        )}
+                      </div>
+                    </div>
+
+                    {traffic && traffic.blockedIps.length > 0 && (
+                      <div>
+                        <h3 className="mb-2 text-xs font-semibold text-red-700">
+                          IP Diblokir ({traffic.blockedIps.length})
+                        </h3>
+                        <div className="space-y-1.5 text-[11px]">
+                          {traffic.blockedIps.map((b) => (
+                            <div
+                              key={b.ip}
+                              className="flex items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2"
+                            >
+                              <div className="min-w-0">
+                                <p className="truncate font-mono font-semibold text-red-800">
+                                  {b.ip}
+                                </p>
+                                <p className="truncate text-[10px] text-red-600">
+                                  Sisa {formatExpiry(b.expiresAt, 'Aktif')}
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={ipBusy === b.ip}
+                                onClick={() => void handleUnblockIp(b.ip)}
+                                className="shrink-0 rounded-full border border-red-300 bg-white px-2.5 py-1 text-[10px] font-semibold text-red-700 hover:bg-red-600 hover:text-white"
+                              >
+                                Buka
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </section>
 
               {/* Charts */}
               <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">

@@ -47,8 +47,51 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
+app.disable('x-powered-by');
 app.set('trust proxy', 1);
-app.use(express.json({ limit: '15mb' }));
+
+// Defensive HTTP security headers (no X-Frame-Options so embedded preview works cleanly)
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('X-DNS-Prefetch-Control', 'off');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(self), geolocation=()');
+  const p = (req.path || '/').toLowerCase();
+  if (p.startsWith('/role/admin') || p.startsWith('/api/admin')) {
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+  }
+  next();
+});
+
+// Scoped JSON payload limits: 15mb only for multimodal AI endpoints; strict 256kb elsewhere
+const largeJsonParser = express.json({ limit: '15mb' });
+const defaultJsonParser = express.json({ limit: '256kb' });
+const LARGE_BODY_PATHS = new Set([
+  '/api/chat',
+  '/api/v1/chat/completions',
+  '/api/v1/images/generations',
+  '/api/v1/audio/speech',
+  '/v1/chat/completions',
+  '/v1/images/generations',
+  '/v1/audio/speech',
+]);
+app.use((req, res, next) => {
+  const parser = LARGE_BODY_PATHS.has(req.path) ? largeJsonParser : defaultJsonParser;
+  parser(req, res, (err: unknown) => {
+    if (!err) {
+      next();
+      return;
+    }
+    const status = (err as { status?: number; type?: string })?.status;
+    if (status === 413) {
+      res.status(413).json({ ok: false, error: 'Ukuran request terlalu besar.' });
+      return;
+    }
+    res.status(400).json({ ok: false, error: 'Format JSON tidak valid.' });
+  });
+});
 
 // Route public Base URL (https://api.cerrapi.web.id/v1/*) seamlessly to gateway handlers (/api/v1/*)
 app.use((req, res, next) => {
@@ -78,6 +121,502 @@ app.use((req, res, next) => {
   }
   next();
 });
+
+// ---------------------------------------------------------------------------
+// Live Traffic & DDoS Monitor (in-memory bounded sliding window, zero DB load)
+// ---------------------------------------------------------------------------
+interface TrafficEvent {
+  ts: number;
+  ip: string;
+  email: string | null;
+  path: string;
+  method: string;
+  status: number;
+}
+
+interface BlockedIpEntry {
+  ip: string;
+  reason: string;
+  blockedAt: string;
+  expiresAt: string | null; // null = until restart
+  blockedBy: string;
+}
+
+const TRAFFIC_WINDOW_5M_MS = 5 * 60 * 1000;
+const TRAFFIC_WINDOW_1M_MS = 60 * 1000;
+const TRAFFIC_MAX_EVENTS = 4000;
+const TRAFFIC_MAX_BLOCKED_IPS = 200;
+const trafficEvents: TrafficEvent[] = [];
+const blockedIpsMap = new Map<string, BlockedIpEntry>();
+
+function normalizeClientIp(req: express.Request): string {
+  const raw = (req.ip || req.socket?.remoteAddress || 'unknown').trim();
+  return raw.replace(/^::ffff:/i, '').slice(0, 64) || 'unknown';
+}
+
+function isLoopbackIp(ip: string): boolean {
+  return ip === '127.0.0.1' || ip === '::1' || ip === 'localhost' || ip === 'unknown';
+}
+
+function isValidIpLiteral(ip: string): boolean {
+  if (!ip || ip.length > 64) return false;
+  const ipv4Re = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+  if (ipv4Re.test(ip)) {
+    return ip.split('.').every((oct) => {
+      const n = Number(oct);
+      return Number.isInteger(n) && n >= 0 && n <= 255;
+    });
+  }
+  // Basic IPv6 literal check
+  const ipv6Re = /^[0-9a-fA-F:]{2,45}$/;
+  return ipv6Re.test(ip) && ip.includes(':');
+}
+
+function sanitizeTrafficPath(rawPath: string): string {
+  const clean = (rawPath || '/').split('?')[0].slice(0, 120);
+  // Mask secret-bearing segments such as password reset slugs or key IDs
+  return clean
+    .replace(/(\/api\/auth\/reset\/)[^/]+/gi, '$1:slug')
+    .replace(/(\/api\/admin\/users\/ban\/)[^/]+/gi, '$1:user')
+    .replace(/(\/api\/admin\/keys\/)[^/]+/gi, '$1:id');
+}
+
+function pruneTrafficState(nowMs: number): void {
+  const cutoff = nowMs - TRAFFIC_WINDOW_5M_MS;
+  while (trafficEvents.length > 0 && trafficEvents[0].ts < cutoff) {
+    trafficEvents.shift();
+  }
+  if (trafficEvents.length > TRAFFIC_MAX_EVENTS) {
+    trafficEvents.splice(0, trafficEvents.length - TRAFFIC_MAX_EVENTS);
+  }
+  for (const [ip, entry] of blockedIpsMap.entries()) {
+    if (entry.expiresAt) {
+      const expMs = Date.parse(entry.expiresAt);
+      if (Number.isFinite(expMs) && nowMs >= expMs) {
+        blockedIpsMap.delete(ip);
+      }
+    }
+  }
+}
+
+function getActiveBlockedIp(ip: string): BlockedIpEntry | null {
+  const entry = blockedIpsMap.get(ip);
+  if (!entry) return null;
+  if (entry.expiresAt) {
+    const expMs = Date.parse(entry.expiresAt);
+    if (Number.isFinite(expMs) && Date.now() >= expMs) {
+      blockedIpsMap.delete(ip);
+      return null;
+    }
+  }
+  return entry;
+}
+
+function buildTrafficMonitorSnapshot(nowMs = Date.now()) {
+  pruneTrafficState(nowMs);
+  const cutoff1m = nowMs - TRAFFIC_WINDOW_1M_MS;
+  const cutoff5s = nowMs - 5_000;
+
+  let req5s = 0;
+  let rpm1m = 0;
+  let blocked1m = 0;
+  let errors1m = 0;
+  let total5m = 0;
+
+  const uniqueIps1m = new Set<string>();
+  const uniqueUsers1m = new Set<string>();
+
+  const perSecond1m = new Map<number, number>();
+  // 20 buckets of 3s each = last 60s
+  const timelineBuckets: Array<{
+    label: string;
+    requests: number;
+    blocked: number;
+    errors: number;
+  }> = [];
+  for (let i = 19; i >= 0; i--) {
+    const secAgo = i * 3;
+    timelineBuckets.push({
+      label: secAgo === 0 ? 'Skrg' : `-${secAgo}d`,
+      requests: 0,
+      blocked: 0,
+      errors: 0,
+    });
+  }
+
+  interface SourceAcc {
+    ip: string;
+    email: string | null;
+    req1m: number;
+    req5m: number;
+    blocked1m: number;
+    errors1m: number;
+    paths: Set<string>;
+    lastPath: string;
+    lastSeenAt: number;
+  }
+  const sourceMap = new Map<string, SourceAcc>();
+  const endpointMap = new Map<string, { path: string; count: number; blocked: number; errors: number }>();
+
+  for (const ev of trafficEvents) {
+    total5m += 1;
+    let src = sourceMap.get(ev.ip);
+    if (!src) {
+      if (sourceMap.size < 300) {
+        src = {
+          ip: ev.ip,
+          email: ev.email,
+          req1m: 0,
+          req5m: 0,
+          blocked1m: 0,
+          errors1m: 0,
+          paths: new Set<string>(),
+          lastPath: ev.path,
+          lastSeenAt: ev.ts,
+        };
+        sourceMap.set(ev.ip, src);
+      }
+    }
+    if (src) {
+      src.req5m += 1;
+      if (ev.email && !src.email) src.email = ev.email;
+      if (ev.ts >= src.lastSeenAt) {
+        src.lastSeenAt = ev.ts;
+        src.lastPath = ev.path;
+      }
+      if (src.paths.size < 25) src.paths.add(ev.path);
+    }
+
+    if (ev.ts >= cutoff1m) {
+      rpm1m += 1;
+      uniqueIps1m.add(ev.ip);
+      if (ev.email) uniqueUsers1m.add(ev.email);
+      const isBlocked = ev.status === 429 || ev.status === 403;
+      const isError = ev.status >= 400;
+      if (isBlocked) blocked1m += 1;
+      if (isError) errors1m += 1;
+
+      if (ev.ts >= cutoff5s) req5s += 1;
+
+      const secIdx = Math.floor(ev.ts / 1000);
+      perSecond1m.set(secIdx, (perSecond1m.get(secIdx) || 0) + 1);
+
+      const ageMs = Math.max(0, nowMs - ev.ts);
+      const bucketIdx = 19 - Math.min(19, Math.floor(ageMs / 3000));
+      const b = timelineBuckets[bucketIdx];
+      if (b) {
+        b.requests += 1;
+        if (isBlocked) b.blocked += 1;
+        if (isError) b.errors += 1;
+      }
+
+      if (src) {
+        src.req1m += 1;
+        if (isBlocked) src.blocked1m += 1;
+        if (isError) src.errors1m += 1;
+      }
+
+      const ep = endpointMap.get(ev.path) || { path: ev.path, count: 0, blocked: 0, errors: 0 };
+      ep.count += 1;
+      if (isBlocked) ep.blocked += 1;
+      if (isError) ep.errors += 1;
+      endpointMap.set(ev.path, ep);
+    }
+  }
+
+  let peakRps = 0;
+  for (const count of perSecond1m.values()) {
+    if (count > peakRps) peakRps = count;
+  }
+  const rpsNow = Math.round((req5s / 5) * 10) / 10;
+
+  const topSources = Array.from(sourceMap.values())
+    .sort((a, b) => b.req1m - a.req1m || b.req5m - a.req5m)
+    .slice(0, 8)
+    .map((s) => {
+      const blockedEntry = getActiveBlockedIp(s.ip);
+      const status: 'normal' | 'suspect' | 'attack' =
+        s.req1m >= 180 || s.blocked1m >= 20
+          ? 'attack'
+          : s.req1m >= 60 || s.blocked1m >= 5
+          ? 'suspect'
+          : 'normal';
+      return {
+        ip: s.ip,
+        email: s.email,
+        req1m: s.req1m,
+        req5m: s.req5m,
+        blocked1m: s.blocked1m,
+        errors1m: s.errors1m,
+        uniquePaths: s.paths.size,
+        lastPath: s.lastPath,
+        lastSeenAt: new Date(s.lastSeenAt).toISOString(),
+        status,
+        ipBlocked: Boolean(blockedEntry),
+      };
+    });
+
+  const maxSourceRpm = topSources[0]?.req1m ?? 0;
+  const threatLevel: 'normal' | 'elevated' | 'critical' =
+    rpsNow >= 25 || rpm1m >= 600 || maxSourceRpm >= 180 || blocked1m >= 30
+      ? 'critical'
+      : rpsNow >= 10 || rpm1m >= 180 || maxSourceRpm >= 60 || blocked1m >= 5
+      ? 'elevated'
+      : 'normal';
+
+  const alerts: string[] = [];
+  if (threatLevel === 'critical') {
+    alerts.push(`Potensi DDoS/flood terdeteksi (${rpsNow} req/dtk, ${rpm1m} req/mnt).`);
+  } else if (threatLevel === 'elevated') {
+    alerts.push(`Lonjakan trafik terdeteksi (${rpm1m} req/mnt dari ${uniqueIps1m.size} IP).`);
+  }
+  const topAttacker = topSources.find((s) => s.status !== 'normal');
+  if (topAttacker) {
+    alerts.push(
+      `${topAttacker.email || topAttacker.ip} mengirim ${topAttacker.req1m} req dalam 1 menit terakhir.`
+    );
+  }
+  if (blocked1m >= 5) {
+    alerts.push(`${blocked1m} request ditolak/dibatasi (403/429) dalam 1 menit.`);
+  }
+
+  const topEndpoints = Array.from(endpointMap.values())
+    .sort((a, b) => b.count - a.count)
+    .slice(0, 6);
+
+  const blockedIps = Array.from(blockedIpsMap.values()).sort(
+    (a, b) => Date.parse(b.blockedAt) - Date.parse(a.blockedAt)
+  );
+
+  return {
+    threatLevel,
+    rpsNow,
+    peakRps,
+    rpm1m,
+    total5m,
+    uniqueIps1m: uniqueIps1m.size,
+    uniqueUsers1m: uniqueUsers1m.size,
+    blocked1m,
+    errors1m,
+    alerts,
+    timeline: timelineBuckets,
+    topSources,
+    topEndpoints,
+    blockedIps,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Global Anti-DDoS / Anti-Brute-Force Rate Limiter & Auto-Shield
+// ---------------------------------------------------------------------------
+const IP_RATE_WINDOW_MS = 60_000;
+const IP_RATE_MAX_BUCKETS = 2000;
+const LOGIN_FAIL_WINDOW_MS = 15 * 60_000;
+const LOGIN_FAIL_MAX = 8;
+const INVALID_KEY_WINDOW_MS = 60_000;
+const INVALID_KEY_MAX = 20;
+const AUTO_SHIELD_429_THRESHOLD = 30;
+const AUTO_SHIELD_BLOCK_MS = 15 * 60_000;
+
+const ipRateBuckets = new Map<string, number[]>();
+const ip429HitBuckets = new Map<string, number[]>();
+const loginFailureBuckets = new Map<string, number[]>();
+const invalidApiKeyBuckets = new Map<string, number[]>();
+
+function pushBoundedWindowHit(
+  store: Map<string, number[]>,
+  key: string,
+  windowMs: number,
+  nowMs: number,
+  maxKeys = IP_RATE_MAX_BUCKETS
+): number[] {
+  let arr = store.get(key);
+  if (!arr) {
+    if (store.size >= maxKeys) {
+      // Evict oldest key to keep memory strictly bounded during distributed floods
+      const firstKey = store.keys().next().value;
+      if (firstKey !== undefined) store.delete(firstKey);
+    }
+    arr = [];
+    store.set(key, arr);
+  }
+  const cutoff = nowMs - windowMs;
+  while (arr.length > 0 && arr[0] < cutoff) {
+    arr.shift();
+  }
+  arr.push(nowMs);
+  return arr;
+}
+
+function getActiveWindowHits(
+  store: Map<string, number[]>,
+  key: string,
+  windowMs: number,
+  nowMs: number
+): number[] {
+  const arr = store.get(key);
+  if (!arr) return [];
+  const cutoff = nowMs - windowMs;
+  while (arr.length > 0 && arr[0] < cutoff) {
+    arr.shift();
+  }
+  if (arr.length === 0) store.delete(key);
+  return arr;
+}
+
+function getRouteRateRule(method: string, pathOnly: string): { scope: string; max: number } {
+  if (
+    pathOnly === '/api/auth/login' ||
+    pathOnly === '/api/auth/register' ||
+    pathOnly === '/api/auth/request-reset' ||
+    pathOnly === '/api/auth/confirm-reset' ||
+    pathOnly === '/api/admin/auth/clerk-sync' ||
+    pathOnly.startsWith('/api/auth/reset-slug/')
+  ) {
+    return { scope: 'auth', max: 15 };
+  }
+  if (pathOnly === '/api/topup/apply-promo') {
+    return { scope: 'promo', max: 12 };
+  }
+  if (pathOnly === '/api/topup/create-qris' || pathOnly === '/api/topup/check-status') {
+    return { scope: 'topup', max: 20 };
+  }
+  if (pathOnly === '/api/telegram/start-verification') {
+    return { scope: 'tg_start', max: 10 };
+  }
+  if (pathOnly === '/api/telegram/webhook') {
+    return { scope: 'tg_webhook', max: 120 };
+  }
+  if (pathOnly.startsWith('/api/admin/traffic/')) {
+    return { scope: 'admin_traffic', max: 30 };
+  }
+  if (pathOnly.startsWith('/api/keys') && method !== 'GET') {
+    return { scope: 'keys_mut', max: 25 };
+  }
+  return { scope: 'global', max: 180 };
+}
+
+function recordAutoShield429(ip: string, nowMs: number): void {
+  if (isLoopbackIp(ip)) return;
+  const hits = pushBoundedWindowHit(ip429HitBuckets, ip, IP_RATE_WINDOW_MS, nowMs);
+  if (hits.length >= AUTO_SHIELD_429_THRESHOLD && !blockedIpsMap.has(ip)) {
+    if (blockedIpsMap.size >= TRAFFIC_MAX_BLOCKED_IPS) {
+      const oldestIp = blockedIpsMap.keys().next().value;
+      if (oldestIp !== undefined) blockedIpsMap.delete(oldestIp);
+    }
+    blockedIpsMap.set(ip, {
+      ip,
+      reason: 'Auto-Shield: lonjakan request / potensi DDoS terdeteksi.',
+      blockedAt: new Date(nowMs).toISOString(),
+      expiresAt: new Date(nowMs + AUTO_SHIELD_BLOCK_MS).toISOString(),
+      blockedBy: 'Auto-Shield',
+    });
+  }
+}
+
+function recordInvalidApiKeyAttempt(ip: string): { locked: boolean; retryAfterSec: number } {
+  const nowMs = Date.now();
+  const hits = pushBoundedWindowHit(invalidApiKeyBuckets, ip, INVALID_KEY_WINDOW_MS, nowMs);
+  if (hits.length > INVALID_KEY_MAX) {
+    recordAutoShield429(ip, nowMs);
+    const oldest = hits[0] ?? nowMs;
+    return {
+      locked: true,
+      retryAfterSec: Math.max(1, Math.ceil((INVALID_KEY_WINDOW_MS - (nowMs - oldest)) / 1000)),
+    };
+  }
+  return { locked: false, retryAfterSec: 0 };
+}
+
+app.use((req, res, next) => {
+  const pathOnly = req.path || '/';
+  if (!pathOnly.startsWith('/api/')) {
+    next();
+    return;
+  }
+  const skipTrafficMetrics =
+    pathOnly === '/api/admin/overview' ||
+    pathOnly === '/api/admin/auth/session' ||
+    pathOnly.startsWith('/api/admin/traffic/');
+
+  const nowMs = Date.now();
+  const ip = normalizeClientIp(req);
+  const blocked = getActiveBlockedIp(ip);
+  if (blocked) {
+    if (!skipTrafficMetrics) {
+      trafficEvents.push({
+        ts: nowMs,
+        ip,
+        email: getSessionEmailFromReq(req),
+        path: sanitizeTrafficPath(pathOnly),
+        method: req.method,
+        status: 403,
+      });
+      if (trafficEvents.length > TRAFFIC_MAX_EVENTS) {
+        trafficEvents.shift();
+      }
+    }
+    res.status(403).json({
+      ok: false,
+      error: 'Akses IP diblokir sementara oleh sistem keamanan.',
+    });
+    return;
+  }
+
+  // Enforce scoped per-IP rate limiting (keep strict scopes active even on loopback)
+  const rule = getRouteRateRule(req.method, pathOnly);
+  const bucketKey = `${rule.scope}:${ip}`;
+  const isStrictScope = rule.scope !== 'global';
+  if (!skipTrafficMetrics || pathOnly.startsWith('/api/admin/traffic/')) {
+    if (!isLoopbackIp(ip) || isStrictScope) {
+      const existing = getActiveWindowHits(ipRateBuckets, bucketKey, IP_RATE_WINDOW_MS, nowMs);
+      if (existing.length >= rule.max) {
+        const oldest = existing[0] ?? nowMs;
+        const retryAfterSec = Math.max(1, Math.ceil((IP_RATE_WINDOW_MS - (nowMs - oldest)) / 1000));
+        recordAutoShield429(ip, nowMs);
+        if (!skipTrafficMetrics) {
+          trafficEvents.push({
+            ts: nowMs,
+            ip,
+            email: getSessionEmailFromReq(req),
+            path: sanitizeTrafficPath(pathOnly),
+            method: req.method,
+            status: 429,
+          });
+          if (trafficEvents.length > TRAFFIC_MAX_EVENTS) {
+            trafficEvents.shift();
+          }
+        }
+        res.setHeader('Retry-After', String(retryAfterSec));
+        res.status(429).json({
+          ok: false,
+          error: `Terlalu banyak permintaan. Coba lagi dalam ${retryAfterSec} detik.`,
+        });
+        return;
+      }
+      pushBoundedWindowHit(ipRateBuckets, bucketKey, IP_RATE_WINDOW_MS, nowMs);
+    }
+  }
+
+  if (!skipTrafficMetrics) {
+    res.on('finish', () => {
+      const email = getSessionEmailFromReq(req);
+      trafficEvents.push({
+        ts: Date.now(),
+        ip,
+        email,
+        path: sanitizeTrafficPath(pathOnly),
+        method: req.method,
+        status: res.statusCode,
+      });
+      if (trafficEvents.length > TRAFFIC_MAX_EVENTS) {
+        trafficEvents.shift();
+      }
+    });
+  }
+  next();
+});
+
 
 const PORT = Number(process.env.PORT) || 3000;
 
@@ -2049,9 +2588,41 @@ function authenticateGatewayRequest(req: express.Request): {
   const token = extractRequestApiKey(req);
 
   if (token) {
+    const clientIp = normalizeClientIp(req);
+    const existingInvalidHits = getActiveWindowHits(
+      invalidApiKeyBuckets,
+      clientIp,
+      INVALID_KEY_WINDOW_MS,
+      Date.now()
+    );
+    if (existingInvalidHits.length > INVALID_KEY_MAX) {
+      const oldest = existingInvalidHits[0] ?? Date.now();
+      const retryAfterSec = Math.max(
+        1,
+        Math.ceil((INVALID_KEY_WINDOW_MS - (Date.now() - oldest)) / 1000)
+      );
+      return {
+        ok: false,
+        status: 429,
+        code: 'too_many_invalid_keys',
+        retryAfterSec,
+        error: `Terlalu banyak percobaan API key tidak valid. Coba lagi dalam ${retryAfterSec} detik.`,
+      };
+    }
+
     const isNewFormat = /^sk-crra-[A-Za-z0-9]{35}$/.test(token);
     const isLegacyFormat = token.startsWith('crr_live_');
     if (!isNewFormat && !isLegacyFormat) {
+      const guard = recordInvalidApiKeyAttempt(clientIp);
+      if (guard.locked) {
+        return {
+          ok: false,
+          status: 429,
+          code: 'too_many_invalid_keys',
+          retryAfterSec: guard.retryAfterSec,
+          error: `Terlalu banyak percobaan API key tidak valid. Coba lagi dalam ${guard.retryAfterSec} detik.`,
+        };
+      }
       return {
         ok: false,
         status: 401,
@@ -2074,6 +2645,16 @@ function authenticateGatewayRequest(req: express.Request): {
     });
 
     if (!match) {
+      const guard = recordInvalidApiKeyAttempt(clientIp);
+      if (guard.locked) {
+        return {
+          ok: false,
+          status: 429,
+          code: 'too_many_invalid_keys',
+          retryAfterSec: guard.retryAfterSec,
+          error: `Terlalu banyak percobaan API key tidak valid. Coba lagi dalam ${guard.retryAfterSec} detik.`,
+        };
+      }
       return {
         ok: false,
         status: 401,
@@ -2242,6 +2823,15 @@ app.get('/api/keys', (req, res) => {
 });
 
 app.post('/api/keys', (req, res) => {
+  if (!assertSameOriginAdminRequest(req, res)) return;
+  const sessionEmail = getSessionEmailFromReq(req);
+  if (!sessionEmail) {
+    const guestCount = apiKeysStore.filter((k) => !k.ownerEmail).length;
+    if (guestCount >= 3) {
+      res.status(401).json({ error: 'Silakan login terlebih dahulu untuk membuat API key baru.' });
+      return;
+    }
+  }
   const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
   const rawRateInput = req.body?.rateLimitPerMin;
   const rawExpires = req.body?.expiresAt;
@@ -2313,6 +2903,7 @@ app.post('/api/keys', (req, res) => {
 });
 
 app.post('/api/keys/:id/toggle', (req, res) => {
+  if (!assertSameOriginAdminRequest(req, res)) return;
   const id = typeof req.params?.id === 'string' ? req.params.id.trim() : '';
   if (!API_KEY_ID_PATTERN.test(id)) {
     res.status(400).json({ error: 'ID API key tidak valid.' });
@@ -2348,6 +2939,7 @@ app.post('/api/keys/:id/toggle', (req, res) => {
 });
 
 app.delete('/api/keys/:id', (req, res) => {
+  if (!assertSameOriginAdminRequest(req, res)) return;
   const id = typeof req.params?.id === 'string' ? req.params.id.trim() : '';
   if (!API_KEY_ID_PATTERN.test(id)) {
     res.status(400).json({ error: 'ID API key tidak valid.' });
@@ -3218,6 +3810,7 @@ app.get('/api/telegram/status', async (req, res) => {
 });
 
 app.post('/api/telegram/start-verification', async (req, res) => {
+  if (!assertSameOriginAdminRequest(req, res)) return;
   const botUsername = await resolveTelegramBotUsername();
   const ctx = await resolveWalletContext(req);
 
@@ -3304,6 +3897,10 @@ app.post('/api/telegram/webhook', async (req, res) => {
     }
   }
 
+  if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+    res.status(400).json({ ok: false, error: 'Payload webhook tidak valid.' });
+    return;
+  }
   const update = req.body as TelegramUpdatePayload;
   await processTelegramUpdate(update).catch((err) => {
     console.error('Telegram webhook processing error:', err);
@@ -3508,8 +4105,16 @@ function verifySignedSessionToken(token: string | undefined): SessionTokenPayloa
 
   try {
     const decoded = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as SessionTokenPayload;
-    if (!decoded || !isStrictEmail(decoded.email)) return null;
-    if (typeof decoded.exp !== 'number' || decoded.exp <= Math.floor(Date.now() / 1000)) return null;
+    if (!decoded || typeof decoded.email !== 'string' || !isStrictEmail(decoded.email)) return null;
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (
+      typeof decoded.exp !== 'number' ||
+      !Number.isFinite(decoded.exp) ||
+      decoded.exp <= nowSec ||
+      decoded.exp > nowSec + SESSION_TTL_SECONDS + 300
+    ) {
+      return null;
+    }
     return decoded;
   } catch {
     return null;
@@ -3544,7 +4149,7 @@ function setSessionCookie(
     secure ? 'SameSite=None' : 'SameSite=Lax',
   ];
   if (secure) {
-    parts.push('Secure');
+    parts.push('Secure', 'Partitioned');
   }
   res.setHeader('Set-Cookie', parts.join('; '));
 }
@@ -3559,7 +4164,7 @@ function clearSessionCookie(req: express.Request, res: express.Response): void {
     secure ? 'SameSite=None' : 'SameSite=Lax',
   ];
   if (secure) {
-    parts.push('Secure');
+    parts.push('Secure', 'Partitioned');
   }
   res.setHeader('Set-Cookie', parts.join('; '));
 }
@@ -3569,6 +4174,18 @@ app.get('/api/auth/me', async (req, res) => {
   const session = verifySignedSessionToken(cookies[SESSION_COOKIE_NAME]);
   if (!session) {
     res.json({ ok: true, authenticated: false, user: null });
+    return;
+  }
+  const activeBan = !isAdminEmail(session.email) ? getActiveUserBan(session.email) : null;
+  if (activeBan) {
+    clearSessionCookie(req, res);
+    res.status(403).json({
+      ok: false,
+      authenticated: false,
+      banned: true,
+      error: formatBanMessage(activeBan),
+      user: null,
+    });
     return;
   }
 
@@ -3650,8 +4267,8 @@ app.post('/api/auth/register', async (req, res) => {
     res.status(400).json({ error: 'Alamat email tidak valid.' });
     return;
   }
-  if (password.length < 8) {
-    res.status(400).json({ error: 'Kata sandi minimal harus 8 karakter.' });
+  if (password.length < 8 || password.length > 256) {
+    res.status(400).json({ error: 'Kata sandi harus antara 8 hingga 256 karakter.' });
     return;
   }
   if (!termsAccepted) {
@@ -3767,8 +4384,22 @@ app.post('/api/auth/login', async (req, res) => {
     res.status(400).json({ error: 'Alamat email tidak valid.' });
     return;
   }
-  if (password.length < 8) {
-    res.status(400).json({ error: 'Kata sandi minimal harus 8 karakter.' });
+  if (password.length < 8 || password.length > 256) {
+    res.status(400).json({ error: 'Kata sandi harus antara 8 hingga 256 karakter.' });
+    return;
+  }
+
+  const clientIp = normalizeClientIp(req);
+  const loginFailKey = `${clientIp}|${email}`;
+  const nowLoginMs = Date.now();
+  const prevFails = getActiveWindowHits(loginFailureBuckets, loginFailKey, LOGIN_FAIL_WINDOW_MS, nowLoginMs);
+  if (prevFails.length >= LOGIN_FAIL_MAX) {
+    const oldest = prevFails[0] ?? nowLoginMs;
+    const retryAfterSec = Math.max(1, Math.ceil((LOGIN_FAIL_WINDOW_MS - (nowLoginMs - oldest)) / 1000));
+    res.setHeader('Retry-After', String(retryAfterSec));
+    res.status(429).json({
+      error: `Terlalu banyak percobaan login gagal. Coba lagi dalam ${Math.ceil(retryAfterSec / 60)} menit.`,
+    });
     return;
   }
 
@@ -3778,20 +4409,27 @@ app.post('/api/auth/login', async (req, res) => {
     return;
   }
 
+  // Constant-work dummy hash helper so response time does not reveal whether an email exists
+  const DUMMY_TIMING_SALT = '00112233445566778899aabbccddeeff';
+
   // 1. Prefer Supabase PostgreSQL when configured
   if (isSupabaseConfigured()) {
     try {
       const user = await findSupabaseUserByEmail(email);
       if (!user || !user.password_salt || !user.password_hash) {
+        hashPasswordScrypt(password, DUMMY_TIMING_SALT);
+        pushBoundedWindowHit(loginFailureBuckets, loginFailKey, LOGIN_FAIL_WINDOW_MS, Date.now());
         res.status(401).json({ error: 'Email atau kata sandi tidak sesuai.' });
         return;
       }
       const expected = Buffer.from(user.password_hash, 'hex');
       const candidate = Buffer.from(hashPasswordScrypt(password, user.password_salt), 'hex');
       if (expected.length !== candidate.length || !crypto.timingSafeEqual(expected, candidate)) {
+        pushBoundedWindowHit(loginFailureBuckets, loginFailKey, LOGIN_FAIL_WINDOW_MS, Date.now());
         res.status(401).json({ error: 'Email atau kata sandi tidak sesuai.' });
         return;
       }
+      loginFailureBuckets.delete(loginFailKey);
       setSessionCookie(req, res, {
         email: user.email,
         name: user.name,
@@ -3825,9 +4463,11 @@ app.post('/api/auth/login', async (req, res) => {
     const expected = Buffer.from(matchedLocal.passwordHash, 'hex');
     const candidate = Buffer.from(hashPasswordScrypt(password, matchedLocal.passwordSalt), 'hex');
     if (expected.length !== candidate.length || !crypto.timingSafeEqual(expected, candidate)) {
+      pushBoundedWindowHit(loginFailureBuckets, loginFailKey, LOGIN_FAIL_WINDOW_MS, Date.now());
       res.status(401).json({ error: 'Email atau kata sandi tidak sesuai.' });
       return;
     }
+    loginFailureBuckets.delete(loginFailKey);
     setSessionCookie(req, res, {
       email: matchedLocal.email,
       name: matchedLocal.name,
@@ -3849,12 +4489,9 @@ app.post('/api/auth/login', async (req, res) => {
   }
 
   // 3. Fallback to legacy single accountAuthStore
-  if (!accountAuthStore) {
-    res.status(401).json({ error: 'Akun belum terdaftar. Silakan Sign Up terlebih dahulu.' });
-    return;
-  }
-
-  if (accountAuthStore.email.toLowerCase() !== email) {
+  if (!accountAuthStore || accountAuthStore.email.toLowerCase() !== email) {
+    hashPasswordScrypt(password, DUMMY_TIMING_SALT);
+    pushBoundedWindowHit(loginFailureBuckets, loginFailKey, LOGIN_FAIL_WINDOW_MS, Date.now());
     res.status(401).json({ error: 'Email atau kata sandi tidak sesuai.' });
     return;
   }
@@ -3862,9 +4499,11 @@ app.post('/api/auth/login', async (req, res) => {
   const expected = Buffer.from(accountAuthStore.passwordHash, 'hex');
   const candidate = Buffer.from(hashPasswordScrypt(password, accountAuthStore.passwordSalt), 'hex');
   if (expected.length !== candidate.length || !crypto.timingSafeEqual(expected, candidate)) {
+    pushBoundedWindowHit(loginFailureBuckets, loginFailKey, LOGIN_FAIL_WINDOW_MS, Date.now());
     res.status(401).json({ error: 'Email atau kata sandi tidak sesuai.' });
     return;
   }
+  loginFailureBuckets.delete(loginFailKey);
 
   setSessionCookie(req, res, {
     email: accountAuthStore.email,
@@ -4073,8 +4712,8 @@ app.post('/api/auth/confirm-reset', async (req, res) => {
     res.status(400).json({ error: 'Tautan reset tidak valid atau sudah digunakan.' });
     return;
   }
-  if (newPassword.length < 8) {
-    res.status(400).json({ error: 'Kata sandi baru minimal harus 8 karakter.' });
+  if (newPassword.length < 8 || newPassword.length > 256) {
+    res.status(400).json({ error: 'Kata sandi baru harus antara 8 hingga 256 karakter.' });
     return;
   }
 
@@ -4196,7 +4835,26 @@ function isAdminEmail(email: unknown): boolean {
   return typeof email === 'string' && email.trim().toLowerCase() === ADMIN_EMAIL;
 }
 
+function isAdminIpAllowed(req: express.Request): boolean {
+  const allowlistRaw = process.env.ADMIN_ALLOWED_IPS?.trim();
+  if (!allowlistRaw) return true;
+  const allowed = allowlistRaw
+    .split(',')
+    .map((s) => s.trim().replace(/^::ffff:/i, ''))
+    .filter(Boolean);
+  if (allowed.length === 0) return true;
+  const clientIp = normalizeClientIp(req);
+  return allowed.includes(clientIp);
+}
+
 function requireAdminSession(req: express.Request, res: express.Response): SessionTokenPayload | null {
+  if (!isAdminIpAllowed(req)) {
+    res.status(403).json({
+      ok: false,
+      error: 'Akses ditolak dari jaringan ini.',
+    });
+    return null;
+  }
   const cookies = parseCookiesMap(req.header('cookie'));
   const session = verifySignedSessionToken(cookies[SESSION_COOKIE_NAME]);
   if (!session) {
@@ -4206,7 +4864,7 @@ function requireAdminSession(req: express.Request, res: express.Response): Sessi
   if (!isAdminEmail(session.email)) {
     res.status(403).json({
       ok: false,
-      error: `Akses ditolak. Hanya akun Google ${ADMIN_EMAIL} yang dapat mengakses Admin Dashboard.`,
+      error: 'Akses ditolak. Hanya akun Google admin terotorisasi yang dapat mengakses halaman ini.',
     });
     return null;
   }
@@ -4221,6 +4879,11 @@ function requireAdminSession(req: express.Request, res: express.Response): Sessi
 }
 
 app.post('/api/admin/auth/clerk-sync', async (req, res) => {
+  if (!assertSameOriginAdminRequest(req, res)) return;
+  if (!isAdminIpAllowed(req)) {
+    res.status(403).json({ ok: false, error: 'Akses ditolak dari jaringan ini.' });
+    return;
+  }
   const clerkSecret = process.env.CLERK_SECRET_KEY?.trim();
   if (!clerkSecret) {
     res.status(503).json({
@@ -4384,6 +5047,29 @@ app.post('/api/admin/auth/clerk-sync', async (req, res) => {
 app.get('/api/admin/me', (req, res) => {
   const session = requireAdminSession(req, res);
   if (!session) return;
+  res.json({
+    ok: true,
+    authenticated: true,
+    admin: true,
+    user: {
+      email: session.email,
+      name: session.name || 'Admin Cerra',
+      avatarUrl: session.avatarUrl || null,
+    },
+  });
+});
+
+app.get('/api/admin/auth/session', (req, res) => {
+  if (!isAdminIpAllowed(req)) {
+    res.status(403).json({ ok: false, authenticated: false, user: null });
+    return;
+  }
+  const cookies = parseCookiesMap(req.header('cookie'));
+  const session = verifySignedSessionToken(cookies[SESSION_COOKIE_NAME]);
+  if (!session || !isAdminEmail(session.email) || session.authProvider !== 'clerk_google') {
+    res.json({ ok: true, authenticated: false, user: null });
+    return;
+  }
   res.json({
     ok: true,
     authenticated: true,
@@ -6491,6 +7177,7 @@ app.get('/api/admin/overview', async (req, res) => {
       .sort((a, b) => b.requests - a.requests)
       .slice(0, 8),
     promos,
+    trafficMonitor: buildTrafficMonitorSnapshot(),
     systemHealth: {
       uptimeSeconds: Math.round(process.uptime()),
       memoryRssMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
@@ -6503,6 +7190,67 @@ app.get('/api/admin/overview', async (req, res) => {
       modelsCachedCount: cachedModels.length,
     },
   });
+});
+
+// POST /api/admin/traffic/block-ip — Temporarily block an abusive IP address in memory
+app.post('/api/admin/traffic/block-ip', (req, res) => {
+  const session = requireAdminSession(req, res);
+  if (!session) return;
+  if (!assertSameOriginAdminRequest(req, res)) return;
+
+  const rawIp = typeof req.body?.ip === 'string' ? req.body.ip.trim().replace(/^::ffff:/i, '') : '';
+  const durationMinutesRaw = Number(req.body?.durationMinutes);
+  const rawReason =
+    typeof req.body?.reason === 'string' && req.body.reason.trim()
+      ? req.body.reason.trim().slice(0, 140)
+      : 'Lonjakan trafik / indikasi DDoS.';
+
+  if (!isValidIpLiteral(rawIp)) {
+    res.status(400).json({ ok: false, error: 'Format IP tidak valid.' });
+    return;
+  }
+  const adminIp = normalizeClientIp(req);
+  if (isLoopbackIp(rawIp) || rawIp === adminIp) {
+    res.status(400).json({ ok: false, error: 'Tidak dapat memblokir IP lokal atau IP Anda sendiri.' });
+    return;
+  }
+  if (!blockedIpsMap.has(rawIp) && blockedIpsMap.size >= TRAFFIC_MAX_BLOCKED_IPS) {
+    res.status(400).json({ ok: false, error: 'Daftar blokir IP penuh (maks 200 IP).' });
+    return;
+  }
+
+  const minutes =
+    Number.isFinite(durationMinutesRaw) && durationMinutesRaw > 0
+      ? Math.min(10_080, Math.round(durationMinutesRaw))
+      : 60;
+  const entry: BlockedIpEntry = {
+    ip: rawIp,
+    reason: rawReason,
+    blockedAt: new Date().toISOString(),
+    expiresAt: new Date(Date.now() + minutes * 60_000).toISOString(),
+    blockedBy: session.email,
+  };
+  blockedIpsMap.set(rawIp, entry);
+
+  res.status(201).json({ ok: true, entry });
+});
+
+// DELETE /api/admin/traffic/block-ip/:ip — Remove an IP from the temporary blocklist
+app.delete('/api/admin/traffic/block-ip/:ip', (req, res) => {
+  const session = requireAdminSession(req, res);
+  if (!session) return;
+  if (!assertSameOriginAdminRequest(req, res)) return;
+
+  const rawIp =
+    typeof req.params?.ip === 'string'
+      ? decodeURIComponent(req.params.ip).trim().replace(/^::ffff:/i, '')
+      : '';
+  if (!rawIp || !blockedIpsMap.has(rawIp)) {
+    res.status(404).json({ ok: false, error: 'IP tidak ditemukan di daftar blokir.' });
+    return;
+  }
+  blockedIpsMap.delete(rawIp);
+  res.json({ ok: true });
 });
 
 // POST /api/topup/apply-promo — Verify promo code strictly on the server
@@ -6524,6 +7272,7 @@ app.post('/api/topup/apply-promo', async (req, res) => {
 
 // POST /api/topup/create-qris — Create dynamic QRIS via buatqris.site
 app.post('/api/topup/create-qris', async (req, res) => {
+  if (!assertSameOriginAdminRequest(req, res)) return;
   const amountRaw = Number(req.body?.amount);
   const description =
     typeof req.body?.description === 'string' && req.body.description.trim()
@@ -6598,12 +7347,22 @@ app.post('/api/topup/create-qris', async (req, res) => {
     const txId = String(json.data.transaction_id || json.data.id || '').trim();
     const txAmount = Number(json.data.amount) || payableAmount;
     if (txId) {
+      const nowTxMs = Date.now();
+      for (const [oldId, inv] of pendingQrisInvoices.entries()) {
+        if (nowTxMs - inv.createdAt > 24 * 60 * 60 * 1000) {
+          pendingQrisInvoices.delete(oldId);
+        }
+      }
+      if (pendingQrisInvoices.size >= 2000) {
+        const oldestKey = pendingQrisInvoices.keys().next().value;
+        if (oldestKey !== undefined) pendingQrisInvoices.delete(oldestKey);
+      }
       pendingQrisInvoices.set(txId, {
         amount: txAmount,
         creditedAmount,
         promoCode: appliedPromoCode,
         discount: appliedDiscount,
-        createdAt: Date.now(),
+        createdAt: nowTxMs,
       });
     }
 
@@ -9350,9 +10109,13 @@ async function startServer() {
     }
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Cerra API server listening on http://localhost:${PORT}`);
   });
+  // Slowloris / hanging connection timeouts
+  httpServer.headersTimeout = 30_000;
+  httpServer.keepAliveTimeout = 15_000;
+  httpServer.requestTimeout = 120_000;
 }
 
 startServer().catch((err) => {

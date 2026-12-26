@@ -1,4 +1,7 @@
 User-agent: *
 Allow: /
+Disallow: /role/admin
+Disallow: /api/
+Disallow: /sso-callback
 
 Sitemap: https://cerrapi.web.id/sitemap.xml
