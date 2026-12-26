@@ -578,6 +578,22 @@ export function ProviderLogo({
     );
   }
 
+  // Fish Audio
+  if (key.includes('fish-audio') || key.includes('fishaudio') || id.includes('fish-audio')) {
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-[#0F172A] text-[#38BDF8] shadow-sm`}
+        title="Fish Audio"
+      >
+        <svg viewBox="0 0 24 24" className="h-[62%] w-[62%]" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M4 12c2.5-4.5 7-6 11-4.5 2 .75 3.7 2.2 5 4.5-1.3 2.3-3 3.75-5 4.5-4 1.5-8.5 0-11-4.5Z" />
+          <path d="M2 8.5 4.8 12 2 15.5" />
+          <circle cx="14.8" cy="11.4" r="1" fill="currentColor" stroke="none" />
+        </svg>
+      </span>
+    );
+  }
+
   // YuianAI special fallback
   if (key.includes('yuianai') || id.startsWith('yuianai/')) {
     return (

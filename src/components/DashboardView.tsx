@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowUpRight,
   BookOpen,
@@ -8,9 +8,12 @@ import {
   Wallet,
   Activity,
 } from 'lucide-react';
-import type { CerraState } from '../lib/types';
+import type { CerraState, WalletSnapshot } from '../lib/types';
 import {
+  UNVERIFIED_FREE_TOKENS_LIMIT,
+  VERIFIED_FREE_TOKENS_LIMIT,
   estimateTokensFromBalance,
+  formatCompactNumber,
   formatIDR,
   formatRelativeDate,
   formatTokens,
@@ -20,6 +23,7 @@ import { ProviderLogo } from './ProviderLogo';
 
 interface DashboardViewProps {
   state: CerraState;
+  onWalletSynced: (wallet: WalletSnapshot) => void;
   onGoTopup: () => void;
   onGoModels: () => void;
   onGoChat: () => void;
@@ -41,8 +45,27 @@ interface RecentModelActivity {
 const WHATSAPP_CHANNEL_URL = 'https://whatsapp.com/channel/0029VbEa3SEICVfkmJ2Rru2X';
 const TELEGRAM_CHANNEL_URL = 'https://t.me/cerrapi';
 
+function formatResetCountdown(resetAtIso: string | undefined, lang: 'id' | 'en'): string {
+  if (!resetAtIso) {
+    return lang === 'id' ? 'Reset setiap 12 jam' : 'Resets every 12 hours';
+  }
+  const targetMs = Date.parse(resetAtIso);
+  if (!Number.isFinite(targetMs)) {
+    return lang === 'id' ? 'Reset setiap 12 jam' : 'Resets every 12 hours';
+  }
+  const diffMs = Math.max(0, targetMs - Date.now());
+  const totalMinutes = Math.ceil(diffMs / 60_000);
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (lang === 'en') {
+    return hours > 0 ? `Resets in ${hours}h ${minutes}m` : `Resets in ${minutes}m`;
+  }
+  return hours > 0 ? `Reset dalam ${hours}j ${minutes}m` : `Reset dalam ${minutes}m`;
+}
+
 export function DashboardView({
   state,
+  onWalletSynced,
   onGoTopup,
   onGoModels,
   onGoChat,
@@ -50,6 +73,78 @@ export function DashboardView({
   onGoDocs,
 }: DashboardViewProps) {
   const lang = state.profile.language;
+  const [verifyingTg, setVerifyingTg] = useState(false);
+  const [tgBotUrl, setTgBotUrl] = useState<string>(state.telegramBotUrl || '');
+  const [, setClockTick] = useState(0);
+
+  useEffect(() => {
+    if (state.telegramBotUrl) {
+      setTgBotUrl(state.telegramBotUrl);
+    }
+  }, [state.telegramBotUrl]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setClockTick((t) => (t + 1) % 10000);
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const telegramVerified = Boolean(state.telegramVerified || state.telegramStatus === 'verified');
+  const telegramPending = !telegramVerified && state.telegramStatus === 'pending';
+
+  const freeLimit =
+    typeof state.freeTokensLimit === 'number' && state.freeTokensLimit > 0
+      ? state.freeTokensLimit
+      : telegramVerified
+      ? VERIFIED_FREE_TOKENS_LIMIT
+      : UNVERIFIED_FREE_TOKENS_LIMIT;
+  const freeRemaining =
+    typeof state.freeTokensRemaining === 'number' && Number.isFinite(state.freeTokensRemaining)
+      ? Math.max(0, state.freeTokensRemaining)
+      : freeLimit;
+  const bonusRemaining =
+    typeof state.bonusTokensRemaining === 'number' && Number.isFinite(state.bonusTokensRemaining)
+      ? Math.max(0, state.bonusTokensRemaining)
+      : 0;
+  const paidTokens = estimateTokensFromBalance(state.balance);
+  const totalRemainingTokens = freeRemaining + paidTokens;
+  const freeProgressPct = Math.min(100, Math.max(0, Math.round((freeRemaining / Math.max(1, freeLimit)) * 100)));
+
+  async function handleStartTelegramVerify() {
+    if (verifyingTg || telegramPending || telegramVerified) return;
+    setVerifyingTg(true);
+    try {
+      const res = await fetch('/api/telegram/start-verification', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        botUrl?: string | null;
+        wallet?: WalletSnapshot;
+      };
+      if (json.wallet) {
+        onWalletSynced(json.wallet);
+      }
+      const nextUrl = json.botUrl || json.wallet?.telegramBotUrl || '';
+      if (nextUrl) {
+        setTgBotUrl(nextUrl);
+        const link = document.createElement('a');
+        link.href = nextUrl;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      }
+    } catch {
+      // Keep current state gracefully
+    } finally {
+      setVerifyingTg(false);
+    }
+  }
 
   const totalTokensUsed = useMemo(() => {
     const modelSum = state.topModels.reduce((sum, m) => sum + (m.tokens || 0), 0);
@@ -119,14 +214,47 @@ export function DashboardView({
           </span>
         </div>
 
-        <p className="mt-1.5 font-mono text-xs text-[#064734] tabular-nums">
-          {estimateTokensFromBalance(state.balance).toLocaleString(
-            lang === 'id' ? 'id-ID' : 'en-US'
-          )}{' '}
-          <span className="font-sans text-[#52605A]">
-            {lang === 'id' ? 'estimasi token tersisa' : 'estimated tokens remaining'}
-          </span>
-        </p>
+        {/* Token Tersisa + Progress Bar (500K unverified / 1M verified, reset setiap 12 jam) */}
+        <div className="mt-3 max-w-sm space-y-2">
+          <div className="flex items-baseline justify-between gap-3">
+            <p className="font-mono text-xs font-semibold text-[#064734] tabular-nums">
+              {totalRemainingTokens.toLocaleString(lang === 'id' ? 'id-ID' : 'en-US')}{' '}
+              <span className="font-sans font-medium text-[#52605A]">
+                {lang === 'id' ? 'Token Tersisa' : 'Tokens Remaining'}
+              </span>
+            </p>
+            <span className="font-mono text-[11px] text-[#52605A] tabular-nums">
+              {formatCompactNumber(freeRemaining)} / {formatCompactNumber(freeLimit)}
+            </span>
+          </div>
+
+          <div
+            role="progressbar"
+            aria-valuenow={freeProgressPct}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-label={lang === 'id' ? 'Token Tersisa' : 'Tokens Remaining'}
+            className="h-2 w-full overflow-hidden rounded-full bg-[#E6F0EC]"
+          >
+            <div
+              className="h-full rounded-full bg-[#064734] transition-all duration-500"
+              style={{ width: `${freeProgressPct}%` }}
+            />
+          </div>
+
+          <p className="text-[11px] text-[#52605A] tabular-nums">
+            {formatResetCountdown(state.freeTokensResetAt, lang)}
+          </p>
+
+          {bonusRemaining > 0 && (
+            <div className="flex items-center justify-between gap-4 pt-1 text-xs">
+              <span className="font-medium text-[#52605A]">Bonus Token</span>
+              <span className="font-mono font-semibold text-[#064734] tabular-nums">
+                {formatCompactNumber(bonusRemaining)}
+              </span>
+            </div>
+          )}
+        </div>
 
         {/* 2. Action Buttons directly beneath Cerra Wallet */}
         <div className="mt-5 grid grid-cols-3 gap-2.5 sm:inline-flex sm:flex-wrap sm:gap-3">
@@ -158,6 +286,57 @@ export function DashboardView({
           </button>
         </div>
       </section>
+
+      {/* Card Verifikasi Telegram (hilang otomatis setelah terverifikasi) */}
+      {!telegramVerified && (
+        <section className="rounded-2xl border border-[#E2E4EC] bg-white p-5 sm:p-6">
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-3.5">
+              <img
+                src="/assets/aistudio/telegram.jpg"
+                alt="Telegram"
+                referrerPolicy="no-referrer"
+                className="h-11 w-11 shrink-0 rounded-xl object-cover shadow-xs"
+              />
+              <div className="min-w-0">
+                <h2 className="text-base font-semibold text-[#0D1F18]">
+                  Verifikasi Telegram
+                </h2>
+                <p className="mt-0.5 text-xs text-[#52605A] sm:text-sm">
+                  Verifikasi Telegram Untuk mendapatkan 20.000.000 Token Bonus
+                </p>
+                {telegramPending && (
+                  <p className="mt-1.5 text-xs font-medium text-[#52605A]">
+                    {tgBotUrl ? (
+                      <a
+                        href={tgBotUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="underline decoration-[#064734]/35 underline-offset-2 hover:text-[#064734]"
+                      >
+                        menunggu verifikasi
+                      </a>
+                    ) : (
+                      'menunggu verifikasi'
+                    )}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {!telegramPending && (
+              <button
+                type="button"
+                disabled={verifyingTg}
+                onClick={() => void handleStartTelegramVerify()}
+                className="inline-flex h-10 shrink-0 items-center justify-center rounded-full bg-[#064734] px-6 text-xs font-semibold text-[#F7F7FF] shadow-[0_6px_18px_-8px_rgba(6,71,52,0.5)] transition-all duration-150 hover:bg-[#043627] active:scale-[0.98] disabled:opacity-60 sm:text-sm"
+              >
+                {verifyingTg ? 'Memuat...' : 'Verifikasi'}
+              </button>
+            )}
+          </div>
+        </section>
+      )}
 
       {/* 3. Real-Time Animated 30-Day Spending Chart */}
       <section className="rounded-2xl border border-[#E2E4EC] bg-white p-5 sm:p-6">

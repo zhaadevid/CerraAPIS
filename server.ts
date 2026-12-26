@@ -7,15 +7,35 @@ import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 import { Resend } from 'resend';
 import {
+  FREE_TOKEN_RESET_INTERVAL_MS,
+  TELEGRAM_BONUS_TOKENS,
+  UNVERIFIED_FREE_TOKENS_LIMIT,
+  VERIFIED_FREE_TOKENS_LIMIT,
+  completeSupabaseTelegramVerification,
   consumeSupabaseResetSlug,
   createSupabaseResetSlug,
+  deleteSupabasePromoCode,
   deleteSupabaseResetSlug,
   findSupabaseResetSlug,
   findSupabaseUserByEmail,
+  getOrCreateSupabaseWalletByEmail,
+  getSupabaseAdminOverviewData,
+  incrementSupabasePromoCodeUsage,
+  insertSupabaseUsageLog,
+  getSupabasePublicLiveStats,
   isStrictEmail,
   isStrictResetSlug,
   isSupabaseConfigured,
+  listSupabasePromoCodes,
+  recordSupabaseDeposit,
+  startSupabaseTelegramVerification,
+  toggleSupabasePromoCode,
+  updateSupabaseWalletRow,
+  upsertSupabasePromoCode,
   upsertSupabaseUser,
+  type SupabaseDepositRow,
+  type SupabasePromoCodeRow,
+  type SupabaseWalletRow,
 } from './src/lib/supabaseServer.ts';
 
 dotenv.config();
@@ -346,7 +366,7 @@ function calculatePayAsYouGoIDR(inputTokens: number, outputTokens: number): numb
   return Math.max(1, Math.round(cost));
 }
 
-// Persistent server-side wallet & QRIS credit ledger
+// Persistent server-side wallet, 12h free token quota & Telegram bonus ledger
 interface WalletDepositRecord {
   id: string;
   reference: string;
@@ -356,14 +376,24 @@ interface WalletDepositRecord {
   status: 'completed' | 'pending';
 }
 
-const DEFAULT_FREE_TOKENS = 0;
+type TelegramVerificationStatus = 'unverified' | 'pending' | 'verified';
 
 interface WalletState {
   balanceIdr: number;
   totalSpendIdr: number;
   totalRequests: number;
   totalOutputTokens: number;
+  freeTokensLimit: number;
   freeTokensRemaining: number;
+  freeTokensResetAt: string;
+  bonusTokensRemaining: number;
+  bonusTokensClaimed: boolean;
+  telegramVerified: boolean;
+  telegramStatus: TelegramVerificationStatus;
+  telegramUserId: string | null;
+  telegramUsername: string | null;
+  telegramVerifyToken: string | null;
+  telegramVerifiedAt: string | null;
   creditedTransactionIds: string[];
   deposits: WalletDepositRecord[];
 }
@@ -379,44 +409,134 @@ const DATA_DIR = process.env.DATA_DIR?.trim()
   ? path.resolve(process.env.DATA_DIR.trim())
   : path.resolve(__dirname, '.data');
 const WALLET_FILE = path.resolve(DATA_DIR, 'wallet.json');
+const WALLETS_BY_USER_FILE = path.resolve(DATA_DIR, 'wallets-by-user.json');
 const ACCOUNT_FILE = path.resolve(DATA_DIR, 'account.json');
-if (!WALLET_FILE.startsWith(DATA_DIR + path.sep) || !ACCOUNT_FILE.startsWith(DATA_DIR + path.sep)) {
+if (
+  !WALLET_FILE.startsWith(DATA_DIR + path.sep) ||
+  !WALLETS_BY_USER_FILE.startsWith(DATA_DIR + path.sep) ||
+  !ACCOUNT_FILE.startsWith(DATA_DIR + path.sep)
+) {
   throw new Error('Invalid server data storage path.');
+}
+
+function createDefaultWalletState(): WalletState {
+  return {
+    balanceIdr: 0,
+    totalSpendIdr: 0,
+    totalRequests: 0,
+    totalOutputTokens: 0,
+    freeTokensLimit: UNVERIFIED_FREE_TOKENS_LIMIT,
+    freeTokensRemaining: UNVERIFIED_FREE_TOKENS_LIMIT,
+    freeTokensResetAt: new Date(Date.now() + FREE_TOKEN_RESET_INTERVAL_MS).toISOString(),
+    bonusTokensRemaining: 0,
+    bonusTokensClaimed: false,
+    telegramVerified: false,
+    telegramStatus: 'unverified',
+    telegramUserId: null,
+    telegramUsername: null,
+    telegramVerifyToken: null,
+    telegramVerifiedAt: null,
+    creditedTransactionIds: [],
+    deposits: [],
+  };
+}
+
+function normalizeWalletState(raw: Partial<WalletState> | null | undefined): {
+  wallet: WalletState;
+  changed: boolean;
+} {
+  const base = createDefaultWalletState();
+  if (!raw || typeof raw !== 'object') {
+    return { wallet: base, changed: true };
+  }
+
+  const telegramVerified = Boolean(raw.telegramVerified || raw.telegramStatus === 'verified');
+  const telegramStatus: TelegramVerificationStatus = telegramVerified
+    ? 'verified'
+    : raw.telegramStatus === 'pending'
+    ? 'pending'
+    : 'unverified';
+  const expectedLimit = telegramVerified
+    ? VERIFIED_FREE_TOKENS_LIMIT
+    : UNVERIFIED_FREE_TOKENS_LIMIT;
+
+  let changed = false;
+  const nowMs = Date.now();
+  const parsedResetMs =
+    typeof raw.freeTokensResetAt === 'string' ? Date.parse(raw.freeTokensResetAt) : NaN;
+  const hasValidQuota =
+    typeof raw.freeTokensLimit === 'number' &&
+    raw.freeTokensLimit > 0 &&
+    Number.isFinite(parsedResetMs) &&
+    parsedResetMs > 0;
+
+  let freeTokensRemaining =
+    typeof raw.freeTokensRemaining === 'number' && Number.isFinite(raw.freeTokensRemaining)
+      ? Math.max(0, Math.round(raw.freeTokensRemaining))
+      : expectedLimit;
+  let freeTokensResetAt =
+    Number.isFinite(parsedResetMs) && parsedResetMs > 0
+      ? new Date(parsedResetMs).toISOString()
+      : new Date(nowMs + FREE_TOKEN_RESET_INTERVAL_MS).toISOString();
+
+  if (!hasValidQuota || nowMs >= parsedResetMs) {
+    freeTokensRemaining = expectedLimit;
+    freeTokensResetAt = new Date(nowMs + FREE_TOKEN_RESET_INTERVAL_MS).toISOString();
+    changed = true;
+  } else if (raw.freeTokensLimit !== expectedLimit) {
+    freeTokensRemaining = Math.min(expectedLimit, freeTokensRemaining);
+    changed = true;
+  }
+
+  const wallet: WalletState = {
+    balanceIdr:
+      typeof raw.balanceIdr === 'number' && Number.isFinite(raw.balanceIdr)
+        ? Math.max(0, Math.round(raw.balanceIdr))
+        : 0,
+    totalSpendIdr:
+      typeof raw.totalSpendIdr === 'number' && Number.isFinite(raw.totalSpendIdr)
+        ? Math.max(0, Math.round(raw.totalSpendIdr))
+        : 0,
+    totalRequests:
+      typeof raw.totalRequests === 'number' && Number.isFinite(raw.totalRequests)
+        ? Math.max(0, Math.round(raw.totalRequests))
+        : 0,
+    totalOutputTokens:
+      typeof raw.totalOutputTokens === 'number' && Number.isFinite(raw.totalOutputTokens)
+        ? Math.max(0, Math.round(raw.totalOutputTokens))
+        : 0,
+    freeTokensLimit: expectedLimit,
+    freeTokensRemaining,
+    freeTokensResetAt,
+    bonusTokensRemaining:
+      typeof raw.bonusTokensRemaining === 'number' && Number.isFinite(raw.bonusTokensRemaining)
+        ? Math.max(0, Math.round(raw.bonusTokensRemaining))
+        : 0,
+    bonusTokensClaimed: Boolean(raw.bonusTokensClaimed),
+    telegramVerified,
+    telegramStatus,
+    telegramUserId: typeof raw.telegramUserId === 'string' ? raw.telegramUserId : null,
+    telegramUsername: typeof raw.telegramUsername === 'string' ? raw.telegramUsername : null,
+    telegramVerifyToken: typeof raw.telegramVerifyToken === 'string' ? raw.telegramVerifyToken : null,
+    telegramVerifiedAt: typeof raw.telegramVerifiedAt === 'string' ? raw.telegramVerifiedAt : null,
+    creditedTransactionIds: Array.isArray(raw.creditedTransactionIds)
+      ? raw.creditedTransactionIds.filter((x): x is string => typeof x === 'string')
+      : [],
+    deposits: Array.isArray(raw.deposits) ? raw.deposits : [],
+  };
+
+  return { wallet, changed };
 }
 
 function loadWalletState(): WalletState {
   try {
     if (!fs.existsSync(WALLET_FILE)) {
-      return {
-        balanceIdr: 0,
-        totalSpendIdr: 0,
-        totalRequests: 0,
-        totalOutputTokens: 0,
-        freeTokensRemaining: DEFAULT_FREE_TOKENS,
-        creditedTransactionIds: [],
-        deposits: [],
-      };
+      return createDefaultWalletState();
     }
     const parsed = JSON.parse(fs.readFileSync(WALLET_FILE, 'utf8')) as Partial<WalletState>;
-    return {
-      balanceIdr: typeof parsed.balanceIdr === 'number' && Number.isFinite(parsed.balanceIdr) ? Math.max(0, Math.round(parsed.balanceIdr)) : 0,
-      totalSpendIdr: typeof parsed.totalSpendIdr === 'number' && Number.isFinite(parsed.totalSpendIdr) ? Math.max(0, Math.round(parsed.totalSpendIdr)) : 0,
-      totalRequests: typeof parsed.totalRequests === 'number' && Number.isFinite(parsed.totalRequests) ? Math.max(0, Math.round(parsed.totalRequests)) : 0,
-      totalOutputTokens: typeof parsed.totalOutputTokens === 'number' && Number.isFinite(parsed.totalOutputTokens) ? Math.max(0, Math.round(parsed.totalOutputTokens)) : 0,
-      freeTokensRemaining: 0,
-      creditedTransactionIds: Array.isArray(parsed.creditedTransactionIds) ? parsed.creditedTransactionIds.filter((x): x is string => typeof x === 'string') : [],
-      deposits: Array.isArray(parsed.deposits) ? parsed.deposits : [],
-    };
+    return normalizeWalletState(parsed).wallet;
   } catch {
-    return {
-      balanceIdr: 0,
-      totalSpendIdr: 0,
-      totalRequests: 0,
-      totalOutputTokens: 0,
-      freeTokensRemaining: DEFAULT_FREE_TOKENS,
-      creditedTransactionIds: [],
-      deposits: [],
-    };
+    return createDefaultWalletState();
   }
 }
 
@@ -428,46 +548,405 @@ function saveWalletState(wallet: WalletState): void {
   fs.renameSync(tmp, WALLET_FILE);
 }
 
+function loadWalletsByEmail(): Record<string, WalletState> {
+  try {
+    if (!fs.existsSync(WALLETS_BY_USER_FILE)) return {};
+    const parsed = JSON.parse(fs.readFileSync(WALLETS_BY_USER_FILE, 'utf8')) as Record<
+      string,
+      Partial<WalletState>
+    >;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const out: Record<string, WalletState> = {};
+    for (const [email, w] of Object.entries(parsed)) {
+      if (email && w && typeof w === 'object') {
+        out[email.toLowerCase()] = normalizeWalletState(w).wallet;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveWalletsByEmail(map: Record<string, WalletState>): void {
+  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+  const tmp = path.resolve(DATA_DIR, `wallets-by-user.${process.pid}.${Date.now()}.tmp`);
+  if (!tmp.startsWith(DATA_DIR + path.sep)) throw new Error('Invalid temp wallets path.');
+  fs.writeFileSync(tmp, JSON.stringify(map, null, 2), { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmp, WALLETS_BY_USER_FILE);
+}
+
 let walletStore: WalletState = loadWalletState();
+let walletsByEmailStore: Record<string, WalletState> = loadWalletsByEmail();
 const pendingQrisInvoices = new Map<
   string,
   { amount: number; creditedAmount: number; promoCode?: string; discount?: number; createdAt: number }
 >();
 
+let cachedTelegramBotUsername =
+  process.env.TELEGRAM_BOT_USERNAME?.trim().replace(/^@/, '') || '';
+
+async function resolveTelegramBotUsername(): Promise<string> {
+  if (cachedTelegramBotUsername) return cachedTelegramBotUsername;
+  const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  if (!botToken) return '';
+  try {
+    const r = await fetch(`https://api.telegram.org/bot${botToken}/getMe`, {
+      signal: AbortSignal.timeout(5000),
+    });
+    const j = (await r.json().catch(() => null)) as {
+      ok?: boolean;
+      result?: { username?: string };
+    } | null;
+    if (j?.ok && j.result?.username) {
+      cachedTelegramBotUsername = j.result.username.replace(/^@/, '').trim();
+      return cachedTelegramBotUsername;
+    }
+  } catch {
+    // Non-fatal fallback
+  }
+  return '';
+}
+
+function buildTelegramBotUrl(botUsername: string, verifyToken?: string | null): string {
+  const cleanUser = botUsername.replace(/^@/, '').trim();
+  if (!cleanUser) return '';
+  if (verifyToken) {
+    return `https://t.me/${cleanUser}?start=${encodeURIComponent(verifyToken)}`;
+  }
+  return `https://t.me/${cleanUser}`;
+}
+
+function getAvailablePaidTokens(balanceIdr: number): number {
+  if (!Number.isFinite(balanceIdr) || balanceIdr <= 0) return 0;
+  return Math.max(0, Math.floor((balanceIdr / 67.5) * 1000));
+}
+
 function getAvailableTokens(w: WalletState): number {
-  if (!Number.isFinite(w.balanceIdr) || w.balanceIdr <= 0) return 0;
-  return Math.max(0, Math.floor((w.balanceIdr / 67.5) * 1000));
+  return Math.max(0, w.freeTokensRemaining) + getAvailablePaidTokens(w.balanceIdr);
 }
 
-function toPublicWallet(w: WalletState) {
+function toPublicWallet(w: WalletState, botUsername = cachedTelegramBotUsername) {
+  const normalized = normalizeWalletState(w).wallet;
   return {
-    balance: w.balanceIdr,
-    totalSpend: w.totalSpendIdr,
-    totalRequests: w.totalRequests,
-    totalOutputTokens: w.totalOutputTokens,
-    freeTokensRemaining: w.freeTokensRemaining,
-    tokensRemaining: getAvailableTokens(w),
-    deposits: w.deposits,
+    balance: normalized.balanceIdr,
+    totalSpend: normalized.totalSpendIdr,
+    totalRequests: normalized.totalRequests,
+    totalOutputTokens: normalized.totalOutputTokens,
+    freeTokensLimit: normalized.freeTokensLimit,
+    freeTokensRemaining: normalized.freeTokensRemaining,
+    freeTokensResetAt: normalized.freeTokensResetAt,
+    bonusTokensRemaining: normalized.bonusTokensRemaining,
+    bonusTokensLimit: TELEGRAM_BONUS_TOKENS,
+    bonusTokensClaimed: normalized.bonusTokensClaimed,
+    telegramVerified: normalized.telegramVerified,
+    telegramStatus: normalized.telegramStatus,
+    telegramBotUrl:
+      normalized.telegramStatus === 'pending' && normalized.telegramVerifyToken && botUsername
+        ? buildTelegramBotUrl(botUsername, normalized.telegramVerifyToken)
+        : undefined,
+    tokensRemaining: getAvailableTokens(normalized),
+    deposits: normalized.deposits,
   };
 }
 
-function deductWalletUsage(costIdr: number, outputTokens: number, freeTokensUsed = 0) {
-  const safeCost = Math.max(0, Math.round(costIdr));
-  const safeOut = Math.max(0, Math.round(outputTokens));
-  const safeFreeUsed = Math.max(0, Math.round(freeTokensUsed));
-  walletStore = {
-    ...walletStore,
-    balanceIdr: Math.max(0, walletStore.balanceIdr - safeCost),
-    totalSpendIdr: walletStore.totalSpendIdr + safeCost,
-    totalRequests: walletStore.totalRequests + 1,
-    totalOutputTokens: walletStore.totalOutputTokens + safeOut,
-    freeTokensRemaining: Math.max(0, walletStore.freeTokensRemaining - safeFreeUsed),
-  };
+function supabaseRowToWalletState(
+  row: SupabaseWalletRow,
+  deposits: SupabaseDepositRow[] = []
+): WalletState {
+  const verified = Boolean(row.telegram_verified || row.telegram_status === 'verified');
+  return normalizeWalletState({
+    balanceIdr: Number(row.balance_idr) || 0,
+    totalSpendIdr: Number(row.total_spend_idr) || 0,
+    totalRequests: Number(row.total_requests) || 0,
+    totalOutputTokens: Number(row.total_output_tokens) || 0,
+    freeTokensLimit:
+      Number(row.free_tokens_limit) ||
+      (verified ? VERIFIED_FREE_TOKENS_LIMIT : UNVERIFIED_FREE_TOKENS_LIMIT),
+    freeTokensRemaining: Number(row.free_tokens_remaining) || 0,
+    freeTokensResetAt: row.free_tokens_reset_at,
+    bonusTokensRemaining: Number(row.bonus_tokens_remaining) || 0,
+    bonusTokensClaimed: Boolean(row.bonus_tokens_claimed),
+    telegramVerified: verified,
+    telegramStatus: verified
+      ? 'verified'
+      : row.telegram_status === 'pending'
+      ? 'pending'
+      : 'unverified',
+    telegramUserId: row.telegram_user_id,
+    telegramUsername: row.telegram_username,
+    telegramVerifyToken: row.telegram_verify_token,
+    telegramVerifiedAt: row.telegram_verified_at,
+    creditedTransactionIds: deposits.map((d) => d.reference),
+    deposits: deposits.map((d) => ({
+      id: d.id,
+      reference: d.reference,
+      date: d.created_at,
+      method: d.method,
+      amount: Number(d.amount_idr) || 0,
+      status: d.status === 'pending' ? 'pending' : 'completed',
+    })),
+  }).wallet;
+}
+
+interface ResolvedWalletContext {
+  storage: 'supabase' | 'local-user' | 'local-default';
+  email: string | null;
+  supabaseUserId?: string;
+  wallet: WalletState;
+}
+
+function getSessionEmailFromReq(req: express.Request): string | null {
+  try {
+    const cookies = parseCookiesMap(req.header('cookie'));
+    const session = verifySignedSessionToken(cookies[SESSION_COOKIE_NAME]);
+    return session?.email ? session.email.trim().toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveWalletContext(
+  req: express.Request,
+  fallbackEmail?: string | null
+): Promise<ResolvedWalletContext> {
+  const email = getSessionEmailFromReq(req) || (fallbackEmail ? fallbackEmail.trim().toLowerCase() : null);
+
+  if (email && isSupabaseConfigured()) {
+    try {
+      const bundle = await getOrCreateSupabaseWalletByEmail(email);
+      if (bundle) {
+        return {
+          storage: 'supabase',
+          email,
+          supabaseUserId: bundle.user.id,
+          wallet: supabaseRowToWalletState(bundle.wallet, bundle.deposits),
+        };
+      }
+    } catch {
+      // Fall back to local user wallet if DB temporarily unavailable
+    }
+  }
+
+  if (email) {
+    const existing = walletsByEmailStore[email];
+    if (!existing) {
+      const created = createDefaultWalletState();
+      walletsByEmailStore[email] = created;
+      try {
+        saveWalletsByEmail(walletsByEmailStore);
+      } catch {
+        // Non-fatal
+      }
+      return { storage: 'local-user', email, wallet: created };
+    }
+    const { wallet, changed } = normalizeWalletState(existing);
+    if (changed) {
+      walletsByEmailStore[email] = wallet;
+      try {
+        saveWalletsByEmail(walletsByEmailStore);
+      } catch {
+        // Non-fatal
+      }
+    }
+    return { storage: 'local-user', email, wallet };
+  }
+
+  const { wallet, changed } = normalizeWalletState(walletStore);
+  if (changed) {
+    walletStore = wallet;
+    try {
+      saveWalletState(walletStore);
+    } catch {
+      // Non-fatal
+    }
+  }
+  return { storage: 'local-default', email: null, wallet };
+}
+
+async function persistWalletForContext(ctx: ResolvedWalletContext, nextWallet: WalletState): Promise<WalletState> {
+  const normalized = normalizeWalletState(nextWallet).wallet;
+  if (ctx.storage === 'supabase' && ctx.supabaseUserId) {
+    const updated = await updateSupabaseWalletRow(ctx.supabaseUserId, {
+      balance_idr: normalized.balanceIdr,
+      total_spend_idr: normalized.totalSpendIdr,
+      total_requests: normalized.totalRequests,
+      total_output_tokens: normalized.totalOutputTokens,
+      tokens_remaining: getAvailableTokens(normalized),
+      free_tokens_limit: normalized.freeTokensLimit,
+      free_tokens_remaining: normalized.freeTokensRemaining,
+      free_tokens_reset_at: normalized.freeTokensResetAt,
+      bonus_tokens_remaining: normalized.bonusTokensRemaining,
+      bonus_tokens_claimed: normalized.bonusTokensClaimed,
+      telegram_verified: normalized.telegramVerified,
+      telegram_status: normalized.telegramStatus,
+      telegram_user_id: normalized.telegramUserId,
+      telegram_username: normalized.telegramUsername,
+      telegram_verify_token: normalized.telegramVerifyToken,
+      telegram_verified_at: normalized.telegramVerifiedAt,
+    });
+    if (updated) {
+      return supabaseRowToWalletState(updated, []);
+    }
+  }
+
+  if (ctx.storage === 'local-user' && ctx.email) {
+    walletsByEmailStore[ctx.email] = normalized;
+    try {
+      saveWalletsByEmail(walletsByEmailStore);
+    } catch {
+      // Non-fatal
+    }
+    return normalized;
+  }
+
+  walletStore = normalized;
   try {
     saveWalletState(walletStore);
   } catch {
-    // Non-fatal persistence fallback in memory
+    // Non-fatal
   }
+  return normalized;
+}
+
+interface StoredUsageEvent {
+  id: string;
+  email: string;
+  modelId: string;
+  provider: string;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  costIdr: number;
+  billingMode: 'bonus-token' | 'free-chat' | 'pay-as-you-go';
+  createdAt: string;
+}
+
+const ADMIN_USAGE_FILE = path.resolve(DATA_DIR, 'admin-usage.json');
+
+function loadLocalUsageEvents(): StoredUsageEvent[] {
+  try {
+    if (!fs.existsSync(ADMIN_USAGE_FILE)) return [];
+    const parsed = JSON.parse(fs.readFileSync(ADMIN_USAGE_FILE, 'utf8'));
+    if (!Array.isArray(parsed)) return [];
+    return parsed.slice(0, 1000);
+  } catch {
+    return [];
+  }
+}
+
+let usageEventsCache: StoredUsageEvent[] = loadLocalUsageEvents();
+
+function recordServerUsageEvent(input: {
+  ctx: ResolvedWalletContext;
+  modelId?: string;
+  provider?: string;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  costIdr: number;
+  billingMode: 'bonus-token' | 'free-chat' | 'pay-as-you-go';
+}) {
+  const modelId = (input.modelId || 'cerra-ai').slice(0, 120);
+  const provider = (input.provider || (modelId.includes('/') ? modelId.split('/')[0] : 'Cerra AI')).slice(0, 80);
+  const event: StoredUsageEvent = {
+    id: `use_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    email: input.ctx.email || 'guest',
+    modelId,
+    provider,
+    inputTokens: input.inputTokens,
+    outputTokens: input.outputTokens,
+    totalTokens: input.totalTokens,
+    costIdr: input.costIdr,
+    billingMode: input.billingMode,
+    createdAt: new Date().toISOString(),
+  };
+  usageEventsCache = [event, ...usageEventsCache].slice(0, 1000);
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+    const tmp = path.resolve(DATA_DIR, `admin-usage.${process.pid}.${Date.now()}.tmp`);
+    if (tmp.startsWith(DATA_DIR + path.sep)) {
+      fs.writeFileSync(tmp, JSON.stringify(usageEventsCache, null, 2), { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmp, ADMIN_USAGE_FILE);
+    }
+  } catch {
+    // Non-fatal usage buffer write error
+  }
+  if (input.ctx.storage === 'supabase' && input.ctx.supabaseUserId) {
+    void insertSupabaseUsageLog({
+      userId: input.ctx.supabaseUserId,
+      modelId,
+      provider,
+      inputTokens: input.inputTokens,
+      outputTokens: input.outputTokens,
+      totalTokens: input.totalTokens,
+      costIdr: input.costIdr,
+    }).catch(() => {});
+  }
+}
+
+async function deductTokensForContext(
+  ctx: ResolvedWalletContext,
+  inputTokens: number,
+  outputTokens: number,
+  meta?: { modelId?: string; provider?: string }
+): Promise<{
+  costIdr: number;
+  billingMode: 'bonus-token' | 'free-chat' | 'pay-as-you-go';
+  wallet: WalletState;
+}> {
+  const safeIn = Math.max(0, Math.round(inputTokens));
+  const safeOut = Math.max(0, Math.round(outputTokens));
+  const totalTokens = Math.max(1, safeIn + safeOut);
+
+  const current = normalizeWalletState(ctx.wallet).wallet;
+  let remainingToCharge = totalTokens;
+
+  // 1. Consume 20M Bonus Tokens first (until limit 20.000.000 hits 0, then bonus disappears)
+  const bonusUsed = Math.min(current.bonusTokensRemaining, remainingToCharge);
+  const nextBonus = Math.max(0, current.bonusTokensRemaining - bonusUsed);
+  remainingToCharge -= bonusUsed;
+
+  // 2. Consume 12-hour recurring Free Tokens (500K unverified / 1M verified)
+  const freeUsed = Math.min(current.freeTokensRemaining, remainingToCharge);
+  const nextFree = Math.max(0, current.freeTokensRemaining - freeUsed);
+  remainingToCharge -= freeUsed;
+
+  // 3. Consume PAYG IDR balance if any tokens overflow both bonus & free quotas
+  let costIdr = 0;
+  if (remainingToCharge > 0 && current.balanceIdr > 0) {
+    const ratio = remainingToCharge / totalTokens;
+    costIdr = calculatePayAsYouGoIDR(
+      Math.max(1, Math.round(safeIn * ratio)),
+      Math.max(1, Math.round(safeOut * ratio))
+    );
+  }
+
+  const billingMode: 'bonus-token' | 'free-chat' | 'pay-as-you-go' =
+    costIdr > 0 ? 'pay-as-you-go' : bonusUsed > 0 ? 'bonus-token' : 'free-chat';
+
+  const nextWallet: WalletState = {
+    ...current,
+    balanceIdr: Math.max(0, current.balanceIdr - costIdr),
+    totalSpendIdr: current.totalSpendIdr + costIdr,
+    totalRequests: current.totalRequests + 1,
+    totalOutputTokens: current.totalOutputTokens + safeOut,
+    bonusTokensRemaining: nextBonus,
+    freeTokensRemaining: nextFree,
+  };
+
+  const saved = await persistWalletForContext(ctx, nextWallet);
+  recordServerUsageEvent({
+    ctx,
+    modelId: meta?.modelId,
+    provider: meta?.provider,
+    inputTokens: safeIn,
+    outputTokens: safeOut,
+    totalTokens,
+    costIdr,
+    billingMode,
+  });
+  return { costIdr, billingMode, wallet: saved };
 }
 
 function loadAccountAuth(): AccountAuthState | null {
@@ -1301,6 +1780,38 @@ async function fetchAllFreeModels(): Promise<CerraModel[]> {
     merged.push(sensenovaImageModel);
   }
 
+  // Always include curated OpenRouter TTS model fish-audio/s3-pro:free
+  const fishAudioS3ProModel: CerraModel = {
+    id: 'fish-audio/s3-pro:free',
+    name: 'Fish Audio S3 Pro',
+    provider: 'fish-audio',
+    group: 'fish-audio',
+    source: 'openrouter',
+    description:
+      'Model Text-to-Speech (TTS) flagship latensi rendah dengan artikulasi natural, akurat untuk angka dan nama, serta mendukung 60+ bahasa termasuk Bahasa Indonesia.',
+    contextLength: 65536,
+    maxOutputTokens: null,
+    inputPrice: '0',
+    outputPrice: '0',
+    tier: 'free',
+    status: getRuntimeMaintenanceUntil('fish-audio/s3-pro:free')
+      ? 'maintenance'
+      : 'active',
+    maintenanceUntil: getRuntimeMaintenanceUntil('fish-audio/s3-pro:free') ?? null,
+    inputModalities: ['text'],
+    outputModalities: ['audio'],
+    capabilities: ['tts', 'audio'],
+    created: 1766620800,
+  };
+  if (
+    !seenIds.has(fishAudioS3ProModel.id) &&
+    !seenCanonical.has(canonicalModelKey(fishAudioS3ProModel.id))
+  ) {
+    seenIds.add(fishAudioS3ProModel.id);
+    seenCanonical.add(canonicalModelKey(fishAudioS3ProModel.id));
+    merged.push(fishAudioS3ProModel);
+  }
+
   merged.sort((a, b) => {
     if (a.tier !== b.tier) return a.tier === 'paid' ? -1 : 1;
     const groupCmp = formatGroupLabel(a.group).localeCompare(formatGroupLabel(b.group));
@@ -1366,6 +1877,7 @@ interface StoredApiKey {
   prefix: string;
   last4: string;
   keyHash: string;
+  ownerEmail?: string | null;
   rateLimitPerMin: number | null;
   expiresAt: string | null;
   createdAt: string;
@@ -1481,6 +1993,8 @@ function authenticateGatewayRequest(req: express.Request): {
   retryAfterSec?: number;
   rateLimit?: number | null;
   rateRemaining?: number | null;
+  ownerEmail?: string | null;
+  keyId?: string;
 } {
   sweepExpiredApiKeys();
   const token = extractRequestApiKey(req);
@@ -1582,17 +2096,12 @@ function authenticateGatewayRequest(req: express.Request): {
       rateRemaining = Math.max(0, match.rateLimitPerMin - recent.length);
     }
 
-    match.requestCount += 1;
-    match.lastUsedAt = new Date(nowMs).toISOString();
-    try {
-      saveStoredApiKeys(apiKeysStore);
-    } catch {
-      // Non-fatal usage counter persistence error
-    }
     return {
       ok: true,
       rateLimit: match.rateLimitPerMin,
       rateRemaining,
+      ownerEmail: match.ownerEmail ?? null,
+      keyId: match.id,
     };
   }
 
@@ -1608,6 +2117,19 @@ function authenticateGatewayRequest(req: express.Request): {
     code: 'missing_api_key',
     error: 'API key wajib disertakan melalui header Authorization: Bearer <api_key> atau X-API-Key.',
   };
+}
+
+function recordSuccessfulApiKeyUsage(keyId?: string): void {
+  if (!keyId) return;
+  const match = apiKeysStore.find((k) => k.id === keyId);
+  if (!match) return;
+  match.requestCount += 1;
+  match.lastUsedAt = new Date().toISOString();
+  try {
+    saveStoredApiKeys(apiKeysStore);
+  } catch {
+    // Non-fatal usage counter persistence error
+  }
 }
 
 function applyGatewayAuthHeaders(
@@ -1646,11 +2168,15 @@ app.use('/api/v1', (req, res, next) => {
   next();
 });
 
-// API Key management routes (server stores SHA-256 hash only)
-app.get('/api/keys', (_req, res) => {
+// API Key management routes (server stores SHA-256 hash only, scoped per user session)
+app.get('/api/keys', (req, res) => {
   sweepExpiredApiKeys();
+  const sessionEmail = getSessionEmailFromReq(req);
+  const visibleKeys = sessionEmail
+    ? apiKeysStore.filter((k) => k.ownerEmail === sessionEmail)
+    : apiKeysStore.filter((k) => !k.ownerEmail);
   res.json({
-    items: apiKeysStore.map(toPublicApiKey),
+    items: visibleKeys.map(toPublicApiKey),
   });
 });
 
@@ -1697,6 +2223,7 @@ app.post('/api/keys', (req, res) => {
     prefix,
     last4,
     keyHash: hashApiKey(secretKey),
+    ownerEmail: getSessionEmailFromReq(req),
     rateLimitPerMin,
     expiresAt,
     createdAt: new Date().toISOString(),
@@ -1726,9 +2253,14 @@ app.post('/api/keys/:id/toggle', (req, res) => {
     return;
   }
   sweepExpiredApiKeys();
+  const sessionEmail = getSessionEmailFromReq(req);
   const target = apiKeysStore.find((k) => k.id === id);
   if (!target) {
     res.status(404).json({ error: 'API key tidak ditemukan.' });
+    return;
+  }
+  if (target.ownerEmail && target.ownerEmail !== sessionEmail) {
+    res.status(403).json({ error: 'Anda tidak memiliki izin mengubah API key ini.' });
     return;
   }
   if (isKeyExpired(target)) {
@@ -1755,12 +2287,17 @@ app.delete('/api/keys/:id', (req, res) => {
     res.status(400).json({ error: 'ID API key tidak valid.' });
     return;
   }
-  const before = apiKeysStore.length;
-  apiKeysStore = apiKeysStore.filter((k) => k.id !== id);
-  if (apiKeysStore.length === before) {
+  const sessionEmail = getSessionEmailFromReq(req);
+  const target = apiKeysStore.find((k) => k.id === id);
+  if (!target) {
     res.status(404).json({ error: 'API key tidak ditemukan.' });
     return;
   }
+  if (target.ownerEmail && target.ownerEmail !== sessionEmail) {
+    res.status(403).json({ error: 'Anda tidak memiliki izin menghapus API key ini.' });
+    return;
+  }
+  apiKeysStore = apiKeysStore.filter((k) => k.id !== id);
   rateLimitBuckets.delete(id);
   try {
     saveStoredApiKeys(apiKeysStore);
@@ -1908,6 +2445,7 @@ app.get('/api/v1/models', async (req, res) => {
       seenPublicIds.add(publicId);
       return true;
     });
+    recordSuccessfulApiKeyUsage(auth.keyId);
     res.json({
       object: 'list',
       data: publicModels.map((m) => ({
@@ -1993,6 +2531,7 @@ app.get(/^\/api\/v1\/models\/(.+)$/, async (req, res) => {
       return;
     }
     applyGatewayAuthHeaders(res, auth);
+    recordSuccessfulApiKeyUsage(auth.keyId);
     res.json({
       id: stripFreeSuffix(m.id),
       object: 'model',
@@ -2387,9 +2926,347 @@ app.post('/api/auth/request-reset', async (req, res) => {
   }
 });
 
-app.get('/api/wallet', (_req, res) => {
-  res.json(toPublicWallet(walletStore));
+app.get('/api/wallet', async (req, res) => {
+  await resolveTelegramBotUsername().catch(() => '');
+  const ctx = await resolveWalletContext(req);
+  res.json(toPublicWallet(ctx.wallet));
 });
+
+// Telegram Bot Verification Endpoints (Server-Authoritative, Single-Claim)
+async function sendTelegramBotMessage(chatId: number | string, text: string): Promise<void> {
+  const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  if (!botToken) return;
+  try {
+    await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: chatId,
+        text,
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+  } catch {
+    // Non-fatal Telegram delivery failure
+  }
+}
+
+function isLocalTelegramUserVerified(telegramUserId: string): boolean {
+  const clean = telegramUserId.trim();
+  if (!clean) return false;
+  if (walletStore.telegramVerified && walletStore.telegramUserId === clean) return true;
+  for (const w of Object.values(walletsByEmailStore)) {
+    if (w.telegramVerified && w.telegramUserId === clean) return true;
+  }
+  return false;
+}
+
+function completeLocalTelegramVerification(input: {
+  verifyToken: string;
+  telegramUserId: string;
+  telegramUsername?: string | null;
+}): 'verified' | 'already_verified' | 'not_found' {
+  const cleanTgId = input.telegramUserId.trim();
+  const cleanToken = input.verifyToken.trim();
+  if (!cleanTgId) return 'not_found';
+
+  if (isLocalTelegramUserVerified(cleanTgId)) {
+    return 'already_verified';
+  }
+  if (!cleanToken) return 'not_found';
+
+  const nowIso = new Date().toISOString();
+  const resetIso = new Date(Date.now() + FREE_TOKEN_RESET_INTERVAL_MS).toISOString();
+
+  // Check per-user local wallets first
+  for (const [email, w] of Object.entries(walletsByEmailStore)) {
+    if (w.telegramVerifyToken === cleanToken) {
+      if (w.telegramVerified || w.telegramStatus === 'verified') {
+        return 'already_verified';
+      }
+      walletsByEmailStore[email] = {
+        ...w,
+        telegramVerified: true,
+        telegramStatus: 'verified',
+        telegramUserId: cleanTgId,
+        telegramUsername: input.telegramUsername || null,
+        telegramVerifiedAt: nowIso,
+        bonusTokensRemaining: TELEGRAM_BONUS_TOKENS,
+        bonusTokensClaimed: true,
+        freeTokensLimit: VERIFIED_FREE_TOKENS_LIMIT,
+        freeTokensRemaining: VERIFIED_FREE_TOKENS_LIMIT,
+        freeTokensResetAt: resetIso,
+      };
+      try {
+        saveWalletsByEmail(walletsByEmailStore);
+      } catch {
+        // Non-fatal
+      }
+      return 'verified';
+    }
+  }
+
+  // Fallback default local wallet
+  if (walletStore.telegramVerifyToken === cleanToken) {
+    if (walletStore.telegramVerified || walletStore.telegramStatus === 'verified') {
+      return 'already_verified';
+    }
+    walletStore = {
+      ...walletStore,
+      telegramVerified: true,
+      telegramStatus: 'verified',
+      telegramUserId: cleanTgId,
+      telegramUsername: input.telegramUsername || null,
+      telegramVerifiedAt: nowIso,
+      bonusTokensRemaining: TELEGRAM_BONUS_TOKENS,
+      bonusTokensClaimed: true,
+      freeTokensLimit: VERIFIED_FREE_TOKENS_LIMIT,
+      freeTokensRemaining: VERIFIED_FREE_TOKENS_LIMIT,
+      freeTokensResetAt: resetIso,
+    };
+    try {
+      saveWalletState(walletStore);
+    } catch {
+      // Non-fatal
+    }
+    return 'verified';
+  }
+
+  return 'not_found';
+}
+
+interface TelegramUpdatePayload {
+  update_id?: number;
+  message?: {
+    message_id?: number;
+    from?: { id?: number | string; username?: string; first_name?: string };
+    chat?: { id?: number | string; type?: string };
+    text?: string;
+  };
+}
+
+async function processTelegramUpdate(update: TelegramUpdatePayload): Promise<void> {
+  const msg = update?.message;
+  const chatId = msg?.chat?.id;
+  const tgUserIdRaw = msg?.from?.id;
+  const text = typeof msg?.text === 'string' ? msg.text.trim() : '';
+  if (!chatId || !tgUserIdRaw || !text) return;
+
+  if (!text.startsWith('/start')) return;
+  const telegramUserId = String(tgUserIdRaw).trim();
+  const telegramUsername = msg?.from?.username ? String(msg.from.username).trim() : null;
+  const parts = text.split(/\s+/);
+  const startToken = (parts[1] || '').trim();
+
+  if (isSupabaseConfigured()) {
+    try {
+      const outcome = await completeSupabaseTelegramVerification({
+        verifyToken: startToken,
+        telegramUserId,
+        telegramUsername,
+      });
+      if (outcome.status === 'already_verified') {
+        await sendTelegramBotMessage(chatId, '✅ Your account has already been verified. ');
+        return;
+      }
+      if (outcome.status === 'verified') {
+        await sendTelegramBotMessage(
+          chatId,
+          'Selamat Kamu Mendapatkan 20.000.000 Token\nCek Akun Mu Sekarang🥳'
+        );
+        return;
+      }
+    } catch (err) {
+      console.error('Supabase Telegram verify error:', err);
+    }
+  }
+
+  const localOutcome = completeLocalTelegramVerification({
+    verifyToken: startToken,
+    telegramUserId,
+    telegramUsername,
+  });
+
+  if (localOutcome === 'already_verified') {
+    await sendTelegramBotMessage(chatId, '✅ Your account has already been verified. ');
+    return;
+  }
+  if (localOutcome === 'verified') {
+    await sendTelegramBotMessage(
+      chatId,
+      'Selamat Kamu Mendapatkan 20.000.000 Token\nCek Akun Mu Sekarang🥳'
+    );
+    return;
+  }
+
+  await sendTelegramBotMessage(
+    chatId,
+    'Silakan klik tombol "Verifikasi" di dashboard Cerra API terlebih dahulu untuk mendapatkan tautan verifikasi akun Anda.'
+  );
+}
+
+app.get('/api/telegram/status', async (req, res) => {
+  const botUsername = await resolveTelegramBotUsername();
+  const ctx = await resolveWalletContext(req);
+  const w = toPublicWallet(ctx.wallet, botUsername);
+  res.json({
+    ok: true,
+    botConfigured: Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim()),
+    botUsername: botUsername || null,
+    botUrl: w.telegramBotUrl || (botUsername ? buildTelegramBotUrl(botUsername) : null),
+    telegramVerified: w.telegramVerified,
+    telegramStatus: w.telegramStatus,
+    wallet: w,
+  });
+});
+
+app.post('/api/telegram/start-verification', async (req, res) => {
+  const botUsername = await resolveTelegramBotUsername();
+  const ctx = await resolveWalletContext(req);
+
+  if (ctx.wallet.telegramVerified || ctx.wallet.telegramStatus === 'verified') {
+    res.json({
+      ok: true,
+      alreadyVerified: true,
+      telegramStatus: 'verified',
+      botUsername: botUsername || null,
+      botUrl: null,
+      wallet: toPublicWallet(ctx.wallet, botUsername),
+    });
+    return;
+  }
+
+  const verifyToken =
+    ctx.wallet.telegramVerifyToken || crypto.randomBytes(16).toString('base64url');
+
+  if (ctx.storage === 'supabase' && ctx.email) {
+    try {
+      const supa = await startSupabaseTelegramVerification({
+        email: ctx.email,
+        verifyToken,
+      });
+      if (supa.alreadyVerified && supa.wallet) {
+        res.json({
+          ok: true,
+          alreadyVerified: true,
+          telegramStatus: 'verified',
+          botUsername: botUsername || null,
+          botUrl: null,
+          wallet: toPublicWallet(supabaseRowToWalletState(supa.wallet), botUsername),
+        });
+        return;
+      }
+      if (supa.wallet) {
+        const publicW = toPublicWallet(supabaseRowToWalletState(supa.wallet), botUsername);
+        const botUrl = botUsername ? buildTelegramBotUrl(botUsername, verifyToken) : '';
+        res.json({
+          ok: true,
+          alreadyVerified: false,
+          telegramStatus: 'pending',
+          token: verifyToken,
+          botUsername: botUsername || null,
+          botUrl: botUrl || null,
+          wallet: publicW,
+        });
+        return;
+      }
+    } catch (err) {
+      console.error('Supabase start-verification error:', err);
+    }
+  }
+
+  const saved = await persistWalletForContext(ctx, {
+    ...ctx.wallet,
+    telegramStatus: 'pending',
+    telegramVerifyToken: verifyToken,
+  });
+  const botUrl = botUsername ? buildTelegramBotUrl(botUsername, verifyToken) : '';
+  res.json({
+    ok: true,
+    alreadyVerified: false,
+    telegramStatus: 'pending',
+    token: verifyToken,
+    botUsername: botUsername || null,
+    botUrl: botUrl || null,
+    wallet: toPublicWallet(saved, botUsername),
+  });
+});
+
+app.post('/api/telegram/webhook', async (req, res) => {
+  const webhookSecret = process.env.TELEGRAM_WEBHOOK_SECRET?.trim();
+  if (webhookSecret) {
+    const provided = req.header('x-telegram-bot-api-secret-token')?.trim() || '';
+    const expectedBuf = Buffer.from(webhookSecret, 'utf8');
+    const providedBuf = Buffer.from(provided, 'utf8');
+    if (
+      expectedBuf.length !== providedBuf.length ||
+      !crypto.timingSafeEqual(expectedBuf, providedBuf)
+    ) {
+      res.status(401).json({ error: 'Invalid Telegram webhook secret.' });
+      return;
+    }
+  }
+
+  const update = req.body as TelegramUpdatePayload;
+  await processTelegramUpdate(update).catch((err) => {
+    console.error('Telegram webhook processing error:', err);
+  });
+  res.json({ ok: true });
+});
+
+async function startTelegramBotPollerIfNeeded(): Promise<void> {
+  const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+  if (!botToken) return;
+
+  await resolveTelegramBotUsername().catch(() => '');
+
+  try {
+    const infoRes = await fetch(`https://api.telegram.org/bot${botToken}/getWebhookInfo`, {
+      signal: AbortSignal.timeout(5000),
+    });
+    const infoJson = (await infoRes.json().catch(() => null)) as {
+      ok?: boolean;
+      result?: { url?: string };
+    } | null;
+    if (infoJson?.ok && infoJson.result?.url) {
+      // Webhook is active on Telegram — do not poll getUpdates to avoid 409 conflict
+      return;
+    }
+  } catch {
+    return;
+  }
+
+  let offset = 0;
+  const pollLoop = async () => {
+    while (true) {
+      try {
+        const res = await fetch(
+          `https://api.telegram.org/bot${botToken}/getUpdates?offset=${offset}&timeout=25&allowed_updates=["message"]`,
+          { signal: AbortSignal.timeout(32_000) }
+        );
+        const data = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          result?: TelegramUpdatePayload[];
+        } | null;
+        if (data?.ok && Array.isArray(data.result)) {
+          for (const upd of data.result) {
+            if (typeof upd.update_id === 'number') {
+              offset = Math.max(offset, upd.update_id + 1);
+            }
+            await processTelegramUpdate(upd).catch(() => {});
+          }
+        } else {
+          await new Promise((r) => setTimeout(r, 3000));
+        }
+      } catch {
+        await new Promise((r) => setTimeout(r, 5000));
+      }
+    }
+  };
+
+  void pollLoop();
+}
+void startTelegramBotPollerIfNeeded();
 
 // Multi-user server-side store fallback (used only when SUPABASE_URL / service key aren't set yet)
 const USERS_FILE = path.join(DATA_DIR, 'users.json');
@@ -2466,6 +3343,7 @@ interface SessionTokenPayload {
   name?: string;
   avatarUrl?: string;
   passwordUpdatedAt?: string;
+  authProvider?: 'clerk_google' | 'password';
   exp: number;
 }
 
@@ -2474,12 +3352,14 @@ function createSignedSessionToken(user: {
   name?: string;
   avatarUrl?: string;
   passwordUpdatedAt?: string;
+  authProvider?: 'clerk_google' | 'password';
 }): string {
   const payload: SessionTokenPayload = {
     email: user.email.trim().toLowerCase(),
     name: user.name?.trim() || undefined,
     avatarUrl: user.avatarUrl?.trim() || undefined,
     passwordUpdatedAt: user.passwordUpdatedAt?.trim() || undefined,
+    authProvider: user.authProvider || 'password',
     exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS,
   };
   const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
@@ -2549,31 +3429,39 @@ function shouldUseSecureCookie(req: express.Request): boolean {
 function setSessionCookie(
   req: express.Request,
   res: express.Response,
-  user: { email: string; name?: string; avatarUrl?: string; passwordUpdatedAt?: string }
+  user: {
+    email: string;
+    name?: string;
+    avatarUrl?: string;
+    passwordUpdatedAt?: string;
+    authProvider?: 'clerk_google' | 'password';
+  }
 ): void {
   const token = createSignedSessionToken(user);
+  const secure = shouldUseSecureCookie(req);
   const parts = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
     `Max-Age=${SESSION_TTL_SECONDS}`,
     'HttpOnly',
-    'SameSite=Lax',
+    secure ? 'SameSite=None' : 'SameSite=Lax',
   ];
-  if (shouldUseSecureCookie(req)) {
+  if (secure) {
     parts.push('Secure');
   }
   res.setHeader('Set-Cookie', parts.join('; '));
 }
 
 function clearSessionCookie(req: express.Request, res: express.Response): void {
+  const secure = shouldUseSecureCookie(req);
   const parts = [
     `${SESSION_COOKIE_NAME}=`,
     'Path=/',
     'Max-Age=0',
     'HttpOnly',
-    'SameSite=Lax',
+    secure ? 'SameSite=None' : 'SameSite=Lax',
   ];
-  if (shouldUseSecureCookie(req)) {
+  if (secure) {
     parts.push('Secure');
   }
   res.setHeader('Set-Cookie', parts.join('; '));
@@ -2592,6 +3480,7 @@ app.get('/api/auth/me', async (req, res) => {
     name: session.name,
     avatarUrl: session.avatarUrl,
     passwordUpdatedAt: session.passwordUpdatedAt,
+    authProvider: session.authProvider || ('password' as const),
   };
 
   if (isSupabaseConfigured()) {
@@ -2603,6 +3492,7 @@ app.get('/api/auth/me', async (req, res) => {
           name: dbUser.name || resolvedUser.name,
           avatarUrl: dbUser.avatar_url || resolvedUser.avatarUrl,
           passwordUpdatedAt: dbUser.updated_at || resolvedUser.passwordUpdatedAt,
+          authProvider: resolvedUser.authProvider,
         };
       }
     } catch {
@@ -2616,6 +3506,7 @@ app.get('/api/auth/me', async (req, res) => {
         name: localUser.name || resolvedUser.name,
         avatarUrl: resolvedUser.avatarUrl,
         passwordUpdatedAt: localUser.updatedAt || resolvedUser.passwordUpdatedAt,
+        authProvider: resolvedUser.authProvider,
       };
     }
   }
@@ -2625,7 +3516,12 @@ app.get('/api/auth/me', async (req, res) => {
   res.json({
     ok: true,
     authenticated: true,
-    user: resolvedUser,
+    user: {
+      email: resolvedUser.email,
+      name: resolvedUser.name,
+      avatarUrl: resolvedUser.avatarUrl,
+      passwordUpdatedAt: resolvedUser.passwordUpdatedAt,
+    },
   });
 });
 
@@ -2902,6 +3798,8 @@ app.post('/api/auth/clerk-sync', async (req, res) => {
     return;
   }
 
+  let verifiedClerkHasGoogle = false;
+
   // Verify Clerk JWT RS256 signature against authoritative JWKS before trusting claims
   try {
     const parts = bearer.split('.');
@@ -2979,6 +3877,7 @@ app.post('/api/auth/clerk-sync', async (req, res) => {
       image_url?: string;
       email_addresses?: Array<{ email_address?: string; id?: string }>;
       primary_email_address_id?: string;
+      external_accounts?: Array<{ provider?: string; verification?: { status?: string } }>;
     };
     verifiedClerkId = clerkUser.id || payloadJson.sub;
     const primaryEmailObj =
@@ -2990,6 +3889,13 @@ app.post('/api/auth/clerk-sync', async (req, res) => {
     const fullName = [clerkUser.first_name, clerkUser.last_name].filter(Boolean).join(' ').trim();
     if (fullName) verifiedName = fullName;
     if (clerkUser.image_url) verifiedAvatar = clerkUser.image_url;
+    const extAccounts = Array.isArray(clerkUser.external_accounts) ? clerkUser.external_accounts : [];
+    verifiedClerkHasGoogle = extAccounts.some(
+      (ext) =>
+        typeof ext?.provider === 'string' &&
+        ext.provider.toLowerCase().includes('google') &&
+        (!ext.verification?.status || ext.verification.status === 'verified')
+    );
   } catch {
     res.status(401).json({ error: 'Token sesi Clerk tidak dapat diverifikasi.' });
     return;
@@ -3013,6 +3919,7 @@ app.post('/api/auth/clerk-sync', async (req, res) => {
         name: user?.name || verifiedName || verifiedEmail.split('@')[0],
         avatarUrl: user?.avatar_url || verifiedAvatar || undefined,
         passwordUpdatedAt: user?.updated_at,
+        authProvider: verifiedClerkHasGoogle ? 'clerk_google' : 'password',
       });
       res.json({
         ok: true,
@@ -3039,6 +3946,7 @@ app.post('/api/auth/clerk-sync', async (req, res) => {
     email: verifiedEmail,
     name: verifiedName || verifiedEmail.split('@')[0],
     avatarUrl: verifiedAvatar || undefined,
+    authProvider: verifiedClerkHasGoogle ? 'clerk_google' : 'password',
   });
   res.json({
     ok: true,
@@ -3171,24 +4079,287 @@ app.post('/api/auth/confirm-reset', async (req, res) => {
 // Enforce real Pay-As-You-Go balance verification on gateway and chat endpoints
 const ENFORCE_BALANCE_402 = true;
 
+const ADMIN_EMAIL = 'azhapranaja17@gmail.com';
 const MIN_TOPUP_IDR = 10000;
 const MAX_TOPUP_IDR = 1000000;
 
-interface PromoRule {
-  type: 'percent' | 'fixed';
-  value: number;
-  minAmount?: number;
-  maxDiscount?: number;
-  label?: string;
+function isAdminEmail(email: unknown): boolean {
+  return typeof email === 'string' && email.trim().toLowerCase() === ADMIN_EMAIL;
 }
 
-function loadServerPromoRules(): Map<string, PromoRule> {
-  const map = new Map<string, PromoRule>();
+function requireAdminSession(req: express.Request, res: express.Response): SessionTokenPayload | null {
+  const cookies = parseCookiesMap(req.header('cookie'));
+  const session = verifySignedSessionToken(cookies[SESSION_COOKIE_NAME]);
+  if (!session) {
+    res.status(401).json({ ok: false, error: 'Autentikasi Google Admin diperlukan.' });
+    return null;
+  }
+  if (!isAdminEmail(session.email)) {
+    res.status(403).json({
+      ok: false,
+      error: `Akses ditolak. Hanya akun Google ${ADMIN_EMAIL} yang dapat mengakses Admin Dashboard.`,
+    });
+    return null;
+  }
+  if (session.authProvider !== 'clerk_google') {
+    res.status(403).json({
+      ok: false,
+      error: 'Akses Admin Dashboard wajib login menggunakan Google Sign-In.',
+    });
+    return null;
+  }
+  return session;
+}
+
+app.post('/api/admin/auth/clerk-sync', async (req, res) => {
+  const clerkSecret = process.env.CLERK_SECRET_KEY?.trim();
+  if (!clerkSecret) {
+    res.status(503).json({
+      ok: false,
+      error: 'Clerk belum dikonfigurasi pada server.',
+    });
+    return;
+  }
+
+  const authHeader = req.header('authorization') || '';
+  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  if (!bearer) {
+    res.status(401).json({ ok: false, error: 'Token sesi Google Clerk tidak ditemukan.' });
+    return;
+  }
+
+  let verifiedEmail = '';
+  let verifiedClerkId: string | null = null;
+  let verifiedName: string | null = null;
+  let verifiedAvatar: string | null = null;
+  let hasVerifiedGoogleAccount = false;
+
+  try {
+    const parts = bearer.split('.');
+    if (parts.length !== 3) throw new Error('Invalid JWT');
+    const headerJson = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8')) as {
+      alg?: string;
+      kid?: string;
+    };
+    const payloadJson = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
+      sub?: string;
+      exp?: number;
+      nbf?: number;
+    };
+
+    if (headerJson.alg !== 'RS256' || !headerJson.kid || !payloadJson.sub) {
+      res.status(401).json({ ok: false, error: 'Format token sesi Clerk tidak valid.' });
+      return;
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    if ((payloadJson.exp && payloadJson.exp <= nowSec) || (payloadJson.nbf && payloadJson.nbf > nowSec + 30)) {
+      res.status(401).json({ ok: false, error: 'Sesi Google telah kedaluwarsa.' });
+      return;
+    }
+
+    const jwksRes = await fetch('https://api.clerk.com/v1/jwks', {
+      headers: { Authorization: `Bearer ${clerkSecret}` },
+    });
+    if (!jwksRes.ok) {
+      res.status(401).json({ ok: false, error: 'Gagal memverifikasi kunci publik Clerk.' });
+      return;
+    }
+    const jwks = (await jwksRes.json()) as {
+      keys?: Array<{ kid?: string; kty?: string; n?: string; e?: string }>;
+    };
+    const matchedJwk = jwks.keys?.find((k) => k.kid === headerJson.kid && k.kty === 'RSA');
+    if (!matchedJwk || !matchedJwk.n || !matchedJwk.e) {
+      res.status(401).json({ ok: false, error: 'Kunci penandatangan Clerk tidak ditemukan.' });
+      return;
+    }
+
+    const publicKey = crypto.createPublicKey({ key: matchedJwk as crypto.JsonWebKey, format: 'jwk' });
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${parts[0]}.${parts[1]}`);
+    verifier.end();
+    if (!verifier.verify(publicKey, Buffer.from(parts[2], 'base64url'))) {
+      res.status(401).json({ ok: false, error: 'Tanda tangan token Clerk tidak valid.' });
+      return;
+    }
+
+    const clerkRes = await fetch(`https://api.clerk.com/v1/users/${encodeURIComponent(payloadJson.sub)}`, {
+      headers: { Authorization: `Bearer ${clerkSecret}` },
+    });
+    if (!clerkRes.ok) {
+      res.status(401).json({ ok: false, error: 'Gagal memverifikasi profil Google Clerk.' });
+      return;
+    }
+
+    const clerkUser = (await clerkRes.json()) as {
+      id?: string;
+      first_name?: string;
+      last_name?: string;
+      image_url?: string;
+      email_addresses?: Array<{ email_address?: string; id?: string }>;
+      primary_email_address_id?: string;
+      external_accounts?: Array<{ provider?: string; verification?: { status?: string } }>;
+    };
+
+    verifiedClerkId = clerkUser.id || payloadJson.sub;
+    const primaryEmailObj =
+      clerkUser.email_addresses?.find((e) => e.id === clerkUser.primary_email_address_id) ||
+      clerkUser.email_addresses?.[0];
+    if (primaryEmailObj?.email_address) {
+      verifiedEmail = primaryEmailObj.email_address.trim().toLowerCase();
+    }
+    const fullName = [clerkUser.first_name, clerkUser.last_name].filter(Boolean).join(' ').trim();
+    if (fullName) verifiedName = fullName;
+    if (clerkUser.image_url) verifiedAvatar = clerkUser.image_url;
+    const extAccounts = Array.isArray(clerkUser.external_accounts) ? clerkUser.external_accounts : [];
+    hasVerifiedGoogleAccount = extAccounts.some(
+      (ext) =>
+        typeof ext?.provider === 'string' &&
+        ext.provider.toLowerCase().includes('google') &&
+        (!ext.verification?.status || ext.verification.status === 'verified')
+    );
+  } catch {
+    res.status(401).json({ ok: false, error: 'Token sesi Google Clerk tidak dapat diverifikasi.' });
+    return;
+  }
+
+  if (!hasVerifiedGoogleAccount) {
+    clearSessionCookie(req, res);
+    res.status(403).json({
+      ok: false,
+      error: 'Akses Admin Dashboard wajib menggunakan akun Google (OAuth Google).',
+    });
+    return;
+  }
+
+  if (!isAdminEmail(verifiedEmail)) {
+    clearSessionCookie(req, res);
+    res.status(403).json({
+      ok: false,
+      error: `Akses ditolak. Email ${verifiedEmail || 'Anda'} tidak diizinkan. Hanya ${ADMIN_EMAIL} yang dapat masuk ke Admin Dashboard.`,
+    });
+    return;
+  }
+
+  if (isSupabaseConfigured()) {
+    try {
+      await upsertSupabaseUser({
+        email: verifiedEmail,
+        name: verifiedName || 'Admin Cerra',
+        clerkUserId: verifiedClerkId,
+        avatarUrl: verifiedAvatar,
+      });
+    } catch {
+      // Proceed cleanly even if optional DB profile upsert is busy
+    }
+  }
+
+  setSessionCookie(req, res, {
+    email: verifiedEmail,
+    name: verifiedName || 'Admin Cerra',
+    avatarUrl: verifiedAvatar || undefined,
+    authProvider: 'clerk_google',
+  });
+
+  res.json({
+    ok: true,
+    admin: true,
+    user: {
+      email: verifiedEmail,
+      name: verifiedName || 'Admin Cerra',
+      avatarUrl: verifiedAvatar,
+    },
+  });
+});
+
+app.get('/api/admin/me', (req, res) => {
+  const session = requireAdminSession(req, res);
+  if (!session) return;
+  res.json({
+    ok: true,
+    authenticated: true,
+    admin: true,
+    user: {
+      email: session.email,
+      name: session.name || 'Admin Cerra',
+      avatarUrl: session.avatarUrl || null,
+    },
+  });
+});
+
+interface StoredPromoRule {
+  code: string;
+  type: 'percent' | 'fixed';
+  value: number;
+  minAmount: number;
+  maxDiscount: number | null;
+  label: string;
+  active: boolean;
+  expiresAt: string | null;
+  maxUses: number | null;
+  usedCount: number;
+  createdBy: string | null;
+  createdAt: string;
+  updatedAt: string;
+  source: 'admin' | 'env';
+}
+
+const PROMO_CODES_FILE = path.resolve(DATA_DIR, 'promo-codes.json');
+
+function loadLocalPromoRules(): StoredPromoRule[] {
+  try {
+    if (!fs.existsSync(PROMO_CODES_FILE)) return [];
+    const parsed = JSON.parse(fs.readFileSync(PROMO_CODES_FILE, 'utf8'));
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((p): p is StoredPromoRule => Boolean(p && typeof p.code === 'string'))
+      .map((p) => ({
+        code: p.code.trim().toUpperCase(),
+        type: p.type === 'fixed' ? 'fixed' : 'percent',
+        value: Math.max(1, Number(p.value) || 1),
+        minAmount: Math.max(0, Number(p.minAmount) || 0),
+        maxDiscount:
+          typeof p.maxDiscount === 'number' && Number.isFinite(p.maxDiscount) && p.maxDiscount > 0
+            ? Math.round(p.maxDiscount)
+            : null,
+        label:
+          typeof p.label === 'string' && p.label.trim()
+            ? p.label.trim().slice(0, 80)
+            : p.type === 'fixed'
+            ? `Potongan Rp ${Math.round(Number(p.value) || 0).toLocaleString('id-ID')}`
+            : `Diskon ${Math.min(90, Math.round(Number(p.value) || 0))}%`,
+        active: p.active !== false,
+        expiresAt: typeof p.expiresAt === 'string' && p.expiresAt.trim() ? p.expiresAt : null,
+        maxUses:
+          typeof p.maxUses === 'number' && Number.isFinite(p.maxUses) && p.maxUses > 0
+            ? Math.round(p.maxUses)
+            : null,
+        usedCount: Math.max(0, Number(p.usedCount) || 0),
+        createdBy: typeof p.createdBy === 'string' ? p.createdBy : null,
+        createdAt: typeof p.createdAt === 'string' ? p.createdAt : new Date().toISOString(),
+        updatedAt: typeof p.updatedAt === 'string' ? p.updatedAt : new Date().toISOString(),
+        source: 'admin',
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function saveLocalPromoRules(list: StoredPromoRule[]): void {
+  fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+  const tmp = path.resolve(DATA_DIR, `promo-codes.${process.pid}.${Date.now()}.tmp`);
+  if (!tmp.startsWith(DATA_DIR + path.sep)) return;
+  fs.writeFileSync(tmp, JSON.stringify(list, null, 2), { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmp, PROMO_CODES_FILE);
+}
+
+function loadEnvPromoRules(): StoredPromoRule[] {
+  const out: StoredPromoRule[] = [];
   const raw = process.env.PROMO_CODES_JSON?.trim();
-  if (!raw) return map;
+  if (!raw) return out;
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return map;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return out;
     for (const [key, val] of Object.entries(parsed)) {
       const code = key.trim().toUpperCase();
       if (!code || code.length > 40 || !/^[A-Z0-9_-]+$/.test(code)) continue;
@@ -3204,23 +4375,122 @@ function loadServerPromoRules(): Map<string, PromoRule> {
       const maxDiscount =
         typeof obj.maxDiscount === 'number' && Number.isFinite(obj.maxDiscount) && obj.maxDiscount > 0
           ? Math.round(obj.maxDiscount)
-          : undefined;
+          : null;
       const label =
         typeof obj.label === 'string' && obj.label.trim()
-          ? obj.label.trim().slice(0, 60)
-          : undefined;
-      map.set(code, { type, value, minAmount, maxDiscount, label });
+          ? obj.label.trim().slice(0, 80)
+          : type === 'fixed'
+          ? `Potongan Rp ${Math.round(value).toLocaleString('id-ID')}`
+          : `Diskon ${Math.min(90, Math.round(value))}%`;
+      const expiresAt = typeof obj.expiresAt === 'string' && obj.expiresAt.trim() ? obj.expiresAt : null;
+      out.push({
+        code,
+        type,
+        value,
+        minAmount,
+        maxDiscount,
+        label,
+        active: true,
+        expiresAt,
+        maxUses: null,
+        usedCount: 0,
+        createdBy: 'env',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        source: 'env',
+      });
     }
   } catch {
-    return new Map<string, PromoRule>();
+    return [];
+  }
+  return out;
+}
+
+function supabasePromoToStored(row: SupabasePromoCodeRow): StoredPromoRule {
+  return {
+    code: row.code.trim().toUpperCase(),
+    type: row.promo_type === 'fixed' ? 'fixed' : 'percent',
+    value: Number(row.value) || 1,
+    minAmount: Number(row.min_amount) || MIN_TOPUP_IDR,
+    maxDiscount: row.max_discount !== null && row.max_discount !== undefined ? Number(row.max_discount) : null,
+    label: row.label,
+    active: Boolean(row.active),
+    expiresAt: row.expires_at || null,
+    maxUses: row.max_uses !== null && row.max_uses !== undefined ? Number(row.max_uses) : null,
+    usedCount: Math.max(0, Number(row.used_count) || 0),
+    createdBy: row.created_by || ADMIN_EMAIL,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    source: 'admin',
+  };
+}
+
+async function getAllServerPromoRules(): Promise<Map<string, StoredPromoRule>> {
+  const map = new Map<string, StoredPromoRule>();
+  for (const envRule of loadEnvPromoRules()) {
+    map.set(envRule.code, envRule);
+  }
+  for (const localRule of loadLocalPromoRules()) {
+    map.set(localRule.code, localRule);
+  }
+  if (isSupabaseConfigured()) {
+    try {
+      const dbRows = await listSupabasePromoCodes();
+      for (const row of dbRows) {
+        map.set(row.code.trim().toUpperCase(), supabasePromoToStored(row));
+      }
+    } catch {
+      // Fall back to local promo rules if Supabase promo table not migrated yet
+    }
   }
   return map;
 }
 
-function evaluatePromoCode(
+function toPublicAdminPromo(rule: StoredPromoRule) {
+  const expiresMs = rule.expiresAt ? Date.parse(rule.expiresAt) : NaN;
+  const expired = Boolean(rule.expiresAt && Number.isFinite(expiresMs) && Date.now() >= expiresMs);
+  const exhausted = Boolean(rule.maxUses !== null && rule.usedCount >= rule.maxUses);
+  const status: 'active' | 'inactive' | 'expired' | 'exhausted' = !rule.active
+    ? 'inactive'
+    : expired
+    ? 'expired'
+    : exhausted
+    ? 'exhausted'
+    : 'active';
+  return {
+    ...rule,
+    expired,
+    exhausted,
+    status,
+  };
+}
+
+async function incrementServerPromoUsage(code: string): Promise<void> {
+  const clean = code.trim().toUpperCase();
+  if (!clean) return;
+  const local = loadLocalPromoRules();
+  const idx = local.findIndex((p) => p.code === clean);
+  if (idx >= 0) {
+    local[idx] = {
+      ...local[idx],
+      usedCount: local[idx].usedCount + 1,
+      updatedAt: new Date().toISOString(),
+    };
+    try {
+      saveLocalPromoRules(local);
+    } catch {
+      // ignore
+    }
+  }
+  if (isSupabaseConfigured()) {
+    await incrementSupabasePromoCodeUsage(clean).catch(() => {});
+  }
+}
+
+async function evaluatePromoCode(
   rawCode: unknown,
   amountRaw: number
-):
+): Promise<
   | {
       ok: true;
       code: string;
@@ -3232,7 +4502,8 @@ function evaluatePromoCode(
       ok: false;
       status: number;
       error: string;
-    } {
+    }
+> {
   if (typeof rawCode !== 'string') {
     return { ok: false, status: 400, error: 'Masukkan kode promo yang valid.' };
   }
@@ -3255,13 +4526,32 @@ function evaluatePromoCode(
     };
   }
 
-  const rules = loadServerPromoRules();
+  const rules = await getAllServerPromoRules();
   const rule = rules.get(code);
-  if (!rule) {
+  if (!rule || !rule.active) {
     return {
       ok: false,
       status: 404,
-      error: 'Kode promo tidak ditemukan atau sudah tidak berlaku.',
+      error: 'Kode promo tidak ditemukan atau sudah dinonaktifkan.',
+    };
+  }
+
+  if (rule.expiresAt) {
+    const expMs = Date.parse(rule.expiresAt);
+    if (Number.isFinite(expMs) && Date.now() >= expMs) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Kode promo sudah melewati batas waktu berlaku.',
+      };
+    }
+  }
+
+  if (rule.maxUses !== null && rule.usedCount >= rule.maxUses) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Kuota pemakaian kode promo ini telah habis.',
     };
   }
 
@@ -3279,7 +4569,7 @@ function evaluatePromoCode(
     rule.type === 'percent'
       ? Math.round((amount * Math.min(90, rule.value)) / 100)
       : Math.round(rule.value);
-  if (rule.maxDiscount !== undefined) {
+  if (rule.maxDiscount !== null && rule.maxDiscount !== undefined) {
     discount = Math.min(discount, rule.maxDiscount);
   }
   // Keep payable QRIS invoice at least Rp 1.000
@@ -3300,10 +4590,545 @@ function evaluatePromoCode(
   };
 }
 
+// Admin Promo Code CRUD Routes
+app.get('/api/admin/promos', async (req, res) => {
+  const session = requireAdminSession(req, res);
+  if (!session) return;
+  const rules = await getAllServerPromoRules();
+  const items = Array.from(rules.values())
+    .map(toPublicAdminPromo)
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  res.json({ ok: true, items });
+});
+
+app.post('/api/admin/promos', async (req, res) => {
+  const session = requireAdminSession(req, res);
+  if (!session) return;
+
+  const rawCode = typeof req.body?.code === 'string' ? req.body.code.trim().toUpperCase() : '';
+  if (!rawCode || rawCode.length < 2 || rawCode.length > 40 || !/^[A-Z0-9_-]+$/.test(rawCode)) {
+    res.status(400).json({ ok: false, error: 'Kode promo harus 2-40 karakter (huruf, angka, _ atau -).' });
+    return;
+  }
+
+  const type = req.body?.type === 'fixed' ? 'fixed' : req.body?.type === 'percent' ? 'percent' : null;
+  const valueRaw = Number(req.body?.value);
+  if (!type || !Number.isFinite(valueRaw) || valueRaw <= 0) {
+    res.status(400).json({ ok: false, error: 'Nilai diskon promo tidak valid.' });
+    return;
+  }
+  const value = type === 'percent' ? Math.min(90, Math.round(valueRaw)) : Math.min(990000, Math.round(valueRaw));
+
+  const minAmountRaw = Number(req.body?.minAmount);
+  const minAmount =
+    Number.isFinite(minAmountRaw) && minAmountRaw >= MIN_TOPUP_IDR
+      ? Math.min(MAX_TOPUP_IDR, Math.round(minAmountRaw))
+      : MIN_TOPUP_IDR;
+
+  const maxDiscountRaw = req.body?.maxDiscount;
+  const maxDiscount =
+    maxDiscountRaw !== null && maxDiscountRaw !== undefined && maxDiscountRaw !== '' && Number(maxDiscountRaw) > 0
+      ? Math.round(Number(maxDiscountRaw))
+      : null;
+
+  const maxUsesRaw = req.body?.maxUses;
+  const maxUses =
+    maxUsesRaw !== null && maxUsesRaw !== undefined && maxUsesRaw !== '' && Number(maxUsesRaw) > 0
+      ? Math.round(Number(maxUsesRaw))
+      : null;
+
+  let expiresAt: string | null = null;
+  const durationHoursRaw = Number(req.body?.durationHours);
+  if (Number.isFinite(durationHoursRaw) && durationHoursRaw > 0) {
+    expiresAt = new Date(Date.now() + durationHoursRaw * 3600 * 1000).toISOString();
+  } else if (typeof req.body?.expiresAt === 'string' && req.body.expiresAt.trim()) {
+    const parsed = Date.parse(req.body.expiresAt);
+    if (!Number.isFinite(parsed) || parsed <= Date.now()) {
+      res.status(400).json({ ok: false, error: 'Waktu kedaluwarsa harus di masa depan.' });
+      return;
+    }
+    expiresAt = new Date(parsed).toISOString();
+  }
+
+  const label =
+    typeof req.body?.label === 'string' && req.body.label.trim()
+      ? req.body.label.trim().slice(0, 80)
+      : type === 'percent'
+      ? `Diskon ${value}%`
+      : `Potongan Rp ${value.toLocaleString('id-ID')}`;
+
+  const active = req.body?.active !== false;
+  const nowIso = new Date().toISOString();
+
+  const existingLocal = loadLocalPromoRules();
+  const prev = existingLocal.find((p) => p.code === rawCode);
+
+  const savedRule: StoredPromoRule = {
+    code: rawCode,
+    type,
+    value,
+    minAmount,
+    maxDiscount,
+    label,
+    active,
+    expiresAt,
+    maxUses,
+    usedCount: prev?.usedCount ?? 0,
+    createdBy: session.email,
+    createdAt: prev?.createdAt || nowIso,
+    updatedAt: nowIso,
+    source: 'admin',
+  };
+
+  const nextLocal = [savedRule, ...existingLocal.filter((p) => p.code !== rawCode)];
+  try {
+    saveLocalPromoRules(nextLocal);
+  } catch {
+    res.status(500).json({ ok: false, error: 'Gagal menyimpan kode promo pada server.' });
+    return;
+  }
+
+  if (isSupabaseConfigured()) {
+    try {
+      await upsertSupabasePromoCode({
+        code: savedRule.code,
+        promoType: savedRule.type,
+        value: savedRule.value,
+        minAmount: savedRule.minAmount,
+        maxDiscount: savedRule.maxDiscount,
+        label: savedRule.label,
+        active: savedRule.active,
+        expiresAt: savedRule.expiresAt,
+        maxUses: savedRule.maxUses,
+        createdBy: session.email,
+      });
+    } catch {
+      // Keep local persistence active even if DB table hasn't been synced yet
+    }
+  }
+
+  res.status(201).json({ ok: true, item: toPublicAdminPromo(savedRule) });
+});
+
+app.patch('/api/admin/promos/:code', async (req, res) => {
+  const session = requireAdminSession(req, res);
+  if (!session) return;
+
+  const code = String(req.params.code || '').trim().toUpperCase();
+  if (!code || !/^[A-Z0-9_-]{2,40}$/.test(code)) {
+    res.status(400).json({ ok: false, error: 'Kode promo tidak valid.' });
+    return;
+  }
+
+  const all = await getAllServerPromoRules();
+  const target = all.get(code);
+  if (!target || target.source === 'env') {
+    res.status(404).json({ ok: false, error: 'Kode promo admin tidak ditemukan.' });
+    return;
+  }
+
+  const nextActive = typeof req.body?.active === 'boolean' ? req.body.active : !target.active;
+  let nextExpiresAt = target.expiresAt;
+  if (typeof req.body?.durationHours === 'number' && Number.isFinite(req.body.durationHours)) {
+    nextExpiresAt =
+      req.body.durationHours > 0
+        ? new Date(Date.now() + req.body.durationHours * 3600 * 1000).toISOString()
+        : null;
+  }
+
+  const updated: StoredPromoRule = {
+    ...target,
+    active: nextActive,
+    expiresAt: nextExpiresAt,
+    updatedAt: new Date().toISOString(),
+  };
+
+  const nextLocal = [updated, ...loadLocalPromoRules().filter((p) => p.code !== code)];
+  try {
+    saveLocalPromoRules(nextLocal);
+  } catch {
+    res.status(500).json({ ok: false, error: 'Gagal memperbarui kode promo.' });
+    return;
+  }
+
+  if (isSupabaseConfigured()) {
+    await toggleSupabasePromoCode(code, nextActive).catch(() => {});
+  }
+
+  res.json({ ok: true, item: toPublicAdminPromo(updated) });
+});
+
+app.delete('/api/admin/promos/:code', async (req, res) => {
+  const session = requireAdminSession(req, res);
+  if (!session) return;
+
+  const code = String(req.params.code || '').trim().toUpperCase();
+  if (!code || !/^[A-Z0-9_-]{2,40}$/.test(code)) {
+    res.status(400).json({ ok: false, error: 'Kode promo tidak valid.' });
+    return;
+  }
+
+  const local = loadLocalPromoRules();
+  const nextLocal = local.filter((p) => p.code !== code);
+  try {
+    saveLocalPromoRules(nextLocal);
+  } catch {
+    res.status(500).json({ ok: false, error: 'Gagal menghapus kode promo.' });
+    return;
+  }
+
+  if (isSupabaseConfigured()) {
+    await deleteSupabasePromoCode(code).catch(() => {});
+  }
+
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/overview', async (req, res) => {
+  const session = requireAdminSession(req, res);
+  if (!session) return;
+
+  sweepExpiredApiKeys();
+  const promoMap = await getAllServerPromoRules();
+  const promos = Array.from(promoMap.values())
+    .map(toPublicAdminPromo)
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+
+  interface AdminUserItem {
+    id: string;
+    name: string;
+    email: string;
+    avatarUrl: string | null;
+    balanceIdr: number;
+    freeTokensRemaining: number;
+    freeTokensLimit: number;
+    bonusTokensRemaining: number;
+    telegramVerified: boolean;
+    telegramStatus: 'unverified' | 'pending' | 'verified';
+    telegramUsername: string | null;
+    totalRequests: number;
+    totalOutputTokens: number;
+    totalSpendIdr: number;
+    depositsCount: number;
+    totalDepositedIdr: number;
+    createdAt: string;
+  }
+
+  interface AdminDepositItem {
+    id: string;
+    reference: string;
+    userEmail: string;
+    method: string;
+    amount: number;
+    promoCode: string | null;
+    status: string;
+    date: string;
+  }
+
+  const usersList: AdminUserItem[] = [];
+  const depositsList: AdminDepositItem[] = [];
+  const usageList: Array<{
+    id: string;
+    modelId: string;
+    provider: string;
+    tokens: number;
+    costIdr: number;
+    email: string;
+    createdAt: string;
+  }> = [];
+
+  if (isSupabaseConfigured()) {
+    try {
+      const db = await getSupabaseAdminOverviewData();
+      const walletByUserId = new Map<string, SupabaseWalletRow>();
+      for (const w of db.wallets) walletByUserId.set(w.user_id, w);
+
+      const userById = new Map<string, { email: string; name: string }>();
+      const depStatsByUserId = new Map<string, { count: number; total: number }>();
+
+      for (const u of db.users) {
+        userById.set(u.id, { email: u.email, name: u.name });
+      }
+      for (const d of db.deposits) {
+        const owner = userById.get(d.user_id);
+        depositsList.push({
+          id: d.id,
+          reference: d.reference,
+          userEmail: owner?.email || '-',
+          method: d.method,
+          amount: Number(d.amount_idr) || 0,
+          promoCode: d.promo_code || null,
+          status: d.status,
+          date: d.created_at,
+        });
+        if (d.status === 'completed') {
+          const prev = depStatsByUserId.get(d.user_id) || { count: 0, total: 0 };
+          depStatsByUserId.set(d.user_id, {
+            count: prev.count + 1,
+            total: prev.total + (Number(d.amount_idr) || 0),
+          });
+        }
+      }
+
+      for (const u of db.users) {
+        const w = walletByUserId.get(u.id);
+        const depStat = depStatsByUserId.get(u.id) || { count: 0, total: 0 };
+        usersList.push({
+          id: u.id,
+          name: u.name,
+          email: u.email,
+          avatarUrl: u.avatar_url || null,
+          balanceIdr: Number(w?.balance_idr) || 0,
+          freeTokensRemaining: Number(w?.free_tokens_remaining) ?? UNVERIFIED_FREE_TOKENS_LIMIT,
+          freeTokensLimit: Number(w?.free_tokens_limit) || UNVERIFIED_FREE_TOKENS_LIMIT,
+          bonusTokensRemaining: Number(w?.bonus_tokens_remaining) || 0,
+          telegramVerified: Boolean(w?.telegram_verified),
+          telegramStatus: (w?.telegram_status as 'unverified' | 'pending' | 'verified') || 'unverified',
+          telegramUsername: w?.telegram_username || null,
+          totalRequests: Number(w?.total_requests) || 0,
+          totalOutputTokens: Number(w?.total_output_tokens) || 0,
+          totalSpendIdr: Number(w?.total_spend_idr) || 0,
+          depositsCount: depStat.count,
+          totalDepositedIdr: depStat.total,
+          createdAt: u.created_at,
+        });
+      }
+
+      for (const log of db.usageLogs) {
+        const owner = userById.get(log.user_id);
+        usageList.push({
+          id: log.id,
+          modelId: log.model_id,
+          provider: log.provider,
+          tokens: Number(log.total_tokens) || 0,
+          costIdr: Number(log.cost_idr) || 0,
+          email: owner?.email || '-',
+          createdAt: log.created_at,
+        });
+      }
+    } catch {
+      // Fall back cleanly if DB query fails
+    }
+  }
+
+  // Merge or fallback to local server files when Supabase is not configured or local dev accounts exist
+  if (usersList.length === 0) {
+    const localUsers = loadLocalUsers();
+    const seenEmails = new Set<string>();
+    for (const u of localUsers) {
+      const email = u.email.trim().toLowerCase();
+      seenEmails.add(email);
+      const rawWallet = walletsByEmailStore[email];
+      const w = rawWallet ? normalizeWalletState(rawWallet).wallet : createDefaultWalletState();
+      const completedDeps = w.deposits.filter((d) => d.status === 'completed');
+      for (const d of w.deposits) {
+        depositsList.push({
+          id: d.id,
+          reference: d.reference,
+          userEmail: email,
+          method: d.method,
+          amount: d.amount,
+          promoCode: null,
+          status: d.status,
+          date: d.date,
+        });
+      }
+      usersList.push({
+        id: u.id,
+        name: u.name,
+        email,
+        avatarUrl: null,
+        balanceIdr: w.balanceIdr,
+        freeTokensRemaining: w.freeTokensRemaining,
+        freeTokensLimit: w.freeTokensLimit,
+        bonusTokensRemaining: w.bonusTokensRemaining,
+        telegramVerified: w.telegramVerified,
+        telegramStatus: w.telegramStatus,
+        telegramUsername: w.telegramUsername,
+        totalRequests: w.totalRequests,
+        totalOutputTokens: w.totalOutputTokens,
+        totalSpendIdr: w.totalSpendIdr,
+        depositsCount: completedDeps.length,
+        totalDepositedIdr: completedDeps.reduce((s, d) => s + d.amount, 0),
+        createdAt: u.createdAt,
+      });
+    }
+
+    for (const [email, rawWallet] of Object.entries(walletsByEmailStore)) {
+      const clean = email.trim().toLowerCase();
+      if (seenEmails.has(clean)) continue;
+      const w = normalizeWalletState(rawWallet).wallet;
+      const completedDeps = w.deposits.filter((d) => d.status === 'completed');
+      for (const d of w.deposits) {
+        depositsList.push({
+          id: d.id,
+          reference: d.reference,
+          userEmail: clean,
+          method: d.method,
+          amount: d.amount,
+          promoCode: null,
+          status: d.status,
+          date: d.date,
+        });
+      }
+      usersList.push({
+        id: `wallet_${clean}`,
+        name: clean.split('@')[0] || 'User',
+        email: clean,
+        avatarUrl: null,
+        balanceIdr: w.balanceIdr,
+        freeTokensRemaining: w.freeTokensRemaining,
+        freeTokensLimit: w.freeTokensLimit,
+        bonusTokensRemaining: w.bonusTokensRemaining,
+        telegramVerified: w.telegramVerified,
+        telegramStatus: w.telegramStatus,
+        telegramUsername: w.telegramUsername,
+        totalRequests: w.totalRequests,
+        totalOutputTokens: w.totalOutputTokens,
+        totalSpendIdr: w.totalSpendIdr,
+        depositsCount: completedDeps.length,
+        totalDepositedIdr: completedDeps.reduce((s, d) => s + d.amount, 0),
+        createdAt: w.freeTokensResetAt || new Date().toISOString(),
+      });
+    }
+  }
+
+  if (usageList.length === 0 && usageEventsCache.length > 0) {
+    for (const ev of usageEventsCache) {
+      usageList.push({
+        id: ev.id,
+        modelId: ev.modelId,
+        provider: ev.provider,
+        tokens: ev.totalTokens,
+        costIdr: ev.costIdr,
+        email: ev.email,
+        createdAt: ev.createdAt,
+      });
+    }
+  }
+
+  // Build real-time 12-hour hourly series (always chronological, auto-updates with live traffic)
+  const nowMs = Date.now();
+  const hourlyBuckets: Array<{
+    key: string;
+    label: string;
+    requests: number;
+    tokens: number;
+    spendIdr: number;
+    revenueIdr: number;
+  }> = [];
+  const bucketMap = new Map<string, (typeof hourlyBuckets)[number]>();
+
+  for (let i = 11; i >= 0; i--) {
+    const d = new Date(nowMs - i * 3600 * 1000);
+    const yyyy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    const hh = String(d.getHours()).padStart(2, '0');
+    const key = `${yyyy}-${mm}-${dd}T${hh}`;
+    const bucket = {
+      key,
+      label: `${hh}:00`,
+      requests: 0,
+      tokens: 0,
+      spendIdr: 0,
+      revenueIdr: 0,
+    };
+    hourlyBuckets.push(bucket);
+    bucketMap.set(key, bucket);
+  }
+
+  const topModelsMap = new Map<string, { modelId: string; provider: string; requests: number; tokens: number; costIdr: number }>();
+  for (const ev of usageList) {
+    const d = new Date(ev.createdAt);
+    if (!Number.isNaN(d.getTime())) {
+      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}T${String(d.getHours()).padStart(2, '0')}`;
+      const b = bucketMap.get(key);
+      if (b) {
+        b.requests += 1;
+        b.tokens += ev.tokens;
+        b.spendIdr += ev.costIdr;
+      }
+    }
+    const prevModel = topModelsMap.get(ev.modelId) || {
+      modelId: ev.modelId,
+      provider: ev.provider,
+      requests: 0,
+      tokens: 0,
+      costIdr: 0,
+    };
+    prevModel.requests += 1;
+    prevModel.tokens += ev.tokens;
+    prevModel.costIdr += ev.costIdr;
+    topModelsMap.set(ev.modelId, prevModel);
+  }
+
+  for (const dep of depositsList) {
+    if (dep.status !== 'completed') continue;
+    const d = new Date(dep.date);
+    if (!Number.isNaN(d.getTime())) {
+      const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}T${String(d.getHours()).padStart(2, '0')}`;
+      const b = bucketMap.get(key);
+      if (b) b.revenueIdr += dep.amount;
+    }
+  }
+
+  const totalDepositsIdr = depositsList
+    .filter((d) => d.status === 'completed')
+    .reduce((sum, d) => sum + d.amount, 0);
+  const completedDepositsCount = depositsList.filter((d) => d.status === 'completed').length;
+  const totalRequests = Math.max(
+    usersList.reduce((sum, u) => sum + u.totalRequests, 0),
+    usageList.length
+  );
+  const totalSpendIdr = usersList.reduce((sum, u) => sum + u.totalSpendIdr, 0);
+  const totalBalanceIdr = usersList.reduce((sum, u) => sum + u.balanceIdr, 0);
+  const telegramVerifiedCount = usersList.filter((u) => u.telegramVerified).length;
+  const totalBonusRemaining = usersList.reduce((sum, u) => sum + u.bonusTokensRemaining, 0);
+  const activeApiKeysCount = apiKeysStore.filter((k) => !k.revoked && !isKeyExpired(k)).length;
+  const activePromoCount = promos.filter((p) => p.status === 'active').length;
+
+  res.json({
+    ok: true,
+    timestamp: new Date().toISOString(),
+    kpis: {
+      totalUsers: usersList.length,
+      telegramVerifiedCount,
+      totalDepositsIdr,
+      completedDepositsCount,
+      totalBalanceIdr,
+      totalSpendIdr,
+      totalRequests,
+      totalBonusRemaining,
+      activeApiKeysCount,
+      activePromoCount,
+    },
+    realtimeSeries: hourlyBuckets,
+    users: usersList.slice(0, 300),
+    recentDeposits: depositsList.slice(0, 40),
+    recentUsage: usageList.slice(0, 30),
+    topModels: Array.from(topModelsMap.values())
+      .sort((a, b) => b.requests - a.requests)
+      .slice(0, 8),
+    promos,
+    systemHealth: {
+      uptimeSeconds: Math.round(process.uptime()),
+      memoryRssMb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
+      nodeVersion: process.version,
+      supabaseConfigured: isSupabaseConfigured(),
+      clerkConfigured: Boolean(process.env.CLERK_SECRET_KEY?.trim()),
+      telegramBotConfigured: Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim()),
+      openrouterConfigured: Boolean(process.env.OPENROUTER_API_KEY?.trim()),
+      qrisConfigured: Boolean(process.env.BQ_ACCOUNT_ID?.trim() && process.env.BQ_SECRET_TOKEN?.trim()),
+      modelsCachedCount: cachedModels.length,
+    },
+  });
+});
+
 // POST /api/topup/apply-promo — Verify promo code strictly on the server
-app.post('/api/topup/apply-promo', (req, res) => {
+app.post('/api/topup/apply-promo', async (req, res) => {
   const amountRaw = Number(req.body?.amount);
-  const result = evaluatePromoCode(req.body?.code, amountRaw);
+  const result = await evaluatePromoCode(req.body?.code, amountRaw);
   if (!result.ok) {
     res.status(result.status).json({ ok: false, error: result.error });
     return;
@@ -3341,7 +5166,7 @@ app.post('/api/topup/create-qris', async (req, res) => {
   let appliedDiscount = 0;
 
   if (typeof req.body?.promoCode === 'string' && req.body.promoCode.trim()) {
-    const promoResult = evaluatePromoCode(req.body.promoCode, creditedAmount);
+    const promoResult = await evaluatePromoCode(req.body.promoCode, creditedAmount);
     if (!promoResult.ok) {
       res.status(promoResult.status).json({ error: promoResult.error });
       return;
@@ -3467,11 +5292,13 @@ app.post('/api/topup/check-status', async (req, res) => {
       return;
     }
 
+    const walletCtx = await resolveWalletContext(req);
+    let currentWallet = walletCtx.wallet;
     const qrisStatus = String(json.data.status || 'pending').toLowerCase();
     let creditedNow = false;
     if (
       (qrisStatus === 'success' || qrisStatus === 'paid' || qrisStatus === 'completed') &&
-      !walletStore.creditedTransactionIds.includes(transactionId)
+      !currentWallet.creditedTransactionIds.includes(transactionId)
     ) {
       const pending = pendingQrisInvoices.get(transactionId);
       const gatewayPaidAmount = Math.max(0, Math.round(Number(json.data.amount) || 0));
@@ -3480,28 +5307,34 @@ app.post('/api/topup/check-status', async (req, res) => {
           ? pending.creditedAmount
           : Math.max(0, gatewayPaidAmount || pending?.amount || 0);
       if (paidAmount > 0) {
-        walletStore = {
-          ...walletStore,
-          balanceIdr: walletStore.balanceIdr + paidAmount,
-          creditedTransactionIds: [...walletStore.creditedTransactionIds, transactionId],
-          deposits: [
-            {
-              id: `dep_${Date.now()}`,
-              reference: transactionId,
-              date: new Date().toISOString(),
-              method: 'Qris',
-              amount: paidAmount,
-              status: 'completed',
-            },
-            ...walletStore.deposits,
-          ],
+        const depositEntry: WalletDepositRecord = {
+          id: `dep_${Date.now()}`,
+          reference: transactionId,
+          date: new Date().toISOString(),
+          method: 'Qris',
+          amount: paidAmount,
+          status: 'completed',
         };
-        pendingQrisInvoices.delete(transactionId);
-        try {
-          saveWalletState(walletStore);
-        } catch {
-          // Non-fatal persistence fallback
+        if (walletCtx.storage === 'supabase' && walletCtx.supabaseUserId) {
+          await recordSupabaseDeposit({
+            userId: walletCtx.supabaseUserId,
+            reference: transactionId,
+            method: 'Qris',
+            amountIdr: paidAmount,
+            promoCode: pending?.promoCode ?? null,
+            status: 'completed',
+          }).catch(() => {});
         }
+        if (pending?.promoCode) {
+          await incrementServerPromoUsage(pending.promoCode).catch(() => {});
+        }
+        currentWallet = await persistWalletForContext(walletCtx, {
+          ...currentWallet,
+          balanceIdr: currentWallet.balanceIdr + paidAmount,
+          creditedTransactionIds: [...currentWallet.creditedTransactionIds, transactionId],
+          deposits: [depositEntry, ...currentWallet.deposits],
+        });
+        pendingQrisInvoices.delete(transactionId);
         creditedNow = true;
       }
     }
@@ -3510,7 +5343,7 @@ app.post('/api/topup/check-status', async (req, res) => {
       ok: true,
       data: json.data,
       credited: creditedNow,
-      wallet: toPublicWallet(walletStore),
+      wallet: toPublicWallet(currentWallet),
     });
   } catch (err: unknown) {
     const message =
@@ -3887,6 +5720,7 @@ app.post('/api/v1/images/generations', async (req, res) => {
 
   try {
     const result = await runImageGeneration({ prompt, model, aspectRatio });
+    recordSuccessfulApiKeyUsage(auth.keyId);
     const origin = `${req.protocol}://${req.get('host')}`;
     res.json({
       created: Math.floor(Date.now() / 1000),
@@ -3997,19 +5831,125 @@ app.post('/api/media/generate-video', async (req, res) => {
 });
 
 // POST /api/media/generate-speech (TTS)
-const ALLOWED_TTS_MODELS = new Set(['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts']);
+const OPENROUTER_TTS_MODELS = new Set(['fish-audio/s3-pro:free', 'fish-audio/s3-pro']);
+const ALLOWED_TTS_MODELS = new Set([
+  'fish-audio/s3-pro:free',
+  'fish-audio/s3-pro',
+  'gemini-3.8-flash-lite-tts',
+  'gemini-3.8-flash-tts',
+]);
+
+async function runOpenRouterSpeech(opts: {
+  model: string;
+  input: string;
+  voice?: string;
+  responseFormat?: 'mp3' | 'pcm';
+  speed?: number;
+  instructions?: string;
+}): Promise<{ buffer: Buffer; mimeType: string; format: 'mp3' | 'pcm' }> {
+  const apiKey = process.env.OPENROUTER_API_KEY?.trim();
+  if (!apiKey) {
+    const err = new Error('Layanan Text-to-Speech belum aktif pada gateway.') as Error & {
+      status?: number;
+    };
+    err.status = 503;
+    throw err;
+  }
+
+  const upstreamModel =
+    opts.model === 'fish-audio/s3-pro' ? 'fish-audio/s3-pro:free' : opts.model;
+  const format: 'mp3' | 'pcm' = opts.responseFormat === 'pcm' ? 'pcm' : 'mp3';
+
+  const bodyPayload: Record<string, unknown> = {
+    model: upstreamModel,
+    input: opts.input,
+    response_format: format,
+  };
+  if (opts.voice && opts.voice.trim()) {
+    bodyPayload.voice = opts.voice.trim();
+  }
+  if (typeof opts.speed === 'number' && Number.isFinite(opts.speed)) {
+    bodyPayload.speed = Math.min(2, Math.max(0.5, opts.speed));
+  }
+  if (opts.instructions && opts.instructions.trim()) {
+    bodyPayload.instructions = opts.instructions.trim().slice(0, 500);
+  }
+
+  const upRes = await fetch('https://openrouter.ai/api/v1/audio/speech', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+      'HTTP-Referer': process.env.APP_URL || 'https://cerrapi.web.id',
+      'X-Title': 'Cerra API',
+    },
+    body: JSON.stringify(bodyPayload),
+  });
+
+  if (!upRes.ok) {
+    const errText = await upRes.text().catch(() => '');
+    if (upRes.status === 503 || /maintenance|unavailable|offline/i.test(errText)) {
+      markModelMaintenance(upstreamModel);
+    }
+    const err = new Error(errText || `HTTP ${upRes.status}`) as Error & { status?: number };
+    err.status = upRes.status;
+    throw err;
+  }
+
+  const contentType = (upRes.headers.get('content-type') || '').toLowerCase();
+  if (contentType.includes('application/json')) {
+    const jsonPayload = (await upRes.json().catch(() => ({}))) as {
+      error?: unknown;
+      audio?: string;
+      data?: string;
+    };
+    if (jsonPayload.error) {
+      const err = new Error(JSON.stringify(jsonPayload.error)) as Error & { status?: number };
+      err.status = 502;
+      throw err;
+    }
+    const b64 = jsonPayload.audio || jsonPayload.data || '';
+    if (!b64) {
+      const err = new Error('Model mengembalikan audio kosong.') as Error & { status?: number };
+      err.status = 502;
+      throw err;
+    }
+    return {
+      buffer: Buffer.from(b64, 'base64'),
+      mimeType: format === 'pcm' ? 'audio/pcm' : 'audio/mpeg',
+      format,
+    };
+  }
+
+  const arr = await upRes.arrayBuffer();
+  const buffer = Buffer.from(arr);
+  if (buffer.byteLength === 0) {
+    const err = new Error('Model mengembalikan audio kosong.') as Error & { status?: number };
+    err.status = 502;
+    throw err;
+  }
+  return {
+    buffer,
+    mimeType:
+      contentType.startsWith('audio/')
+        ? contentType.split(';')[0]
+        : format === 'pcm'
+        ? 'audio/pcm'
+        : 'audio/mpeg',
+    format,
+  };
+}
 
 app.post('/api/media/generate-speech', async (req, res) => {
   const lang: 'id' | 'en' = req.body?.language === 'en' ? 'en' : 'id';
   const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim().slice(0, 2500) : '';
   const requestedModel =
-    typeof req.body?.model === 'string' ? req.body.model.trim() : 'gemini-3.8-flash-lite-tts';
+    typeof req.body?.model === 'string' ? req.body.model.trim() : 'fish-audio/s3-pro:free';
   const model = ALLOWED_TTS_MODELS.has(requestedModel)
     ? requestedModel
-    : 'gemini-3.8-flash-lite-tts';
-  const voiceRaw = typeof req.body?.voice === 'string' ? req.body.voice.trim() : 'Kore';
-  const allowedVoices = new Set(['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr']);
-  const voice = allowedVoices.has(voiceRaw) ? voiceRaw : 'Kore';
+    : 'fish-audio/s3-pro:free';
+  const voiceRaw = typeof req.body?.voice === 'string' ? req.body.voice.trim() : '';
+  const geminiVoices = new Set(['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr']);
 
   if (!prompt) {
     res.status(400).json({ ok: false, error: lang === 'en' ? 'Text is required.' : 'Teks suara wajib diisi.' });
@@ -4017,6 +5957,40 @@ app.post('/api/media/generate-speech', async (req, res) => {
   }
 
   try {
+    if (OPENROUTER_TTS_MODELS.has(model)) {
+      const walletCtx = await resolveWalletContext(req);
+      const customVoice = voiceRaw && !geminiVoices.has(voiceRaw) ? voiceRaw : undefined;
+      const speech = await runOpenRouterSpeech({
+        model,
+        input: prompt,
+        voice: customVoice,
+        responseFormat: 'mp3',
+        speed: typeof req.body?.speed === 'number' ? req.body.speed : undefined,
+        instructions: typeof req.body?.instructions === 'string' ? req.body.instructions : undefined,
+      });
+      const url = storeMediaBlob(speech.buffer, speech.mimeType);
+      const approxIn = Math.max(8, Math.round(prompt.length / 4));
+      const approxOut = Math.max(16, Math.round(speech.buffer.byteLength / 256));
+      await deductTokensForContext(walletCtx, approxIn, approxOut, {
+        modelId: stripFreeSuffix(model),
+        provider: 'fish-audio',
+      }).catch(() => {});
+
+      res.json({
+        ok: true,
+        model: stripFreeSuffix(model),
+        media: {
+          kind: 'audio',
+          url,
+          mimeType: speech.mimeType,
+          prompt,
+          label: 'Fish Audio S3 Pro',
+        },
+      });
+      return;
+    }
+
+    const voice = geminiVoices.has(voiceRaw) ? voiceRaw : 'Kore';
     const audioAi = getAudioAiClient();
     const interaction = await (audioAi.interactions as unknown as {
       create: (arg: Record<string, unknown>) => Promise<{
@@ -4069,6 +6043,111 @@ app.post('/api/media/generate-speech', async (req, res) => {
     });
   } catch (err) {
     handleMediaError(res, err, lang);
+  }
+});
+
+// POST /api/v1/audio/speech — OpenAI-compatible Text-to-Speech Gateway endpoint
+app.post('/api/v1/audio/speech', async (req, res) => {
+  const auth = authenticateGatewayRequest(req);
+  if (!auth.ok) {
+    if (auth.retryAfterSec) {
+      res.setHeader('Retry-After', String(auth.retryAfterSec));
+    }
+    res.status(auth.status ?? 401).json({
+      error: {
+        message: auth.error,
+        type: auth.code ?? 'authentication_error',
+        code: auth.status ?? 401,
+      },
+    });
+    return;
+  }
+
+  const walletCtx = await resolveWalletContext(req, auth.ownerEmail);
+  if (
+    ENFORCE_BALANCE_402 &&
+    walletCtx.wallet.balanceIdr <= 0 &&
+    walletCtx.wallet.freeTokensRemaining <= 0 &&
+    walletCtx.wallet.bonusTokensRemaining <= 0
+  ) {
+    res.status(402).json({
+      error: {
+        message: 'Kuota token dan saldo Anda telah habis. Silakan topup atau tunggu reset 12 jam.',
+        type: 'insufficient_balance',
+        code: 402,
+      },
+    });
+    return;
+  }
+
+  const requestedModel =
+    typeof req.body?.model === 'string' && req.body.model.trim()
+      ? req.body.model.trim()
+      : 'fish-audio/s3-pro:free';
+  const input = typeof req.body?.input === 'string' ? req.body.input.trim().slice(0, 4096) : '';
+  if (!input) {
+    res.status(400).json({
+      error: {
+        message: 'Parameter input wajib berupa teks tidak kosong.',
+        type: 'invalid_request_error',
+        code: 400,
+      },
+    });
+    return;
+  }
+
+  if (!OPENROUTER_TTS_MODELS.has(requestedModel)) {
+    res.status(400).json({
+      error: {
+        message: `Model '${stripFreeSuffix(requestedModel)}' tidak didukung pada endpoint /v1/audio/speech. Gunakan 'fish-audio/s3-pro'.`,
+        type: 'invalid_request_error',
+        code: 400,
+      },
+    });
+    return;
+  }
+
+  const responseFormat: 'mp3' | 'pcm' =
+    req.body?.response_format === 'pcm' ? 'pcm' : 'mp3';
+  const voice = typeof req.body?.voice === 'string' ? req.body.voice.trim() : undefined;
+  const speed = typeof req.body?.speed === 'number' ? req.body.speed : undefined;
+  const instructions =
+    typeof req.body?.instructions === 'string' ? req.body.instructions : undefined;
+
+  try {
+    const speech = await runOpenRouterSpeech({
+      model: requestedModel,
+      input,
+      voice,
+      responseFormat,
+      speed,
+      instructions,
+    });
+    const approxIn = Math.max(8, Math.round(input.length / 4));
+    const approxOut = Math.max(16, Math.round(speech.buffer.byteLength / 256));
+    const deducted = await deductTokensForContext(walletCtx, approxIn, approxOut, {
+      modelId: stripFreeSuffix(requestedModel),
+      provider: 'fish-audio',
+    });
+    recordSuccessfulApiKeyUsage(auth.keyId);
+    applyGatewayAuthHeaders(res, auth);
+    res.setHeader('X-Cerra-Cost-IDR', String(deducted.costIdr));
+    res.setHeader('Content-Type', speech.mimeType);
+    res.setHeader('Content-Length', String(speech.buffer.byteLength));
+    res.send(speech.buffer);
+  } catch (err: unknown) {
+    const status =
+      typeof (err as { status?: number })?.status === 'number'
+        ? (err as { status: number }).status
+        : 502;
+    const rawMsg = err instanceof Error ? err.message : 'Layanan audio mengalami gangguan.';
+    res.status(status).json({
+      error: {
+        message: formatModelGatewayError(rawMsg, status, 'id'),
+        code: status,
+        url: CERRA_SUPPORT_URL,
+      },
+    });
   }
 });
 
@@ -4202,14 +6281,19 @@ app.post('/api/media/generate-music', async (req, res) => {
 });
 
 app.post('/api/chat', async (req, res) => {
-  if (walletStore.balanceIdr <= 0) {
+  const walletCtx = await resolveWalletContext(req);
+  if (
+    walletCtx.wallet.balanceIdr <= 0 &&
+    walletCtx.wallet.freeTokensRemaining <= 0 &&
+    walletCtx.wallet.bonusTokensRemaining <= 0
+  ) {
     res.status(402).json({
       code: 402,
       topupUrl: CERRA_SUPPORT_URL,
       error:
         req.body?.language === 'en'
-          ? 'Error 402 (Payment Required): Your wallet balance is Rp.0. Please top up first to continue chatting with Cerra AI.'
-          : 'Error 402 (Payment Required): Saldo wallet Anda Rp.0. Silakan lakukan topup terlebih dahulu untuk melanjutkan percakapan dengan Cerra AI.',
+          ? 'Error 402 (Payment Required): Your token quota and wallet balance are exhausted. Please top up or wait for the 12-hour token reset.'
+          : 'Error 402 (Payment Required): Kuota token dan saldo wallet Anda telah habis. Silakan lakukan topup atau tunggu reset token 12 jam.',
     });
     return;
   }
@@ -4741,31 +6825,45 @@ app.post('/api/chat', async (req, res) => {
       }
 
       if (!clientClosed && !res.writableEnded) {
-        const approxInputTokens = Math.max(12, Math.round(promptInput.length / 4));
-        const approxOutputTokens = Math.max(10, Math.round(totalChars / 4));
-        const totalTokensNow = approxInputTokens + approxOutputTokens;
-        let costIdr = 0;
-        let billingMode: 'free-chat' | 'pay-as-you-go' = 'free-chat';
-        if (walletStore.freeTokensRemaining > 0) {
-          deductWalletUsage(0, approxOutputTokens, totalTokensNow);
+        if (totalChars <= 0) {
+          res.write(
+            `data: ${JSON.stringify({
+              type: 'error',
+              code: 502,
+              url: CERRA_SUPPORT_URL,
+              error: formatModelGatewayError(
+                language === 'en'
+                  ? 'Model returned an empty response. No tokens were deducted.'
+                  : 'Model mengembalikan respons kosong. Token tidak dipotong.',
+                502,
+                language
+              ),
+            })}\n\n`
+          );
         } else {
-          costIdr = calculatePayAsYouGoIDR(approxInputTokens, approxOutputTokens);
-          billingMode = 'pay-as-you-go';
-          deductWalletUsage(costIdr, approxOutputTokens, 0);
+          const approxInputTokens = Math.max(12, Math.round(promptInput.length / 4));
+          const approxOutputTokens = Math.max(1, Math.round(totalChars / 4));
+          const totalTokensNow = approxInputTokens + approxOutputTokens;
+          const deducted = await deductTokensForContext(walletCtx, approxInputTokens, approxOutputTokens, {
+            modelId: selectedModel,
+            provider: cachedMatch?.provider || resolvedSource,
+          });
+          res.write(
+            `data: ${JSON.stringify({
+              type: 'done',
+              billing: deducted.billingMode,
+              usage: {
+                inputTokens: approxInputTokens,
+                outputTokens: approxOutputTokens,
+                totalTokens: totalTokensNow,
+                costIdr: deducted.costIdr,
+                remainingTokens: getAvailableTokens(deducted.wallet),
+                freeTokensRemaining: deducted.wallet.freeTokensRemaining,
+                bonusTokensRemaining: deducted.wallet.bonusTokensRemaining,
+              },
+            })}\n\n`
+          );
         }
-        res.write(
-          `data: ${JSON.stringify({
-            type: 'done',
-            billing: billingMode,
-            usage: {
-              inputTokens: approxInputTokens,
-              outputTokens: approxOutputTokens,
-              totalTokens: totalTokensNow,
-              costIdr,
-              remainingTokens: getAvailableTokens(walletStore),
-            },
-          })}\n\n`
-        );
       }
     } catch (err: unknown) {
       const errCode =
@@ -5034,30 +7132,42 @@ app.post('/api/chat', async (req, res) => {
     }
 
     if (!clientClosed && !res.writableEnded) {
-      const approxInputTokens = Math.max(12, Math.round(promptInput.length / 4));
-      const approxOutputTokens = Math.max(10, Math.round(totalChars / 4));
-      const totalTokensNow = approxInputTokens + approxOutputTokens;
-      let costIdr = 0;
-      let billingMode: 'free-chat' | 'pay-as-you-go' = 'free-chat';
-      if (walletStore.freeTokensRemaining > 0) {
-        deductWalletUsage(0, approxOutputTokens, totalTokensNow);
+      if (totalChars <= 0) {
+        emitEvent({
+          type: 'error',
+          code: 502,
+          url: CERRA_SUPPORT_URL,
+          error: formatModelGatewayError(
+            language === 'en'
+              ? 'Model returned an empty response. No tokens were deducted.'
+              : 'Model mengembalikan respons kosong. Token tidak dipotong.',
+            502,
+            language
+          ),
+        });
       } else {
-        costIdr = calculatePayAsYouGoIDR(approxInputTokens, approxOutputTokens);
-        billingMode = 'pay-as-you-go';
-        deductWalletUsage(costIdr, approxOutputTokens, 0);
+        const approxInputTokens = Math.max(12, Math.round(promptInput.length / 4));
+        const approxOutputTokens = Math.max(1, Math.round(totalChars / 4));
+        const totalTokensNow = approxInputTokens + approxOutputTokens;
+        const deducted = await deductTokensForContext(walletCtx, approxInputTokens, approxOutputTokens, {
+          modelId: selectedModel,
+          provider: cachedMatch?.provider || 'Google Gemini',
+        });
+        emitEvent({
+          type: 'done',
+          billing: deducted.billingMode,
+          sources: Array.from(citationsByUrl.values()),
+          usage: {
+            inputTokens: approxInputTokens,
+            outputTokens: approxOutputTokens,
+            totalTokens: totalTokensNow,
+            costIdr: deducted.costIdr,
+            remainingTokens: getAvailableTokens(deducted.wallet),
+            freeTokensRemaining: deducted.wallet.freeTokensRemaining,
+            bonusTokensRemaining: deducted.wallet.bonusTokensRemaining,
+          },
+        });
       }
-      emitEvent({
-        type: 'done',
-        billing: billingMode,
-        sources: Array.from(citationsByUrl.values()),
-        usage: {
-          inputTokens: approxInputTokens,
-          outputTokens: approxOutputTokens,
-          totalTokens: totalTokensNow,
-          costIdr,
-          remainingTokens: getAvailableTokens(walletStore),
-        },
-      });
     }
   } catch (err: unknown) {
     const rawMsg = err instanceof Error ? err.message : '';
@@ -5087,10 +7197,16 @@ app.post('/api/v1/chat/completions', async (req, res) => {
     return;
   }
 
-  if (ENFORCE_BALANCE_402 && walletStore.balanceIdr <= 0) {
+  const walletCtx = await resolveWalletContext(req, auth.ownerEmail);
+  if (
+    ENFORCE_BALANCE_402 &&
+    walletCtx.wallet.balanceIdr <= 0 &&
+    walletCtx.wallet.freeTokensRemaining <= 0 &&
+    walletCtx.wallet.bonusTokensRemaining <= 0
+  ) {
     res.status(402).json({
       error: {
-        message: 'Saldo Anda tidak mencukupi. Silakan lakukan topup terlebih dahulu.',
+        message: 'Kuota token dan saldo Anda telah habis. Silakan topup atau tunggu reset 12 jam.',
         type: 'insufficient_balance',
         code: 402,
       },
@@ -5177,6 +7293,208 @@ app.post('/api/v1/chat/completions', async (req, res) => {
         url: CERRA_SUPPORT_URL,
       },
     });
+    return;
+  }
+  const lastUserPrompt =
+    [...validMessages].reverse().find((m) => m.role === 'user')?.content.trim() ||
+    validMessages[validMessages.length - 1]?.content.trim() ||
+    '';
+
+  if (OPENROUTER_TTS_MODELS.has(upstreamModel) || OPENROUTER_TTS_MODELS.has(publicModelId)) {
+    if (!lastUserPrompt) {
+      res.status(400).json({
+        error: {
+          message: 'Teks untuk diubah menjadi suara tidak boleh kosong.',
+          type: 'invalid_request_error',
+          code: 400,
+        },
+      });
+      return;
+    }
+    try {
+      const speech = await runOpenRouterSpeech({
+        model: upstreamModel,
+        input: lastUserPrompt.slice(0, 4096),
+        voice: typeof req.body?.voice === 'string' ? req.body.voice : undefined,
+        responseFormat: req.body?.response_format === 'pcm' ? 'pcm' : 'mp3',
+        speed: typeof req.body?.speed === 'number' ? req.body.speed : undefined,
+        instructions:
+          typeof req.body?.instructions === 'string' ? req.body.instructions : undefined,
+      });
+      const blobUrl = storeMediaBlob(speech.buffer, speech.mimeType);
+      const origin = `${req.protocol}://${req.get('host')}`;
+      const fullAudioUrl = `${origin}${blobUrl}`;
+      const approxIn = Math.max(8, Math.round(lastUserPrompt.length / 4));
+      const approxOut = Math.max(16, Math.round(speech.buffer.byteLength / 256));
+      const deducted = await deductTokensForContext(walletCtx, approxIn, approxOut, {
+        modelId: publicModelId,
+        provider: 'fish-audio',
+      });
+      recordSuccessfulApiKeyUsage(auth.keyId);
+      applyGatewayAuthHeaders(res, auth);
+      res.setHeader('X-Cerra-Cost-IDR', String(deducted.costIdr));
+
+      const textOutput = `[Audio berhasil dibuat](${fullAudioUrl})`;
+      if (wantStream) {
+        const completionId = `chatcmpl_${Date.now()}`;
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.setHeader('Connection', 'keep-alive');
+        res.write(
+          `data: ${JSON.stringify({
+            id: completionId,
+            object: 'chat.completion.chunk',
+            model: publicModelId,
+            choices: [{ index: 0, delta: { content: textOutput }, finish_reason: null }],
+            audio: { url: fullAudioUrl, mime_type: speech.mimeType, format: speech.format },
+          })}\n\n`
+        );
+        res.write(
+          `data: ${JSON.stringify({
+            id: completionId,
+            object: 'chat.completion.chunk',
+            model: publicModelId,
+            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          })}\n\n`
+        );
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+
+      res.json({
+        id: `chatcmpl_${Date.now()}`,
+        object: 'chat.completion',
+        model: publicModelId,
+        billing_mode: deducted.billingMode,
+        cost_idr: deducted.costIdr,
+        audio: { url: fullAudioUrl, mime_type: speech.mimeType, format: speech.format },
+        choices: [
+          {
+            index: 0,
+            message: { role: 'assistant', content: textOutput },
+            finish_reason: 'stop',
+          },
+        ],
+        usage: {
+          prompt_tokens: approxIn,
+          completion_tokens: approxOut,
+          total_tokens: approxIn + approxOut,
+          cost_idr: deducted.costIdr,
+        },
+      });
+    } catch (err: unknown) {
+      const status =
+        typeof (err as { status?: number })?.status === 'number'
+          ? (err as { status: number }).status
+          : 502;
+      const rawMsg = err instanceof Error ? err.message : 'Layanan audio mengalami gangguan.';
+      res.status(status).json({
+        error: {
+          message: formatModelGatewayError(rawMsg, status, 'id'),
+          code: status,
+          url: CERRA_SUPPORT_URL,
+        },
+      });
+    }
+    return;
+  }
+
+  if (ALLOWED_IMAGE_MODELS.has(upstreamModel) || ALLOWED_IMAGE_MODELS.has(publicModelId)) {
+    if (!lastUserPrompt) {
+      res.status(400).json({
+        error: {
+          message: 'Prompt gambar tidak boleh kosong.',
+          type: 'invalid_request_error',
+          code: 400,
+        },
+      });
+      return;
+    }
+    try {
+      const targetImgModel = ALLOWED_IMAGE_MODELS.has(upstreamModel)
+        ? upstreamModel
+        : publicModelId;
+      const result = await runImageGeneration({
+        prompt: lastUserPrompt.slice(0, 1500),
+        model: targetImgModel,
+        aspectRatio: '1:1',
+      });
+      const origin = `${req.protocol}://${req.get('host')}`;
+      const fullImageUrl = `${origin}${result.url}`;
+      const approxIn = Math.max(8, Math.round(lastUserPrompt.length / 4));
+      const approxOut = 128;
+      const deducted = await deductTokensForContext(walletCtx, approxIn, approxOut, {
+        modelId: publicModelId,
+        provider: cachedMatch?.provider || 'sensenova',
+      });
+      recordSuccessfulApiKeyUsage(auth.keyId);
+      applyGatewayAuthHeaders(res, auth);
+      res.setHeader('X-Cerra-Cost-IDR', String(deducted.costIdr));
+
+      const markdownContent = `![Generated Image](${fullImageUrl})`;
+      if (wantStream) {
+        const completionId = `chatcmpl_${Date.now()}`;
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache, no-transform');
+        res.setHeader('Connection', 'keep-alive');
+        res.write(
+          `data: ${JSON.stringify({
+            id: completionId,
+            object: 'chat.completion.chunk',
+            model: publicModelId,
+            choices: [{ index: 0, delta: { content: markdownContent }, finish_reason: null }],
+            image: { url: fullImageUrl },
+          })}\n\n`
+        );
+        res.write(
+          `data: ${JSON.stringify({
+            id: completionId,
+            object: 'chat.completion.chunk',
+            model: publicModelId,
+            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          })}\n\n`
+        );
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+
+      res.json({
+        id: `chatcmpl_${Date.now()}`,
+        object: 'chat.completion',
+        model: publicModelId,
+        billing_mode: deducted.billingMode,
+        cost_idr: deducted.costIdr,
+        image: { url: fullImageUrl },
+        choices: [
+          {
+            index: 0,
+            message: { role: 'assistant', content: markdownContent },
+            finish_reason: 'stop',
+          },
+        ],
+        usage: {
+          prompt_tokens: approxIn,
+          completion_tokens: approxOut,
+          total_tokens: approxIn + approxOut,
+          cost_idr: deducted.costIdr,
+        },
+      });
+    } catch (err: unknown) {
+      const msg = formatModelGatewayError(
+        err instanceof Error ? err.message : 'Layanan gambar mengalami gangguan.',
+        502,
+        'id'
+      );
+      res.status(502).json({
+        error: {
+          message: msg,
+          code: 502,
+          url: CERRA_SUPPORT_URL,
+        },
+      });
+    }
     return;
   }
   const isXKiro = cachedMatch?.source === 'xkiro';
@@ -5352,21 +7670,85 @@ app.post('/api/v1/chat/completions', async (req, res) => {
       res.setHeader('Connection', 'keep-alive');
       res.setHeader('X-Accel-Buffering', 'no');
       const reader = upRes.body.getReader();
-      let streamedBytes = 0;
+      const decoder = new TextDecoder();
+      let sseBuffer = '';
+      let streamErrored = false;
+      let hasContentDelta = false;
+      let outputChars = 0;
+
       while (true) {
         const { value, done } = await reader.read();
         if (done) break;
-        if (value) streamedBytes += value.byteLength;
+        if (value) {
+          sseBuffer += decoder.decode(value, { stream: true });
+          const lines = sseBuffer.split('\n');
+          sseBuffer = lines.pop() ?? '';
+          for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line.startsWith('data:')) continue;
+            const jsonStr = line.slice(5).trim();
+            if (!jsonStr || jsonStr === '[DONE]') continue;
+            try {
+              const parsedChunk = JSON.parse(jsonStr) as {
+                error?: unknown;
+                choices?: Array<{ delta?: { content?: string; reasoning?: string; reasoning_content?: string } }>;
+              };
+              if (parsedChunk.error) {
+                streamErrored = true;
+              } else {
+                const delta = parsedChunk.choices?.[0]?.delta;
+                const chunkText = (delta?.content || '') + (delta?.reasoning || '') + (delta?.reasoning_content || '');
+                if (chunkText.length > 0) {
+                  hasContentDelta = true;
+                  outputChars += chunkText.length;
+                }
+              }
+            } catch {
+              // ignore non-JSON SSE keep-alive fragments
+            }
+          }
+        }
         res.write(value);
       }
-      const promptChars = validMessages.reduce(
-        (s: number, m: { content: string }) => s + m.content.length,
-        0
-      );
-      const approxIn = Math.max(8, Math.round(promptChars / 4));
-      const approxOut = Math.max(4, Math.round(streamedBytes / 16));
-      const costIdr = calculatePayAsYouGoIDR(approxIn, approxOut);
-      deductWalletUsage(costIdr, approxOut);
+
+      const finalLine = (sseBuffer + decoder.decode()).trim();
+      if (finalLine.startsWith('data:')) {
+        const jsonStr = finalLine.slice(5).trim();
+        if (jsonStr && jsonStr !== '[DONE]') {
+          try {
+            const parsedChunk = JSON.parse(jsonStr) as {
+              error?: unknown;
+              choices?: Array<{ delta?: { content?: string; reasoning?: string; reasoning_content?: string } }>;
+            };
+            if (parsedChunk.error) {
+              streamErrored = true;
+            } else {
+              const delta = parsedChunk.choices?.[0]?.delta;
+              const chunkText = (delta?.content || '') + (delta?.reasoning || '') + (delta?.reasoning_content || '');
+              if (chunkText.length > 0) {
+                hasContentDelta = true;
+                outputChars += chunkText.length;
+              }
+            }
+          } catch {
+            // ignore non-JSON tail
+          }
+        }
+      }
+
+      if (!streamErrored && hasContentDelta) {
+        const promptChars = validMessages.reduce(
+          (s: number, m: { content: string }) => s + m.content.length,
+          0
+        );
+        const approxIn = Math.max(8, Math.round(promptChars / 4));
+        const approxOut = Math.max(1, Math.round(outputChars / 4));
+        await deductTokensForContext(walletCtx, approxIn, approxOut, {
+          modelId: publicModelId,
+          provider: publicModelId.includes('/') ? publicModelId.split('/')[0] : 'Cerra Gateway',
+        });
+        recordSuccessfulApiKeyUsage(auth.keyId);
+      }
       res.end();
       return;
     }
@@ -5381,12 +7763,13 @@ app.post('/api/v1/chat/completions', async (req, res) => {
     ) {
       markModelMaintenance(upstreamModel);
     }
-    if (!upRes.ok) {
-      const sanitizedMsg = formatModelGatewayError(payload, upRes.status, 'id');
-      res.status(upRes.status).json({
+    if (!upRes.ok || payload.error) {
+      const statusOut = !upRes.ok ? upRes.status : 502;
+      const sanitizedMsg = formatModelGatewayError(payload, statusOut, 'id');
+      res.status(statusOut).json({
         error: {
           message: sanitizedMsg,
-          code: upRes.status,
+          code: statusOut,
           url: CERRA_SUPPORT_URL,
         },
       });
@@ -5395,14 +7778,17 @@ app.post('/api/v1/chat/completions', async (req, res) => {
 
     const inTok = payload.usage?.prompt_tokens ?? 0;
     const outTok = payload.usage?.completion_tokens ?? 0;
-    const costIdr = calculatePayAsYouGoIDR(inTok, outTok);
-    deductWalletUsage(costIdr, outTok);
-    res.setHeader('X-Cerra-Cost-IDR', String(costIdr));
+    const deducted = await deductTokensForContext(walletCtx, inTok, outTok, {
+      modelId: publicModelId,
+      provider: publicModelId.includes('/') ? publicModelId.split('/')[0] : 'Cerra Gateway',
+    });
+    recordSuccessfulApiKeyUsage(auth.keyId);
+    res.setHeader('X-Cerra-Cost-IDR', String(deducted.costIdr));
     res.status(upRes.status).json({
       ...payload,
       model: publicModelId,
-      billing_mode: 'pay-as-you-go',
-      cost_idr: costIdr,
+      billing_mode: deducted.billingMode,
+      cost_idr: deducted.costIdr,
     });
   } catch (err: unknown) {
     const msg = formatModelGatewayError(
@@ -5412,6 +7798,82 @@ app.post('/api/v1/chat/completions', async (req, res) => {
     );
     res.status(502).json({ error: { message: msg, code: 502, url: CERRA_SUPPORT_URL } });
   }
+});
+
+// Real-time public aggregate platform statistics (no PII, no simulation)
+let liveStatsCache: {
+  at: number;
+  payload: {
+    ok: true;
+    totalTokensStreamed: number;
+    totalRequestsProcessed: number;
+    totalUsers: number;
+    updatedAt: string;
+  };
+} | null = null;
+
+app.get('/api/stats/live', async (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const now = Date.now();
+  if (liveStatsCache && now - liveStatsCache.at < 3000) {
+    res.json(liveStatsCache.payload);
+    return;
+  }
+
+  let totalUsers = 0;
+  let totalRequests = 0;
+  let totalTokens = 0;
+
+  if (isSupabaseConfigured()) {
+    try {
+      const dbStats = await getSupabasePublicLiveStats();
+      totalUsers = Math.max(totalUsers, dbStats.totalUsers);
+      totalRequests = Math.max(totalRequests, dbStats.totalRequests);
+      totalTokens = Math.max(totalTokens, dbStats.totalTokens);
+    } catch {
+      // Fall through to local snapshot if DB is temporarily unreachable
+    }
+  }
+
+  const localUsers = loadLocalUsers();
+  const seenEmails = new Set<string>();
+  for (const u of localUsers) {
+    if (u.email) seenEmails.add(u.email.trim().toLowerCase());
+  }
+  let localWalletRequests = 0;
+  let localWalletOutputTokens = 0;
+  for (const [email, w] of Object.entries(walletsByEmailStore)) {
+    if (email && email !== '__guest__') seenEmails.add(email.trim().toLowerCase());
+    localWalletRequests += Number(w?.totalRequests) || 0;
+    localWalletOutputTokens += Number(w?.totalOutputTokens) || 0;
+  }
+  const localLogTokens = usageEventsCache.reduce(
+    (sum, ev) => sum + (Number(ev.totalTokens) || 0),
+    0
+  );
+  const localKeyRequests = apiKeysStore.reduce(
+    (sum, k) => sum + (Number(k.requestCount) || 0),
+    0
+  );
+
+  if (!isSupabaseConfigured()) {
+    totalUsers = seenEmails.size;
+    totalRequests = Math.max(localWalletRequests, usageEventsCache.length, localKeyRequests);
+    totalTokens = Math.max(localLogTokens, localWalletOutputTokens);
+  } else {
+    totalRequests = Math.max(totalRequests, localKeyRequests);
+    totalTokens = Math.max(totalTokens, localLogTokens);
+  }
+
+  const payload = {
+    ok: true as const,
+    totalTokensStreamed: Math.max(0, Math.round(totalTokens)),
+    totalRequestsProcessed: Math.max(0, Math.round(totalRequests)),
+    totalUsers: Math.max(0, Math.round(totalUsers)),
+    updatedAt: new Date().toISOString(),
+  };
+  liveStatsCache = { at: now, payload };
+  res.json(payload);
 });
 
 // Health check endpoint for hosting platforms (e.g. Render)
@@ -5449,6 +7911,10 @@ async function startServer() {
         const reqPath = req.path || '/';
         const isValidRoute =
           reqPath === '/' ||
+          reqPath === '/terms' ||
+          reqPath === '/privacy' ||
+          reqPath === '/role/admin' ||
+          reqPath === '/role/admin/' ||
           reqPath === '/sso-callback' ||
           RESET_SLUG_RE.test(reqPath.replace(/^\/|\/$/g, ''));
         res.status(isValidRoute ? 200 : 404).sendFile(path.join(distPath, 'index.html'));

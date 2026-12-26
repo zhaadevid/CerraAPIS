@@ -9,6 +9,7 @@ import type {
   ModelsTierFilter,
   TabKey,
   ThemeMode,
+  WalletSnapshot,
 } from './lib/types';
 import {
   deriveProfileFromEmail,
@@ -38,14 +39,32 @@ import {
   type AuthSuccessPayload,
 } from './components/AuthPage';
 import { NotFoundPage } from './components/NotFoundPage';
+import { AdminDashboardView } from './components/AdminDashboardView';
 
 const TAB_ORDER: TabKey[] = ['dashboard', 'models', 'chat', 'topup', 'profile'];
 const RESET_SLUG_PATH_RE = /^\/([A-Za-z0-9_-]{20})\/?$/;
+
+function isAdminPortalLocation(): boolean {
+  try {
+    const path = window.location.pathname.toLowerCase();
+    if (path === '/role/admin' || path === '/role/admin/') return true;
+    if (path === '/sso-callback' && sessionStorage.getItem('cerra_admin_sso_pending') === '1') {
+      return true;
+    }
+  } catch {
+    // Ignore URL errors
+  }
+  return false;
+}
 
 function isKnownPathname(pathname: string): boolean {
   return (
     pathname === '/' ||
     pathname === '' ||
+    pathname === '/terms' ||
+    pathname === '/privacy' ||
+    pathname === '/role/admin' ||
+    pathname === '/role/admin/' ||
     pathname === '/sso-callback' ||
     RESET_SLUG_PATH_RE.test(pathname)
   );
@@ -75,12 +94,13 @@ type AppView = 'landing' | 'auth' | 'app' | 'terms' | 'privacy';
 
 function readInitialView(isAuthenticated: boolean): { view: AppView; authMode: 'login' | 'signup' } {
   try {
-    if (isClerkEnabled && window.location.pathname === '/sso-callback') {
+    const path = window.location.pathname.toLowerCase();
+    if (isClerkEnabled && path === '/sso-callback') {
       return { view: 'auth', authMode: 'login' };
     }
     const hash = window.location.hash.replace('#', '').toLowerCase();
-    if (hash === 'terms') return { view: 'terms', authMode: 'login' };
-    if (hash === 'privacy') return { view: 'privacy', authMode: 'login' };
+    if (path === '/terms' || hash === 'terms') return { view: 'terms', authMode: 'login' };
+    if (path === '/privacy' || hash === 'privacy') return { view: 'privacy', authMode: 'login' };
     if (isAuthenticated) {
       return { view: 'app', authMode: 'login' };
     }
@@ -168,8 +188,9 @@ export default function App() {
             },
           };
         });
+        const path = window.location.pathname.toLowerCase();
         const hash = window.location.hash.replace('#', '').toLowerCase();
-        if (hash !== 'terms' && hash !== 'privacy') {
+        if (path !== '/terms' && path !== '/privacy' && hash !== 'terms' && hash !== 'privacy') {
           setAppView('app');
           setActiveTab('dashboard');
         }
@@ -265,6 +286,7 @@ export default function App() {
 
     const onPopState = () => {
       const currentPath = window.location.pathname;
+      const lowerPath = currentPath.toLowerCase();
       const slug = readInitialResetSlug();
       if (slug) {
         setNotFoundPath(null);
@@ -272,6 +294,10 @@ export default function App() {
       } else {
         setResetFlow(null);
         setNotFoundPath(isKnownPathname(currentPath) ? null : currentPath);
+        if (lowerPath === '/terms') setAppView('terms');
+        else if (lowerPath === '/privacy') setAppView('privacy');
+        else if (state.authenticated) setAppView('app');
+        else setAppView('landing');
       }
     };
 
@@ -280,13 +306,14 @@ export default function App() {
       cancelInitial?.();
       window.removeEventListener('popstate', onPopState);
     };
-  }, [state.profile.language]);
+  }, [state.profile.language, state.authenticated]);
 
   useEffect(() => {
     const onHashChange = () => {
+      const path = window.location.pathname.toLowerCase();
       const hash = window.location.hash.replace('#', '').toLowerCase();
-      if (hash === 'terms') setAppView('terms');
-      else if (hash === 'privacy') setAppView('privacy');
+      if (path === '/terms' || hash === 'terms') setAppView('terms');
+      else if (path === '/privacy' || hash === 'privacy') setAppView('privacy');
       else if (state.authenticated) {
         setAppView('app');
       } else if (hash === 'signup' || hash === 'register') {
@@ -318,69 +345,128 @@ export default function App() {
     }
     setAppView(resolvedNext);
     try {
-      const targetHash =
+      const targetUrl =
         resolvedNext === 'terms'
-          ? '#terms'
+          ? '/terms'
           : resolvedNext === 'privacy'
-          ? '#privacy'
+          ? '/privacy'
           : resolvedNext === 'auth'
           ? (nextAuthMode || authMode) === 'signup'
-            ? '#signup'
-            : '#login'
+            ? '/#signup'
+            : '/#login'
           : resolvedNext === 'app'
-          ? '#dashboard'
-          : '';
-      if (targetHash) {
-        window.history.pushState(null, '', targetHash);
-      } else {
-        window.history.pushState(null, '', window.location.pathname + window.location.search);
-      }
+          ? '/#dashboard'
+          : '/';
+      window.history.pushState(null, '', targetUrl);
     } catch {
       // Ignore history restriction
     }
     window.scrollTo({ top: 0, behavior: 'auto' });
   }
 
+  function applyWalletSnapshot(prev: CerraState, wallet: Partial<WalletSnapshot>): CerraState {
+    const nextBalance = typeof wallet.balance === 'number' ? wallet.balance : prev.balance;
+    const nextVerified =
+      typeof wallet.telegramVerified === 'boolean'
+        ? wallet.telegramVerified
+        : Boolean(prev.telegramVerified);
+    const nextStatus =
+      nextVerified
+        ? 'verified'
+        : wallet.telegramStatus === 'pending'
+        ? 'pending'
+        : wallet.telegramStatus === 'unverified'
+        ? 'unverified'
+        : prev.telegramStatus || 'unverified';
+    const nextFreeLimit =
+      typeof wallet.freeTokensLimit === 'number' && wallet.freeTokensLimit > 0
+        ? wallet.freeTokensLimit
+        : nextVerified
+        ? 1_000_000
+        : prev.freeTokensLimit || 500_000;
+    const nextFreeRemaining =
+      typeof wallet.freeTokensRemaining === 'number' && Number.isFinite(wallet.freeTokensRemaining)
+        ? Math.max(0, wallet.freeTokensRemaining)
+        : prev.freeTokensRemaining ?? nextFreeLimit;
+    const nextBonusRemaining =
+      typeof wallet.bonusTokensRemaining === 'number' && Number.isFinite(wallet.bonusTokensRemaining)
+        ? Math.max(0, wallet.bonusTokensRemaining)
+        : prev.bonusTokensRemaining ?? 0;
+
+    return {
+      ...prev,
+      balance: nextBalance,
+      totalSpend: typeof wallet.totalSpend === 'number' ? wallet.totalSpend : prev.totalSpend,
+      totalRequests:
+        typeof wallet.totalRequests === 'number' ? wallet.totalRequests : prev.totalRequests,
+      totalOutputTokens:
+        typeof wallet.totalOutputTokens === 'number'
+          ? wallet.totalOutputTokens
+          : prev.totalOutputTokens,
+      freeTokensLimit: nextFreeLimit,
+      freeTokensRemaining: nextFreeRemaining,
+      freeTokensResetAt:
+        typeof wallet.freeTokensResetAt === 'string'
+          ? wallet.freeTokensResetAt
+          : prev.freeTokensResetAt,
+      bonusTokensRemaining: nextBonusRemaining,
+      bonusTokensLimit:
+        typeof wallet.bonusTokensLimit === 'number'
+          ? wallet.bonusTokensLimit
+          : prev.bonusTokensLimit ?? 20_000_000,
+      bonusTokensClaimed:
+        typeof wallet.bonusTokensClaimed === 'boolean'
+          ? wallet.bonusTokensClaimed
+          : prev.bonusTokensClaimed,
+      telegramVerified: nextVerified,
+      telegramStatus: nextStatus,
+      telegramBotUrl:
+        typeof wallet.telegramBotUrl === 'string'
+          ? wallet.telegramBotUrl
+          : nextVerified
+          ? ''
+          : prev.telegramBotUrl,
+      tokensRemaining: nextFreeRemaining + estimateTokensFromBalance(nextBalance),
+      deposits: Array.isArray(wallet.deposits) ? wallet.deposits : prev.deposits,
+    };
+  }
+
   useEffect(() => {
     let active = true;
-    fetch('/api/wallet')
+    fetch('/api/wallet', { credentials: 'include' })
       .then((res) => (res.ok ? res.json() : null))
-      .then(
-        (
-          wallet: {
-            balance?: number;
-            totalSpend?: number;
-            totalRequests?: number;
-            totalOutputTokens?: number;
-            tokensRemaining?: number;
-            freeTokensRemaining?: number;
-            deposits?: DepositRecord[];
-          } | null
-        ) => {
-          if (!active || !wallet || typeof wallet.balance !== 'number') return;
-          setState((prev) => ({
-            ...prev,
-            balance: wallet.balance ?? prev.balance,
-            totalSpend: typeof wallet.totalSpend === 'number' ? wallet.totalSpend : prev.totalSpend,
-            totalRequests:
-              typeof wallet.totalRequests === 'number' ? wallet.totalRequests : prev.totalRequests,
-            totalOutputTokens:
-              typeof wallet.totalOutputTokens === 'number'
-                ? wallet.totalOutputTokens
-                : prev.totalOutputTokens,
-            tokensRemaining: estimateTokensFromBalance(wallet.balance ?? prev.balance),
-            freeTokensRemaining: 0,
-            deposits: Array.isArray(wallet.deposits) ? wallet.deposits : prev.deposits,
-          }));
-        }
-      )
+      .then((wallet: WalletSnapshot | null) => {
+        if (!active || !wallet || typeof wallet.balance !== 'number') return;
+        setState((prev) => applyWalletSnapshot(prev, wallet));
+      })
       .catch(() => {
         // Keep local snapshot if offline
       });
     return () => {
       active = false;
     };
-  }, []);
+  }, [state.authenticated, state.profile.email]);
+
+  useEffect(() => {
+    if (state.telegramVerified || state.telegramStatus !== 'pending') return;
+    let active = true;
+    const poll = () => {
+      fetch('/api/wallet', { credentials: 'include' })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((wallet: WalletSnapshot | null) => {
+          if (!active || !wallet || typeof wallet.balance !== 'number') return;
+          setState((prev) => applyWalletSnapshot(prev, wallet));
+        })
+        .catch(() => {});
+    };
+    const interval = window.setInterval(poll, 4000);
+    window.addEventListener('focus', poll);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+      window.removeEventListener('focus', poll);
+    };
+  }, [state.telegramVerified, state.telegramStatus]);
 
   function handleTabChange(tab: TabKey) {
     if (tab === 'topup') setTopupInitialTab('summary');
@@ -420,25 +506,8 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
-  function handleWalletSynced(wallet: {
-    balance: number;
-    totalSpend: number;
-    totalRequests: number;
-    totalOutputTokens: number;
-    tokensRemaining?: number;
-    freeTokensRemaining?: number;
-    deposits: DepositRecord[];
-  }) {
-    setState((prev) => ({
-      ...prev,
-      balance: wallet.balance,
-      totalSpend: wallet.totalSpend,
-      totalRequests: wallet.totalRequests,
-      totalOutputTokens: wallet.totalOutputTokens,
-      tokensRemaining: estimateTokensFromBalance(wallet.balance),
-      freeTokensRemaining: 0,
-      deposits: wallet.deposits,
-    }));
+  function handleWalletSynced(wallet: WalletSnapshot) {
+    setState((prev) => applyWalletSnapshot(prev, wallet));
   }
 
   function handleUpdateProfile(patch: {
@@ -617,48 +686,36 @@ export default function App() {
             },
           ];
 
+      const prevBonus = prev.bonusTokensRemaining ?? 0;
+      const bonusUsed = Math.min(prevBonus, tokens);
+      const nextBonus = Math.max(0, prevBonus - bonusUsed);
+      const afterBonus = Math.max(0, tokens - bonusUsed);
+      const prevFree = prev.freeTokensRemaining ?? 0;
+      const nextFree = Math.max(0, prevFree - Math.min(prevFree, afterBonus));
+
       return {
         ...prev,
         balance: Math.max(0, prev.balance - spendDelta),
         totalRequests: prev.totalRequests + 1,
         totalOutputTokens: (prev.totalOutputTokens ?? 0) + outputDelta,
+        bonusTokensRemaining: nextBonus,
+        freeTokensRemaining: nextFree,
         tokensRemaining:
           typeof remainingTokens === 'number'
-            ? Math.max(0, Math.min(remainingTokens, estimateTokensFromBalance(Math.max(0, prev.balance - spendDelta))))
-            : estimateTokensFromBalance(Math.max(0, prev.balance - spendDelta)),
-        freeTokensRemaining: 0,
+            ? remainingTokens
+            : nextFree + estimateTokensFromBalance(Math.max(0, prev.balance - spendDelta)),
         totalSpend: prev.totalSpend + spendDelta,
         dailySpend: daily,
         topModels: models,
       };
     });
 
-    fetch('/api/wallet')
+    fetch('/api/wallet', { credentials: 'include' })
       .then((res) => (res.ok ? res.json() : null))
-      .then(
-        (
-          wallet: {
-            balance?: number;
-            totalSpend?: number;
-            totalRequests?: number;
-            totalOutputTokens?: number;
-            tokensRemaining?: number;
-            freeTokensRemaining?: number;
-            deposits?: DepositRecord[];
-          } | null
-        ) => {
-          if (!wallet || typeof wallet.balance !== 'number') return;
-          handleWalletSynced({
-            balance: wallet.balance,
-            totalSpend: wallet.totalSpend ?? 0,
-            totalRequests: wallet.totalRequests ?? 0,
-            totalOutputTokens: wallet.totalOutputTokens ?? 0,
-            tokensRemaining: wallet.tokensRemaining,
-            freeTokensRemaining: wallet.freeTokensRemaining,
-            deposits: Array.isArray(wallet.deposits) ? wallet.deposits : [],
-          });
-        }
-      )
+      .then((wallet: WalletSnapshot | null) => {
+        if (!wallet || typeof wallet.balance !== 'number') return;
+        handleWalletSynced(wallet);
+      })
       .catch(() => {
         // Keep optimistic state if refresh fails
       });
@@ -709,6 +766,11 @@ export default function App() {
     );
   }
 
+  // Dedicated Admin Portal (/role/admin)
+  if (isAdminPortalLocation()) {
+    return <AdminDashboardView />;
+  }
+
   // Dedicated 404 Not Found page for unknown routes
   if (notFoundPath) {
     return (
@@ -738,7 +800,7 @@ export default function App() {
     );
   }
 
-  // Full-screen separate Terms of Service / Privacy Policy pages
+  // Full-screen separate standalone Terms of Service / Privacy Policy pages
   if (appView === 'terms' || appView === 'privacy') {
     return (
       <LegalPage
@@ -747,7 +809,6 @@ export default function App() {
         onBack={() =>
           navigateView(state.authenticated ? 'app' : 'landing', state.authenticated ? 'dashboard' : undefined)
         }
-        onSwitchType={(next) => navigateView(next)}
       />
     );
   }
@@ -808,7 +869,7 @@ export default function App() {
         theme={state.profile.theme || 'light'}
         profile={state.profile}
         balance={state.balance}
-        tokensRemaining={estimateTokensFromBalance(state.balance)}
+        tokensRemaining={(state.freeTokensRemaining ?? 0) + estimateTokensFromBalance(state.balance)}
         conversations={state.conversations}
         focusModel={focusModel}
         onClearFocusModel={() => setFocusModel(null)}
@@ -923,6 +984,7 @@ export default function App() {
             {activeTab === 'dashboard' && (
               <DashboardView
                 state={state}
+                onWalletSynced={handleWalletSynced}
                 onGoTopup={openTopupAdd}
                 onGoModels={() => handleSelectModelsFilter('all')}
                 onGoChat={() => handleTabChange('chat')}

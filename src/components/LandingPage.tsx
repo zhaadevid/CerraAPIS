@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   ArrowRight,
@@ -145,19 +145,67 @@ const STEPS_EN = [
   },
 ];
 
-const METRICS_ID = [
-  { value: '58+', label: 'Model aktif tersedia', accent: true },
-  { value: '1', label: 'Base URL REST terpadu', accent: false },
-  { value: 'Rp.10.000', label: 'Minimal isi saldo QRIS', accent: false },
-  { value: 'Teks & Gambar', label: 'Endpoint siap produksi', accent: false },
-];
+interface LivePlatformStats {
+  totalTokensStreamed: number;
+  totalRequestsProcessed: number;
+  totalUsers: number;
+}
 
-const METRICS_EN = [
-  { value: '58+', label: 'Active models ready', accent: true },
-  { value: '1', label: 'Unified REST Base URL', accent: false },
-  { value: 'Rp.10.000', label: 'Minimum QRIS topup', accent: false },
-  { value: 'Text & Image', label: 'Production endpoints', accent: false },
-];
+function AnimatedCounter({
+  value,
+  locale,
+  accent = false,
+}: {
+  value: number;
+  locale: string;
+  accent?: boolean;
+}) {
+  const [display, setDisplay] = useState(value);
+  const [pulseKey, setPulseKey] = useState(0);
+  const prevRef = useRef(value);
+
+  useEffect(() => {
+    const from = prevRef.current;
+    const to = Math.max(0, Math.round(value));
+    if (from === to) return;
+
+    prevRef.current = to;
+    setPulseKey((k) => k + 1);
+
+    const duration = 650;
+    const start = performance.now();
+    let rafId = 0;
+
+    const tick = (now: number) => {
+      const progress = Math.min(1, (now - start) / duration);
+      const eased = 1 - Math.pow(1 - progress, 3);
+      const current = Math.round(from + (to - from) * eased);
+      setDisplay(current);
+      if (progress < 1) {
+        rafId = window.requestAnimationFrame(tick);
+      } else {
+        setDisplay(to);
+      }
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [value]);
+
+  return (
+    <motion.p
+      key={pulseKey}
+      initial={pulseKey > 0 ? { y: 6, opacity: 0.65, scale: 0.98 } : false}
+      animate={{ y: 0, opacity: 1, scale: 1 }}
+      transition={{ duration: 0.34, ease: EASE_OUT }}
+      className={`font-mono text-2xl font-bold tabular-nums sm:text-3xl ${
+        accent ? 'text-[#064734]' : 'text-[#0D1F18]'
+      }`}
+    >
+      {display.toLocaleString(locale)}
+    </motion.p>
+  );
+}
 
 const FAQ_ID = [
   {
@@ -201,10 +249,91 @@ export function LandingPage({
   const [copiedBase, setCopiedBase] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [openFaq, setOpenFaq] = useState<number | null>(0);
+  const [liveStats, setLiveStats] = useState<LivePlatformStats>({
+    totalTokensStreamed: 0,
+    totalRequestsProcessed: 0,
+    totalUsers: 0,
+  });
+
+  useEffect(() => {
+    let active = true;
+    const fetchLiveStats = async () => {
+      if (document.visibilityState === 'hidden') return;
+      try {
+        const res = await fetch('/api/stats/live', { cache: 'no-store' });
+        if (!res.ok) return;
+        const json = (await res.json()) as Partial<LivePlatformStats> & { ok?: boolean };
+        if (!active || !json.ok) return;
+        setLiveStats({
+          totalTokensStreamed:
+            typeof json.totalTokensStreamed === 'number' && Number.isFinite(json.totalTokensStreamed)
+              ? Math.max(0, Math.round(json.totalTokensStreamed))
+              : 0,
+          totalRequestsProcessed:
+            typeof json.totalRequestsProcessed === 'number' && Number.isFinite(json.totalRequestsProcessed)
+              ? Math.max(0, Math.round(json.totalRequestsProcessed))
+              : 0,
+          totalUsers:
+            typeof json.totalUsers === 'number' && Number.isFinite(json.totalUsers)
+              ? Math.max(0, Math.round(json.totalUsers))
+              : 0,
+        });
+      } catch {
+        // Keep last verified real snapshot on transient network hiccup
+      }
+    };
+
+    void fetchLiveStats();
+    const timer = window.setInterval(() => void fetchLiveStats(), 5000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') void fetchLiveStats();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, []);
 
   const isEn = language === 'en';
+  const locale = isEn ? 'en-US' : 'id-ID';
   const steps = isEn ? STEPS_EN : STEPS_ID;
-  const metrics = isEn ? METRICS_EN : METRICS_ID;
+  const metrics = isEn
+    ? [
+        {
+          value: liveStats.totalTokensStreamed,
+          label: 'Total Tokens Streamed',
+          accent: true,
+        },
+        {
+          value: liveStats.totalRequestsProcessed,
+          label: 'Request Processed',
+          accent: false,
+        },
+        {
+          value: liveStats.totalUsers,
+          label: 'Total User',
+          accent: false,
+        },
+      ]
+    : [
+        {
+          value: liveStats.totalTokensStreamed,
+          label: 'Total Token Dialirkan',
+          accent: true,
+        },
+        {
+          value: liveStats.totalRequestsProcessed,
+          label: 'Request Processed',
+          accent: false,
+        },
+        {
+          value: liveStats.totalUsers,
+          label: 'Total User',
+          accent: false,
+        },
+      ];
   const faqs = isEn ? FAQ_EN : FAQ_ID;
 
   function copyBaseUrl() {
@@ -354,9 +483,19 @@ export function LandingPage({
                   textWrap: 'balance',
                 }}
               >
-                {isEn
-                  ? 'One REST endpoint for AI text, streaming, and images.'
-                  : 'Satu endpoint untuk teks, streaming, dan gambar AI.'}
+                {isEn ? (
+                  <>
+                    All AI Models
+                    <br />
+                    In One API Key
+                  </>
+                ) : (
+                  <>
+                    Kumpulan Model AI
+                    <br />
+                    Dalam Satu API Keys
+                  </>
+                )}
               </motion.h1>
 
               <motion.p
@@ -364,8 +503,8 @@ export function LandingPage({
                 className="mt-4 max-w-lg text-base leading-relaxed text-[#52605A]"
               >
                 {isEn
-                  ? 'Point your codebase to api.cerrapi.web.id/v1, create scoped keys in seconds, and top up balance via QRIS whenever your app needs capacity.'
-                  : 'Arahkan aplikasi Anda ke api.cerrapi.web.id/v1, buat API key dalam hitungan detik, dan isi saldo lewat QRIS tanpa langganan bulanan.'}
+                  ? 'Point your app to api.cerrapi.web.id/v1 once. Switch between chat, reasoning, image, and voice models just by changing the model name—never change your base URL or endpoint.'
+                  : 'Arahkan aplikasi ke api.cerrapi.web.id/v1 sekali saja. Ganti model chat, penalaran, gambar, atau suara cukup ubah nama model tanpa perlu ganti base URL atau endpoint.'}
               </motion.p>
 
               <motion.div
@@ -452,22 +591,16 @@ export function LandingPage({
             </motion.div>
           </div>
 
-          {/* 4-column Summary Cards */}
-          <div className="mt-10 grid grid-cols-2 gap-4 md:grid-cols-4">
+          {/* 3-column Real-Time Platform Stat Cards */}
+          <div className="mt-10 grid grid-cols-1 gap-4 sm:grid-cols-3">
             {metrics.map((m, idx) => (
               <motion.div
                 key={m.label}
                 {...fadeUpHero(0.2 + idx * 0.05)}
                 className="rounded-2xl border border-[#E2E4EC] bg-white p-5 transition-all duration-200 hover:-translate-y-0.5 hover:border-[#064734]/30 hover:shadow-[0_10px_28px_-18px_rgba(6,71,52,0.35)]"
               >
-                <p
-                  className={`font-mono text-xl font-bold tabular-nums sm:text-2xl ${
-                    m.accent ? 'text-[#064734]' : 'text-[#0D1F18]'
-                  }`}
-                >
-                  {m.value}
-                </p>
-                <p className="mt-1.5 text-xs text-[#52605A]">{m.label}</p>
+                <AnimatedCounter value={m.value} locale={locale} accent={m.accent} />
+                <p className="mt-1.5 text-xs font-medium text-[#52605A]">{m.label}</p>
               </motion.div>
             ))}
           </div>
@@ -858,20 +991,26 @@ export function LandingPage({
               <span>Telegram</span>
               <ArrowUpRight className="h-3.5 w-3.5" />
             </a>
-            <button
-              type="button"
-              onClick={() => onOpenLegal('terms')}
+            <a
+              href="/terms"
+              onClick={(e) => {
+                e.preventDefault();
+                onOpenLegal('terms');
+              }}
               className="transition-colors hover:text-[#064734]"
             >
               Terms
-            </button>
-            <button
-              type="button"
-              onClick={() => onOpenLegal('privacy')}
+            </a>
+            <a
+              href="/privacy"
+              onClick={(e) => {
+                e.preventDefault();
+                onOpenLegal('privacy');
+              }}
               className="transition-colors hover:text-[#064734]"
             >
               Privacy
-            </button>
+            </a>
             <button
               type="button"
               onClick={() =>

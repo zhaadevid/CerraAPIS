@@ -1,5 +1,6 @@
--- Cerra API Supabase PostgreSQL Schema
--- Jalankan seluruh script ini di Supabase Dashboard -> SQL Editor
+-- Cerra API Supabase PostgreSQL Schema (FULL & IDEMPOTENT)
+-- Jalankan SELURUH script ini sekaligus dari baris pertama sampai terakhir
+-- di Supabase Dashboard -> SQL Editor (aman untuk database baru maupun lama).
 
 create extension if not exists "pgcrypto";
 
@@ -33,7 +34,7 @@ create table if not exists public.password_reset_tokens (
 
 create index if not exists idx_password_reset_email on public.password_reset_tokens (lower(email));
 
--- 3. Wallets table (saldo Rupiah & statistik pemakaian token)
+-- 3. Wallets table (saldo Rupiah, kuota token gratis 12 jam, & bonus token Telegram)
 create table if not exists public.wallets (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null unique references public.users(id) on delete cascade,
@@ -42,8 +43,55 @@ create table if not exists public.wallets (
   total_requests integer not null default 0 check (total_requests >= 0),
   total_output_tokens bigint not null default 0 check (total_output_tokens >= 0),
   tokens_remaining bigint not null default 0 check (tokens_remaining >= 0),
+  free_tokens_limit bigint not null default 500000 check (free_tokens_limit >= 0),
+  free_tokens_remaining bigint not null default 500000 check (free_tokens_remaining >= 0),
+  free_tokens_reset_at timestamptz not null default (now() + interval '12 hours'),
+  bonus_tokens_remaining bigint not null default 0 check (bonus_tokens_remaining >= 0),
+  bonus_tokens_claimed boolean not null default false,
+  telegram_verified boolean not null default false,
+  telegram_status text not null default 'unverified' check (telegram_status in ('unverified', 'pending', 'verified')),
+  telegram_user_id text unique,
+  telegram_username text,
+  telegram_verify_token text unique,
+  telegram_verified_at timestamptz,
   updated_at timestamptz not null default now()
 );
+
+-- Migrasi aman untuk tabel wallets yang sudah ada sebelumnya
+alter table public.wallets
+  add column if not exists free_tokens_limit bigint not null default 500000,
+  add column if not exists free_tokens_remaining bigint not null default 500000,
+  add column if not exists free_tokens_reset_at timestamptz not null default (now() + interval '12 hours'),
+  add column if not exists bonus_tokens_remaining bigint not null default 0,
+  add column if not exists bonus_tokens_claimed boolean not null default false,
+  add column if not exists telegram_verified boolean not null default false,
+  add column if not exists telegram_status text not null default 'unverified',
+  add column if not exists telegram_user_id text,
+  add column if not exists telegram_username text,
+  add column if not exists telegram_verify_token text,
+  add column if not exists telegram_verified_at timestamptz;
+
+create unique index if not exists idx_wallets_telegram_user_id on public.wallets (telegram_user_id) where telegram_user_id is not null;
+create unique index if not exists idx_wallets_telegram_verify_token on public.wallets (telegram_verify_token) where telegram_verify_token is not null;
+
+-- 3b. Telegram Verifications table (anti double-claim 1 akun Cerra = 1 akun Telegram)
+create table if not exists public.telegram_verifications (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid unique references public.users(id) on delete cascade,
+  email text not null unique,
+  telegram_user_id text unique,
+  telegram_username text,
+  verify_token text unique,
+  status text not null default 'unverified' check (status in ('unverified', 'pending', 'verified')),
+  bonus_tokens_granted bigint not null default 0 check (bonus_tokens_granted >= 0),
+  verified_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_tg_verifications_email on public.telegram_verifications (lower(email));
+create unique index if not exists idx_tg_verifications_tg_user on public.telegram_verifications (telegram_user_id) where telegram_user_id is not null;
+create unique index if not exists idx_tg_verifications_token on public.telegram_verifications (verify_token) where verify_token is not null;
 
 -- 4. Deposits / Riwayat Top-up QRIS
 create table if not exists public.deposits (
@@ -59,7 +107,7 @@ create table if not exists public.deposits (
 
 create index if not exists idx_deposits_user_created on public.deposits (user_id, created_at desc);
 
--- 5. Promo Codes (kode promo terverifikasi di server)
+-- 5. Promo Codes (kode promo terverifikasi di server & dapat dikelola Admin)
 create table if not exists public.promo_codes (
   code text primary key,
   promo_type text not null check (promo_type in ('percent', 'fixed')),
@@ -68,8 +116,20 @@ create table if not exists public.promo_codes (
   max_discount bigint,
   label text not null,
   active boolean not null default true,
-  created_at timestamptz not null default now()
+  expires_at timestamptz,
+  max_uses integer check (max_uses is null or max_uses > 0),
+  used_count integer not null default 0 check (used_count >= 0),
+  created_by text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
 );
+
+alter table public.promo_codes
+  add column if not exists expires_at timestamptz,
+  add column if not exists max_uses integer,
+  add column if not exists used_count integer not null default 0,
+  add column if not exists created_by text,
+  add column if not exists updated_at timestamptz not null default now();
 
 -- 6. API Keys (hanya menyimpan hash SHA-256 kunci, bukan raw secret)
 create table if not exists public.api_keys (
@@ -133,6 +193,7 @@ create index if not exists idx_usage_logs_user_created on public.usage_logs (use
 alter table public.users enable row level security;
 alter table public.password_reset_tokens enable row level security;
 alter table public.wallets enable row level security;
+alter table public.telegram_verifications enable row level security;
 alter table public.deposits enable row level security;
 alter table public.promo_codes enable row level security;
 alter table public.api_keys enable row level security;
@@ -145,6 +206,7 @@ alter table public.usage_logs enable row level security;
 revoke all on table public.users from anon, authenticated;
 revoke all on table public.password_reset_tokens from anon, authenticated;
 revoke all on table public.wallets from anon, authenticated;
+revoke all on table public.telegram_verifications from anon, authenticated;
 revoke all on table public.deposits from anon, authenticated;
 revoke all on table public.promo_codes from anon, authenticated;
 revoke all on table public.api_keys from anon, authenticated;

@@ -10,7 +10,6 @@ import bgQwen from '../assets/images/model_bg_qwen_1798232981389.jpg';
 import bgGemini from '../assets/images/model_bg_gemini_1798232978728.jpg';
 import bgOpenAI from '../assets/images/model_bg_openai_1798232981898.jpg';
 import bgMeta from '../assets/images/model_bg_meta_1798232981369.jpg';
-import profileAvatar from '../assets/images/profile_avatar_cerra_1798013219140.jpg';
 
 // Brand logo uploaded by the user (also available as /favicon.ico)
 export const CERRA_LOGO_URL = '/logo.png';
@@ -28,8 +27,6 @@ export const MODEL_BACKGROUNDS: string[] = [
   bgPrismRefraction,
   bgEmeraldSilk,
 ];
-
-export const PROFILE_AVATAR_URL = profileAvatar;
 
 const FAMILY_BACKGROUND_RULES: Array<{ pattern: RegExp; image: string }> = [
   { pattern: /\bdeepseek\b|deepseek\//i, image: bgDeepSeek },

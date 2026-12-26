@@ -1,10 +1,12 @@
 import type { CerraState, DailySpendPoint, ActiveSession } from './types';
-import { PROFILE_AVATAR_URL } from './assets';
 
 // Current client workspace preferences & conversation storage key
 const STORAGE_KEY = 'cerra_api_state_v2';
 const DEFAULT_ACCOUNT_EMAIL = 'azhapranaja47@gmail.com';
 export const PAYG_AVG_RATE_PER_1K_IDR = 67.5;
+export const UNVERIFIED_FREE_TOKENS_LIMIT = 500_000;
+export const VERIFIED_FREE_TOKENS_LIMIT = 1_000_000;
+export const TELEGRAM_BONUS_TOKENS_LIMIT = 20_000_000;
 
 export function estimateTokensFromBalance(balanceIdr: number): number {
   if (!Number.isFinite(balanceIdr) || balanceIdr <= 0) return 0;
@@ -125,8 +127,16 @@ export function createInitialState(): CerraState {
     totalSpend: 0,
     totalRequests: 0,
     totalOutputTokens: 0,
-    tokensRemaining: 0,
-    freeTokensRemaining: 0,
+    tokensRemaining: UNVERIFIED_FREE_TOKENS_LIMIT,
+    freeTokensLimit: UNVERIFIED_FREE_TOKENS_LIMIT,
+    freeTokensRemaining: UNVERIFIED_FREE_TOKENS_LIMIT,
+    freeTokensResetAt: '',
+    bonusTokensRemaining: 0,
+    bonusTokensLimit: TELEGRAM_BONUS_TOKENS_LIMIT,
+    bonusTokensClaimed: false,
+    telegramVerified: false,
+    telegramStatus: 'unverified',
+    telegramBotUrl: '',
     dailySpend: buildEmptyDailySpend(),
     topModels: [],
     deposits: [],
@@ -164,7 +174,7 @@ export function loadState(): CerraState {
     const derived = deriveProfileFromEmail(lockedEmail);
     const savedAvatar = parsed.profile?.avatarUrl || '';
     const avatarUrl =
-      savedAvatar && savedAvatar !== PROFILE_AVATAR_URL ? savedAvatar : '';
+      savedAvatar && !/profile_avatar_cerra/i.test(savedAvatar) ? savedAvatar : '';
     const savedName = (parsed.profile?.name || '').trim();
     const savedUser = (parsed.profile?.username || '').trim();
 
@@ -180,8 +190,34 @@ export function loadState(): CerraState {
         typeof parsed.totalOutputTokens === 'number' && Number.isFinite(parsed.totalOutputTokens)
           ? parsed.totalOutputTokens
           : 0,
-      tokensRemaining: estimateTokensFromBalance(safeBalance),
-      freeTokensRemaining: 0,
+      tokensRemaining:
+        (typeof parsed.freeTokensRemaining === 'number' && Number.isFinite(parsed.freeTokensRemaining)
+          ? Math.max(0, parsed.freeTokensRemaining)
+          : UNVERIFIED_FREE_TOKENS_LIMIT) + estimateTokensFromBalance(safeBalance),
+      freeTokensLimit:
+        typeof parsed.freeTokensLimit === 'number' && parsed.freeTokensLimit > 0
+          ? parsed.freeTokensLimit
+          : parsed.telegramVerified
+          ? VERIFIED_FREE_TOKENS_LIMIT
+          : UNVERIFIED_FREE_TOKENS_LIMIT,
+      freeTokensRemaining:
+        typeof parsed.freeTokensRemaining === 'number' && Number.isFinite(parsed.freeTokensRemaining)
+          ? Math.max(0, parsed.freeTokensRemaining)
+          : UNVERIFIED_FREE_TOKENS_LIMIT,
+      freeTokensResetAt: typeof parsed.freeTokensResetAt === 'string' ? parsed.freeTokensResetAt : '',
+      bonusTokensRemaining:
+        typeof parsed.bonusTokensRemaining === 'number' && Number.isFinite(parsed.bonusTokensRemaining)
+          ? Math.max(0, parsed.bonusTokensRemaining)
+          : 0,
+      bonusTokensLimit: TELEGRAM_BONUS_TOKENS_LIMIT,
+      bonusTokensClaimed: Boolean(parsed.bonusTokensClaimed),
+      telegramVerified: Boolean(parsed.telegramVerified),
+      telegramStatus: parsed.telegramVerified
+        ? 'verified'
+        : parsed.telegramStatus === 'pending'
+        ? 'pending'
+        : 'unverified',
+      telegramBotUrl: typeof parsed.telegramBotUrl === 'string' ? parsed.telegramBotUrl : '',
       profile: {
         ...fallback.profile,
         ...(parsed.profile ?? {}),

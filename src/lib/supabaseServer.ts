@@ -88,6 +88,44 @@ export async function findSupabaseUserByEmail(
   return (data as SupabaseUserRow | null) ?? null;
 }
 
+export const UNVERIFIED_FREE_TOKENS_LIMIT = 500_000;
+export const VERIFIED_FREE_TOKENS_LIMIT = 1_000_000;
+export const TELEGRAM_BONUS_TOKENS = 20_000_000;
+export const FREE_TOKEN_RESET_INTERVAL_MS = 12 * 60 * 60 * 1000;
+
+export interface SupabaseWalletRow {
+  id: string;
+  user_id: string;
+  balance_idr: number;
+  total_spend_idr: number;
+  total_requests: number;
+  total_output_tokens: number;
+  tokens_remaining: number;
+  free_tokens_limit: number;
+  free_tokens_remaining: number;
+  free_tokens_reset_at: string;
+  bonus_tokens_remaining: number;
+  bonus_tokens_claimed: boolean;
+  telegram_verified: boolean;
+  telegram_status: 'unverified' | 'pending' | 'verified';
+  telegram_user_id: string | null;
+  telegram_username: string | null;
+  telegram_verify_token: string | null;
+  telegram_verified_at: string | null;
+  updated_at: string;
+}
+
+export interface SupabaseDepositRow {
+  id: string;
+  user_id: string;
+  reference: string;
+  method: string;
+  amount_idr: number;
+  promo_code: string | null;
+  status: 'pending' | 'completed' | 'failed';
+  created_at: string;
+}
+
 export async function upsertSupabaseUser(input: {
   email: string;
   name: string;
@@ -103,6 +141,7 @@ export async function upsertSupabaseUser(input: {
   const normalizedEmail = input.email.trim().toLowerCase();
   const safeName = typeof input.name === 'string' ? input.name.trim().slice(0, 120) : 'User';
   const nowIso = new Date().toISOString();
+  const resetIso = new Date(Date.now() + FREE_TOKEN_RESET_INTERVAL_MS).toISOString();
 
   const payload: {
     email: string;
@@ -136,18 +175,334 @@ export async function upsertSupabaseUser(input: {
 
   const user = data as SupabaseUserRow;
 
-  // Ensure matching wallet row exists atomically
+  // Ensure matching wallet row exists atomically with 500K free tokens & 12h reset
   await client
     .from('wallets')
     .upsert(
       {
         user_id: user.id,
+        free_tokens_limit: UNVERIFIED_FREE_TOKENS_LIMIT,
+        free_tokens_remaining: UNVERIFIED_FREE_TOKENS_LIMIT,
+        free_tokens_reset_at: resetIso,
         updated_at: nowIso,
       },
       { onConflict: 'user_id', ignoreDuplicates: true }
     );
 
   return user;
+}
+
+export async function getOrCreateSupabaseWalletByEmail(
+  email: string
+): Promise<{ user: SupabaseUserRow; wallet: SupabaseWalletRow; deposits: SupabaseDepositRow[] } | null> {
+  const client = getSupabaseAdmin();
+  if (!client || !isStrictEmail(email)) return null;
+
+  const cleanEmail = email.trim().toLowerCase();
+  let user = await findSupabaseUserByEmail(cleanEmail);
+  if (!user) {
+    const localPart = cleanEmail.split('@')[0] || 'User';
+    user = await upsertSupabaseUser({ email: cleanEmail, name: localPart });
+  }
+  if (!user) return null;
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const defaultResetIso = new Date(nowMs + FREE_TOKEN_RESET_INTERVAL_MS).toISOString();
+
+  const { data: walletRowRaw } = await client
+    .from('wallets')
+    .select('*')
+    .eq('user_id', user.id)
+    .maybeSingle();
+
+  let wallet = walletRowRaw as SupabaseWalletRow | null;
+
+  if (!wallet) {
+    const { data: inserted, error: insertErr } = await client
+      .from('wallets')
+      .insert({
+        user_id: user.id,
+        free_tokens_limit: UNVERIFIED_FREE_TOKENS_LIMIT,
+        free_tokens_remaining: UNVERIFIED_FREE_TOKENS_LIMIT,
+        free_tokens_reset_at: defaultResetIso,
+        updated_at: nowIso,
+      })
+      .select('*')
+      .single();
+    if (insertErr || !inserted) return null;
+    wallet = inserted as SupabaseWalletRow;
+  }
+
+  // Enforce 12-hour reset & verified tier limit on server
+  const verified = Boolean(wallet.telegram_verified || wallet.telegram_status === 'verified');
+  const expectedLimit = verified ? VERIFIED_FREE_TOKENS_LIMIT : UNVERIFIED_FREE_TOKENS_LIMIT;
+  const resetAtMs = wallet.free_tokens_reset_at ? Date.parse(wallet.free_tokens_reset_at) : 0;
+
+  if (!Number.isFinite(resetAtMs) || resetAtMs <= 0 || nowMs >= resetAtMs || wallet.free_tokens_limit !== expectedLimit) {
+    const nextResetIso = new Date(nowMs + FREE_TOKEN_RESET_INTERVAL_MS).toISOString();
+    const shouldResetTokens = !Number.isFinite(resetAtMs) || resetAtMs <= 0 || nowMs >= resetAtMs;
+    const nextRemaining = shouldResetTokens
+      ? expectedLimit
+      : Math.min(expectedLimit, Math.max(0, Number(wallet.free_tokens_remaining) || 0));
+
+    const { data: updated } = await client
+      .from('wallets')
+      .update({
+        free_tokens_limit: expectedLimit,
+        free_tokens_remaining: nextRemaining,
+        free_tokens_reset_at: shouldResetTokens ? nextResetIso : wallet.free_tokens_reset_at,
+        updated_at: nowIso,
+      })
+      .eq('user_id', user.id)
+      .select('*')
+      .maybeSingle();
+
+    if (updated) {
+      wallet = updated as SupabaseWalletRow;
+    }
+  }
+
+  const { data: depositsRaw } = await client
+    .from('deposits')
+    .select('*')
+    .eq('user_id', user.id)
+    .order('created_at', { ascending: false })
+    .limit(50);
+
+  return {
+    user,
+    wallet,
+    deposits: Array.isArray(depositsRaw) ? (depositsRaw as SupabaseDepositRow[]) : [],
+  };
+}
+
+export async function updateSupabaseWalletRow(
+  userId: string,
+  patch: Partial<{
+    balance_idr: number;
+    total_spend_idr: number;
+    total_requests: number;
+    total_output_tokens: number;
+    tokens_remaining: number;
+    free_tokens_limit: number;
+    free_tokens_remaining: number;
+    free_tokens_reset_at: string;
+    bonus_tokens_remaining: number;
+    bonus_tokens_claimed: boolean;
+    telegram_verified: boolean;
+    telegram_status: 'unverified' | 'pending' | 'verified';
+    telegram_user_id: string | null;
+    telegram_username: string | null;
+    telegram_verify_token: string | null;
+    telegram_verified_at: string | null;
+  }>
+): Promise<SupabaseWalletRow | null> {
+  const client = getSupabaseAdmin();
+  if (!client || !userId) return null;
+
+  const { data, error } = await client
+    .from('wallets')
+    .update({
+      ...patch,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('user_id', userId)
+    .select('*')
+    .maybeSingle();
+
+  if (error) return null;
+  return (data as SupabaseWalletRow | null) ?? null;
+}
+
+export async function recordSupabaseDeposit(input: {
+  userId: string;
+  reference: string;
+  method: string;
+  amountIdr: number;
+  promoCode?: string | null;
+  status: 'pending' | 'completed' | 'failed';
+}): Promise<void> {
+  const client = getSupabaseAdmin();
+  if (!client || !input.userId) return;
+
+  await client.from('deposits').upsert(
+    {
+      user_id: input.userId,
+      reference: input.reference,
+      method: input.method,
+      amount_idr: Math.max(1, Math.round(input.amountIdr)),
+      promo_code: input.promoCode ?? null,
+      status: input.status,
+    },
+    { onConflict: 'reference', ignoreDuplicates: true }
+  );
+}
+
+export async function startSupabaseTelegramVerification(input: {
+  email: string;
+  verifyToken: string;
+}): Promise<{ alreadyVerified: boolean; wallet: SupabaseWalletRow | null }> {
+  const client = getSupabaseAdmin();
+  if (!client || !isStrictEmail(input.email)) {
+    return { alreadyVerified: false, wallet: null };
+  }
+
+  const bundle = await getOrCreateSupabaseWalletByEmail(input.email);
+  if (!bundle) {
+    return { alreadyVerified: false, wallet: null };
+  }
+
+  if (bundle.wallet.telegram_verified || bundle.wallet.telegram_status === 'verified') {
+    return { alreadyVerified: true, wallet: bundle.wallet };
+  }
+
+  const nowIso = new Date().toISOString();
+  await client.from('telegram_verifications').upsert(
+    {
+      user_id: bundle.user.id,
+      email: bundle.user.email,
+      verify_token: input.verifyToken,
+      status: 'pending',
+      updated_at: nowIso,
+    },
+    { onConflict: 'email' }
+  );
+
+  const updatedWallet = await updateSupabaseWalletRow(bundle.user.id, {
+    telegram_status: 'pending',
+    telegram_verify_token: input.verifyToken,
+  });
+
+  return {
+    alreadyVerified: false,
+    wallet: updatedWallet ?? bundle.wallet,
+  };
+}
+
+export async function completeSupabaseTelegramVerification(input: {
+  verifyToken: string;
+  telegramUserId: string;
+  telegramUsername?: string | null;
+}): Promise<
+  | { status: 'verified'; email: string; wallet: SupabaseWalletRow }
+  | { status: 'already_verified' }
+  | { status: 'not_found' }
+> {
+  const client = getSupabaseAdmin();
+  if (!client) return { status: 'not_found' };
+
+  const cleanTgId = input.telegramUserId.trim();
+  const cleanToken = input.verifyToken.trim();
+  if (!cleanTgId) return { status: 'not_found' };
+
+  // 1. Prevent same Telegram account from verifying more than once
+  const { data: existingByTgId } = await client
+    .from('telegram_verifications')
+    .select('id, status')
+    .eq('telegram_user_id', cleanTgId)
+    .maybeSingle();
+
+  if (existingByTgId && existingByTgId.status === 'verified') {
+    return { status: 'already_verified' };
+  }
+
+  const { data: existingWalletByTgId } = await client
+    .from('wallets')
+    .select('id, telegram_verified, telegram_status')
+    .eq('telegram_user_id', cleanTgId)
+    .maybeSingle();
+
+  if (
+    existingWalletByTgId &&
+    (existingWalletByTgId.telegram_verified || existingWalletByTgId.telegram_status === 'verified')
+  ) {
+    return { status: 'already_verified' };
+  }
+
+  if (!cleanToken) return { status: 'not_found' };
+
+  // 2. Find target verification row by start token
+  const { data: verRow } = await client
+    .from('telegram_verifications')
+    .select('*')
+    .eq('verify_token', cleanToken)
+    .maybeSingle();
+
+  const { data: walletByToken } = await client
+    .from('wallets')
+    .select('*')
+    .eq('telegram_verify_token', cleanToken)
+    .maybeSingle();
+
+  const targetUserId = (verRow?.user_id as string | undefined) || (walletByToken?.user_id as string | undefined);
+  if (!targetUserId) {
+    return { status: 'not_found' };
+  }
+
+  if (
+    verRow?.status === 'verified' ||
+    walletByToken?.telegram_verified ||
+    walletByToken?.telegram_status === 'verified'
+  ) {
+    return { status: 'already_verified' };
+  }
+
+  const nowIso = new Date().toISOString();
+  const resetIso = new Date(Date.now() + FREE_TOKEN_RESET_INTERVAL_MS).toISOString();
+
+  // 3. Atomically lock verification row (only if not yet verified)
+  if (verRow) {
+    const { data: lockedVer, error: lockErr } = await client
+      .from('telegram_verifications')
+      .update({
+        telegram_user_id: cleanTgId,
+        telegram_username: input.telegramUsername || null,
+        status: 'verified',
+        bonus_tokens_granted: TELEGRAM_BONUS_TOKENS,
+        verified_at: nowIso,
+        updated_at: nowIso,
+      })
+      .eq('user_id', targetUserId)
+      .neq('status', 'verified')
+      .select('*')
+      .maybeSingle();
+
+    if (lockErr || !lockedVer) {
+      return { status: 'already_verified' };
+    }
+  }
+
+  // 4. Atomically update wallet with 20M bonus tokens & 1M/12h free quota
+  const { data: updatedWallet, error: walletErr } = await client
+    .from('wallets')
+    .update({
+      telegram_verified: true,
+      telegram_status: 'verified',
+      telegram_user_id: cleanTgId,
+      telegram_username: input.telegramUsername || null,
+      telegram_verified_at: nowIso,
+      bonus_tokens_remaining: TELEGRAM_BONUS_TOKENS,
+      bonus_tokens_claimed: true,
+      free_tokens_limit: VERIFIED_FREE_TOKENS_LIMIT,
+      free_tokens_remaining: VERIFIED_FREE_TOKENS_LIMIT,
+      free_tokens_reset_at: resetIso,
+      updated_at: nowIso,
+    })
+    .eq('user_id', targetUserId)
+    .eq('telegram_verified', false)
+    .select('*')
+    .maybeSingle();
+
+  if (walletErr || !updatedWallet) {
+    return { status: 'already_verified' };
+  }
+
+  return {
+    status: 'verified',
+    email: (verRow?.email as string) || '',
+    wallet: updatedWallet as SupabaseWalletRow,
+  };
 }
 
 export async function createSupabaseResetSlug(input: {
@@ -219,3 +574,216 @@ export async function deleteSupabaseResetSlug(slug: string): Promise<void> {
 
   await client.from('password_reset_tokens').delete().eq('slug', slug.trim());
 }
+
+export interface SupabasePromoCodeRow {
+  code: string;
+  promo_type: 'percent' | 'fixed';
+  value: number;
+  min_amount: number;
+  max_discount: number | null;
+  label: string;
+  active: boolean;
+  expires_at: string | null;
+  max_uses: number | null;
+  used_count: number;
+  created_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export async function listSupabasePromoCodes(): Promise<SupabasePromoCodeRow[]> {
+  const client = getSupabaseAdmin();
+  if (!client) return [];
+  const { data, error } = await client
+    .from('promo_codes')
+    .select('*')
+    .order('created_at', { ascending: false });
+  if (error || !Array.isArray(data)) return [];
+  return data as SupabasePromoCodeRow[];
+}
+
+export async function upsertSupabasePromoCode(input: {
+  code: string;
+  promoType: 'percent' | 'fixed';
+  value: number;
+  minAmount: number;
+  maxDiscount: number | null;
+  label: string;
+  active: boolean;
+  expiresAt: string | null;
+  maxUses: number | null;
+  createdBy?: string | null;
+}): Promise<SupabasePromoCodeRow | null> {
+  const client = getSupabaseAdmin();
+  if (!client) return null;
+  const nowIso = new Date().toISOString();
+  const { data, error } = await client
+    .from('promo_codes')
+    .upsert(
+      {
+        code: input.code.trim().toUpperCase(),
+        promo_type: input.promoType,
+        value: Math.max(1, Math.round(input.value)),
+        min_amount: Math.max(0, Math.round(input.minAmount)),
+        max_discount: input.maxDiscount !== null ? Math.max(1, Math.round(input.maxDiscount)) : null,
+        label: input.label.trim().slice(0, 80),
+        active: input.active,
+        expires_at: input.expiresAt,
+        max_uses: input.maxUses !== null ? Math.max(1, Math.round(input.maxUses)) : null,
+        created_by: input.createdBy ?? null,
+        updated_at: nowIso,
+      },
+      { onConflict: 'code' }
+    )
+    .select('*')
+    .single();
+  if (error || !data) {
+    throw new Error('Gagal menyimpan kode promo ke Supabase.', { cause: error });
+  }
+  return data as SupabasePromoCodeRow;
+}
+
+export async function toggleSupabasePromoCode(
+  code: string,
+  active: boolean
+): Promise<SupabasePromoCodeRow | null> {
+  const client = getSupabaseAdmin();
+  if (!client) return null;
+  const { data, error } = await client
+    .from('promo_codes')
+    .update({ active, updated_at: new Date().toISOString() })
+    .eq('code', code.trim().toUpperCase())
+    .select('*')
+    .maybeSingle();
+  if (error) return null;
+  return (data as SupabasePromoCodeRow | null) ?? null;
+}
+
+export async function deleteSupabasePromoCode(code: string): Promise<boolean> {
+  const client = getSupabaseAdmin();
+  if (!client) return false;
+  const { error } = await client
+    .from('promo_codes')
+    .delete()
+    .eq('code', code.trim().toUpperCase());
+  return !error;
+}
+
+export async function incrementSupabasePromoCodeUsage(code: string): Promise<void> {
+  const client = getSupabaseAdmin();
+  if (!client) return;
+  const clean = code.trim().toUpperCase();
+  const { data } = await client
+    .from('promo_codes')
+    .select('used_count')
+    .eq('code', clean)
+    .maybeSingle();
+  if (!data) return;
+  const nextCount = (Number(data.used_count) || 0) + 1;
+  await client
+    .from('promo_codes')
+    .update({ used_count: nextCount, updated_at: new Date().toISOString() })
+    .eq('code', clean);
+}
+
+export async function insertSupabaseUsageLog(input: {
+  userId?: string | null;
+  modelId: string;
+  provider: string;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  costIdr: number;
+}): Promise<void> {
+  const client = getSupabaseAdmin();
+  if (!client || !input.userId) return;
+  await client.from('usage_logs').insert({
+    user_id: input.userId,
+    model_id: input.modelId.slice(0, 120),
+    provider: input.provider.slice(0, 80),
+    input_tokens: Math.max(0, Math.round(input.inputTokens)),
+    output_tokens: Math.max(0, Math.round(input.outputTokens)),
+    total_tokens: Math.max(0, Math.round(input.totalTokens)),
+    cost_idr: Math.max(0, Math.round(input.costIdr)),
+  });
+}
+
+export interface SupabaseAdminUsageLogRow {
+  id: string;
+  user_id: string;
+  model_id: string;
+  provider: string;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cost_idr: number;
+  created_at: string;
+}
+
+export async function getSupabaseAdminOverviewData(): Promise<{
+  users: SupabaseUserRow[];
+  wallets: SupabaseWalletRow[];
+  deposits: SupabaseDepositRow[];
+  usageLogs: SupabaseAdminUsageLogRow[];
+}> {
+  const client = getSupabaseAdmin();
+  if (!client) {
+    return { users: [], wallets: [], deposits: [], usageLogs: [] };
+  }
+
+  const [usersRes, walletsRes, depositsRes, logsRes] = await Promise.all([
+    client.from('users').select('id, clerk_user_id, name, email, avatar_url, terms_accepted_at, created_at, updated_at').order('created_at', { ascending: false }).limit(500),
+    client.from('wallets').select('*').limit(500),
+    client.from('deposits').select('*').order('created_at', { ascending: false }).limit(300),
+    client.from('usage_logs').select('*').order('created_at', { ascending: false }).limit(500),
+  ]);
+
+  return {
+    users: Array.isArray(usersRes.data) ? (usersRes.data as SupabaseUserRow[]) : [],
+    wallets: Array.isArray(walletsRes.data) ? (walletsRes.data as SupabaseWalletRow[]) : [],
+    deposits: Array.isArray(depositsRes.data) ? (depositsRes.data as SupabaseDepositRow[]) : [],
+    usageLogs: Array.isArray(logsRes.data) ? (logsRes.data as SupabaseAdminUsageLogRow[]) : [],
+  };
+}
+
+export async function getSupabasePublicLiveStats(): Promise<{
+  totalUsers: number;
+  totalRequests: number;
+  totalTokens: number;
+}> {
+  const client = getSupabaseAdmin();
+  if (!client) {
+    return { totalUsers: 0, totalRequests: 0, totalTokens: 0 };
+  }
+
+  const [usersCountRes, walletsRes, logsRes, apiKeysRes] = await Promise.all([
+    client.from('users').select('id', { count: 'exact', head: true }),
+    client.from('wallets').select('total_requests, total_output_tokens'),
+    client.from('usage_logs').select('total_tokens'),
+    client.from('api_keys').select('request_count'),
+  ]);
+
+  const totalUsers = Math.max(0, Number(usersCountRes.count) || 0);
+  const walletRows = Array.isArray(walletsRes.data)
+    ? (walletsRes.data as Array<{ total_requests?: number; total_output_tokens?: number }>)
+    : [];
+  const logRows = Array.isArray(logsRes.data)
+    ? (logsRes.data as Array<{ total_tokens?: number }>)
+    : [];
+  const keyRows = Array.isArray(apiKeysRes.data)
+    ? (apiKeysRes.data as Array<{ request_count?: number }>)
+    : [];
+
+  const walletRequests = walletRows.reduce((s, w) => s + (Number(w.total_requests) || 0), 0);
+  const walletOutputTokens = walletRows.reduce((s, w) => s + (Number(w.total_output_tokens) || 0), 0);
+  const logTokens = logRows.reduce((s, l) => s + (Number(l.total_tokens) || 0), 0);
+  const keyRequests = keyRows.reduce((s, k) => s + (Number(k.request_count) || 0), 0);
+
+  return {
+    totalUsers,
+    totalRequests: Math.max(walletRequests, logRows.length, keyRequests),
+    totalTokens: Math.max(logTokens, walletOutputTokens),
+  };
+}
+
+

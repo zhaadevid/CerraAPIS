@@ -161,13 +161,41 @@ export interface UserProfile {
   passwordUpdatedAt: string;
 }
 
+export type TelegramVerificationStatus = 'unverified' | 'pending' | 'verified';
+
+export interface WalletSnapshot {
+  balance: number;
+  totalSpend: number;
+  totalRequests: number;
+  totalOutputTokens: number;
+  tokensRemaining?: number;
+  freeTokensLimit?: number;
+  freeTokensRemaining?: number;
+  freeTokensResetAt?: string;
+  bonusTokensRemaining?: number;
+  bonusTokensLimit?: number;
+  bonusTokensClaimed?: boolean;
+  telegramVerified?: boolean;
+  telegramStatus?: TelegramVerificationStatus;
+  telegramBotUrl?: string;
+  deposits: DepositRecord[];
+}
+
 export interface CerraState {
   balance: number; // IDR
   totalSpend: number; // IDR (30d)
   totalRequests: number;
   totalOutputTokens?: number;
   tokensRemaining?: number;
+  freeTokensLimit?: number;
   freeTokensRemaining?: number;
+  freeTokensResetAt?: string;
+  bonusTokensRemaining?: number;
+  bonusTokensLimit?: number;
+  bonusTokensClaimed?: boolean;
+  telegramVerified?: boolean;
+  telegramStatus?: TelegramVerificationStatus;
+  telegramBotUrl?: string;
   authenticated?: boolean;
   loggedOut?: boolean;
   dailySpend: DailySpendPoint[];

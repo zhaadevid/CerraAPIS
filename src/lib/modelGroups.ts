@@ -46,6 +46,7 @@ export function normalizeGroupSlug(raw: string, modelId?: string): string {
   if (base.includes('reflection')) return 'reflection';
   if (base.includes('subquadratic')) return 'subquadratic';
   if (base.includes('sensenova')) return 'sensenova';
+  if (base.includes('fish-audio') || base.includes('fishaudio') || combined.includes('fish-audio/')) return 'fish-audio';
   if (base.includes('openrouter')) return 'openrouter';
   if (base.includes('inferway')) return 'qwen';
   if (base.includes('yuianai') || combined.startsWith('yuianai/')) return 'yuianai';
@@ -80,6 +81,7 @@ const GROUP_LABELS: Record<string, string> = {
   reflection: 'Reflection',
   subquadratic: 'Subquadratic',
   sensenova: 'SenseNova',
+  'fish-audio': 'Fish Audio',
   yuianai: 'Cerra Special',
   openrouter: 'Auto Router',
   other: 'Lainnya',

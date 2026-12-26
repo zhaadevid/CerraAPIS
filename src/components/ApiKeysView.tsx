@@ -76,7 +76,6 @@ export function ApiKeysView({ language, onBack }: ApiKeysViewProps) {
     expiresAt: string | null;
   } | null>(null);
   const [copiedSecret, setCopiedSecret] = useState<boolean>(false);
-  const [copiedId, setCopiedId] = useState<string>('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const loadKeys = useCallback(async () => {
@@ -289,12 +288,6 @@ export function ApiKeysView({ language, onBack }: ApiKeysViewProps) {
     }
   }
 
-  function copyMasked(id: string, text: string) {
-    navigator.clipboard?.writeText(text).catch(() => {});
-    setCopiedId(id);
-    window.setTimeout(() => setCopiedId(''), 1600);
-  }
-
   function copyFullSecret() {
     if (!createdSecret) return;
     navigator.clipboard?.writeText(createdSecret.secretKey).catch(() => {});
@@ -421,19 +414,6 @@ export function ApiKeysView({ language, onBack }: ApiKeysViewProps) {
                             <code className="truncate rounded-lg bg-[#F7F7FF] px-2.5 py-1 font-mono text-xs text-[#52605A]">
                               {maskedDisplay}
                             </code>
-                            <button
-                              type="button"
-                              onClick={() => copyMasked(item.id, item.id)}
-                              title={isEn ? 'Copy key ID' : 'Salin ID key'}
-                              aria-label="Copy key ID"
-                              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[#52605A] hover:bg-[#F7F7FF] hover:text-[#064734]"
-                            >
-                              {copiedId === item.id ? (
-                                <Check className="h-3.5 w-3.5 text-[#064734]" />
-                              ) : (
-                                <Copy className="h-3.5 w-3.5" />
-                              )}
-                            </button>
                           </div>
                         </div>
 

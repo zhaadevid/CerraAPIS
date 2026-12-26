@@ -1173,6 +1173,7 @@ export function CerraAIView({
     try {
       const response = await fetch('/api/chat', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
         body: JSON.stringify({
@@ -2217,7 +2218,7 @@ export function CerraAIView({
                             { key: 'video' as const, label: 'Buat Video', Icon: Film, soon: true },
                             { key: 'transcribe' as const, label: 'Buat Transcribe', Icon: Mic, soon: true },
                             { key: 'music' as const, label: 'Buat Music', Icon: Music, soon: true },
-                            { key: 'speech' as const, label: 'Buat Suara', Icon: AudioLines, soon: true },
+                            { key: 'speech' as const, label: 'Buat Suara', Icon: AudioLines, soon: false },
                           ] as const
                         ).map(({ key, label, Icon, soon }) => {
                           const active = !soon && toolMode === key;

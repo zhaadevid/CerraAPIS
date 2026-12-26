@@ -1,20 +1,10 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, RefreshCw, AlertCircle, Tag, X, Download } from 'lucide-react';
-import type { CerraState, DepositRecord } from '../lib/types';
+import type { CerraState, WalletSnapshot } from '../lib/types';
 import { formatIDR, formatRelativeDate } from '../lib/store';
 import { getCopy } from '../lib/i18n';
 import { SpendChart } from './SpendChart';
 import { QrisLogo } from './QrisLogo';
-
-interface WalletSnapshot {
-  balance: number;
-  totalSpend: number;
-  totalRequests: number;
-  totalOutputTokens: number;
-  tokensRemaining?: number;
-  freeTokensRemaining?: number;
-  deposits: DepositRecord[];
-}
 
 interface TopupViewProps {
   state: CerraState;
@@ -185,6 +175,7 @@ export function TopupView({
     try {
       const res = await fetch('/api/topup/create-qris', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           amount: effectiveAmount,
@@ -241,6 +232,7 @@ export function TopupView({
     try {
       const res = await fetch('/api/topup/check-status', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ transaction_id: activeInvoice.transactionId }),
       });
@@ -675,7 +667,7 @@ export function TopupView({
                     if (promoError) setPromoError('');
                   }}
                   placeholder={lang === 'en' ? 'Enter promo code' : 'Masukkan kode promo'}
-                  className="h-12 flex-1 rounded-full border border-[#E2E4EC] bg-white px-5 pt-1 pb-2 text-sm uppercase tracking-wide text-[#0D1F18] placeholder:normal-case placeholder:tracking-normal placeholder:leading-none placeholder:text-[#52605A]/60 focus:border-[#064734] focus:outline-none disabled:opacity-70"
+                  className="h-14 flex-1 rounded-2xl border border-[#E2E4EC] bg-white px-5 py-3.5 text-sm sm:text-[15px] leading-normal uppercase tracking-wide text-[#0D1F18] placeholder:normal-case placeholder:tracking-normal placeholder:text-sm sm:placeholder:text-[15px] placeholder:leading-normal placeholder:text-[#52605A]/65 focus:border-[#064734] focus:outline-none disabled:opacity-70"
                 />
                 {appliedPromo ? (
                   <button
@@ -685,7 +677,7 @@ export function TopupView({
                       setPromoInput('');
                       setPromoError('');
                     }}
-                    className="inline-flex h-12 shrink-0 items-center justify-center gap-1.5 rounded-full border border-[#E2E4EC] bg-white px-6 text-xs font-semibold text-[#52605A] transition-colors hover:border-red-300 hover:text-red-700"
+                    className="inline-flex h-14 shrink-0 items-center justify-center gap-1.5 rounded-2xl border border-[#E2E4EC] bg-white px-6 text-xs font-semibold text-[#52605A] transition-colors hover:border-red-300 hover:text-red-700"
                   >
                     <X className="h-3.5 w-3.5" />
                     <span>{lang === 'en' ? 'Remove' : 'Hapus'}</span>
@@ -695,7 +687,7 @@ export function TopupView({
                     type="button"
                     disabled={promoLoading}
                     onClick={() => void handleApplyPromo()}
-                    className="inline-flex h-12 shrink-0 items-center justify-center rounded-full bg-[#064734] px-7 text-xs font-semibold text-[#F7F7FF] transition-colors hover:bg-[#043627] disabled:opacity-60"
+                    className="inline-flex h-14 shrink-0 items-center justify-center rounded-2xl bg-[#064734] px-7 text-xs font-semibold text-[#F7F7FF] transition-colors hover:bg-[#043627] disabled:opacity-60"
                   >
                     {promoLoading
                       ? lang === 'en'

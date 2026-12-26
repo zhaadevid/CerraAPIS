@@ -1,5 +1,7 @@
-import { ArrowLeft, Shield, FileText } from 'lucide-react';
+import { useEffect } from 'react';
+import { ArrowLeft, FileText, Shield } from 'lucide-react';
 import type { Language } from '../lib/types';
+import { CERRA_LOGO_URL } from '../lib/assets';
 
 export type LegalPageType = 'terms' | 'privacy';
 
@@ -7,15 +9,24 @@ interface LegalPageProps {
   type: LegalPageType;
   language: Language;
   onBack: () => void;
-  onSwitchType: (next: LegalPageType) => void;
 }
 
 const WHATSAPP_CHANNEL_URL = 'https://whatsapp.com/channel/0029VbEa3SEICVfkmJ2Rru2X';
 const TELEGRAM_CHANNEL_URL = 'https://t.me/cerrapi';
 
-export function LegalPage({ type, language, onBack, onSwitchType }: LegalPageProps) {
+export function LegalPage({ type, language, onBack }: LegalPageProps) {
   const isTerms = type === 'terms';
   const isEn = language === 'en';
+
+  useEffect(() => {
+    const prevTitle = document.title;
+    document.title = isTerms
+      ? 'Terms of Service — Cerra API'
+      : 'Privacy Policy — Cerra API';
+    return () => {
+      document.title = prevTitle;
+    };
+  }, [isTerms]);
 
   const sections = isTerms
     ? isEn
@@ -24,54 +35,54 @@ export function LegalPage({ type, language, onBack, onSwitchType }: LegalPagePro
             id: 'acceptance',
             title: '1. Acceptance of Terms',
             body: [
-              'By accessing cerrapi.web.id, creating an account, purchasing a subscription plan, generating API keys, or interacting with Cerra AI, you agree to be bound by these Terms of Service. If you do not agree with any part of these terms, please stop using the service.',
-              'These terms apply to all visitors, individual developers, teams, and enterprise customers using the Cerra API gateway and web interface.',
+              'By accessing cerrapi.web.id, signing in with Google or email, generating API keys, using Cerra AI, or sending requests to https://api.cerrapi.web.id/v1, you agree to be bound by these Terms of Service.',
+              'If you use Cerra API on behalf of a company or engineering team, you confirm that you have authority to bind that organization to these terms.',
             ],
           },
           {
             id: 'services',
-            title: '2. Scope of Services',
+            title: '2. AI Gateway & Workspace Capabilities',
             body: [
-              'Cerra API provides a unified API gateway compatible with standard OpenAI REST endpoints, access to multiple language and multimodal AI models, a web-based chat workspace (Cerra AI), usage analytics, API key management, and Indonesian Rupiah (IDR) wallet billing.',
-              'Model availability, context lengths, rate limits, and routing performance may change as upstream providers update, deprecate, or maintain their models.',
+              'Cerra API provides a unified OpenAI-compatible REST gateway (/v1/models, /v1/chat/completions with SSE streaming, and /v1/images/generations) alongside the Cerra AI web workspace supporting text chat, web search citations, image generation, video generation, text-to-speech, audio transcription, music generation, and user-managed AI memories.',
+              'Supported model IDs, context windows, latency, and scheduled maintenance states may change dynamically depending on upstream inference availability.',
             ],
           },
           {
-            id: 'plans',
-            title: '3. Subscription Plans & Billing',
+            id: 'quota-billing',
+            title: '3. Free Quotas, Telegram Bonus & QRIS Billing',
             body: [
-              'Cerra API offers recurring monthly plans including Standar (Rp 50.000/month), Pro (Rp 100.000/month), and Ultra (Rp 100.000.000/month), as well as pay-as-you-go wallet top-ups starting from Rp 10.000 up to Rp 1.000.000 per transaction.',
-              'Plan model entitlements unlock immediately after payment verification. Server-verified promotional codes may apply only once per eligible transaction and cannot be exchanged for cash.',
+              'Cerra API has no monthly subscription fee (Rp 0/month). Standard accounts receive 500,000 free tokens that reset automatically every 12 hours.',
+              'Accounts that complete one-time Telegram bot verification upgrade their recurring free quota to 1,000,000 tokens every 12 hours and receive a one-time 20,000,000 Bonus Token balance. Bonus tokens are consumed first; once exhausted, usage falls back to your 12-hour free quota and Pay-As-You-Go IDR balance. Each Cerra account and each Telegram account may only verify once.',
+              'Pay-As-You-Go wallet top-ups via QRIS range from Rp 10,000 to Rp 1,000,000 per transaction plus a Rp 1,000 administrative fee. Server-validated promo codes apply only while active, within their configured validity period, and within usage limits, and cannot be redeemed for cash.',
             ],
           },
           {
-            id: 'acceptable-use',
-            title: '4. Acceptable Use & API Keys',
+            id: 'api-keys',
+            title: '4. API Keys & Acceptable Use',
             body: [
-              'You are solely responsible for keeping your API keys confidential. Do not publish API keys inside client-side bundles, public repositories, or unsecured devices. If a key is compromised, revoke it immediately from the API Keys page.',
-              'You agree not to use Cerra API for illegal activity, malware generation, unauthorized scraping, denial-of-service attempts, bypassing rate limits, spam automation, or generating harmful content that violates applicable law.',
+              'Secret API keys (crr_live_...) are shown once upon creation and verified via SHA-256 hashes on the server. You are solely responsible for safeguarding keys, setting optional rate limits or expiration dates, and revoking compromised keys immediately.',
+              'You may not use Cerra API for illegal activities, malware generation, credential harvesting, automated spam, denial-of-service traffic, bypassing free quota controls via duplicate accounts, or abusive scraping.',
             ],
           },
           {
             id: 'availability',
-            title: '5. Service Availability & Error Handling',
+            title: '5. Availability & Maintenance',
             body: [
-              'We strive to maintain reliable routing and clear error reporting directed centrally to cerrapi.web.id. However, uninterrupted availability is not guaranteed during scheduled maintenance, upstream model outages, or network disruptions.',
-              'For Ultra plan enterprise agreements, dedicated service level terms and failover arrangements are governed separately in writing.',
+              'We aim to keep gateway routing and real-time token metering highly reliable, with clear status codes returned directly to your application. Uninterrupted uptime is not guaranteed during upstream outages, network disruptions, or infrastructure maintenance.',
             ],
           },
           {
             id: 'termination',
             title: '6. Suspension & Termination',
             body: [
-              'Cerra API reserves the right to temporarily suspend or permanently terminate accounts or API keys that violate these Terms of Service, pose security risks, or exhibit fraudulent billing activity.',
+              'Cerra API reserves the right to suspend or revoke accounts, promo privileges, or API keys involved in abuse, fraudulent QRIS activity, quota manipulation, or violations of these Terms.',
             ],
           },
           {
             id: 'liability',
-            title: '7. Limitation of Liability',
+            title: '7. AI Output Disclaimer & Liability',
             body: [
-              'AI-generated outputs may contain inaccuracies. You are responsible for reviewing, verifying, and testing outputs before deploying them into production, medical, legal, or financial decisions. To the maximum extent permitted by law, Cerra API shall not be liable for indirect or consequential damages arising from service use.',
+              'Outputs produced by language, vision, audio, or video models may contain factual errors or artifacts. You must verify all AI outputs before relying on them in production systems, medical, legal, or financial decisions. To the extent permitted by law, Cerra API is not liable for indirect or consequential damages.',
             ],
           },
         ]
@@ -80,55 +91,54 @@ export function LegalPage({ type, language, onBack, onSwitchType }: LegalPagePro
             id: 'penerimaan',
             title: '1. Penerimaan Ketentuan',
             body: [
-              'Dengan mengakses cerrapi.web.id, menggunakan ruang kerja Cerra AI, membuat API Key, melakukan topup saldo, atau berlangganan paket AI, Anda menyatakan telah membaca, memahami, dan menyetujui seluruh Ketentuan Layanan ini.',
-              'Jika Anda menggunakan layanan atas nama perusahaan atau tim, Anda menyatakan memiliki wewenang untuk mengikat organisasi tersebut pada ketentuan ini.',
+              'Dengan mengakses cerrapi.web.id, masuk menggunakan akun Google atau email, membuat API Key, menggunakan Cerra AI, atau mengirim permintaan ke https://api.cerrapi.web.id/v1, Anda menyetujui seluruh Ketentuan Layanan ini.',
+              'Jika Anda menggunakan Cerra API atas nama tim atau perusahaan, Anda menyatakan berwenang mewakili entitas tersebut.',
             ],
           },
           {
             id: 'layanan',
-            title: '2. Ruang Lingkup Layanan',
+            title: '2. Ruang Lingkup Layanan & Fitur AI',
             body: [
-              'Cerra API menyediakan gateway API terpadu yang kompatibel dengan format OpenAI REST API, katalog berbagai model AI teks dan multimodal, antarmuka chat Cerra AI, analitik pemakaian 30 hari, manajemen API Key, serta sistem billing dalam mata uang Rupiah (IDR).',
-              'Ketersediaan model, batas konteks, kecepatan respons, dan status maintenance dapat berubah sewaktu-waktu mengikuti pembaruan dari penyedia model terkait.',
+              'Cerra API menyediakan gateway REST kompatibel OpenAI (/v1/models, /v1/chat/completions dengan streaming SSE, dan /v1/images/generations) serta ruang kerja web Cerra AI yang mencakup obrolan teks, sitasi pencarian web, generasi gambar, generasi video, text-to-speech, transkripsi audio, pembuatan musik, dan AI Memory.',
+              'Daftar model aktif, kapasitas konteks, dan status pemeliharaan dapat berubah sewaktu-waktu mengikuti ketersediaan penyedia inferensi terkait.',
             ],
           },
           {
-            id: 'paket',
-            title: '3. Paket Berlangganan & Pembayaran',
+            id: 'kuota-billing',
+            title: '3. Kuota Gratis, Bonus Telegram & Pembayaran QRIS',
             body: [
-              'Cerra API menyediakan paket bulanan Standar (Rp 50.000/Bulan), Pro (Rp 100.000/Bulan), dan Ultra (Rp 100.000.000/Bulan), selain opsi isi ulang saldo Cerra Wallet mulai dari Rp 10.000 hingga Rp 1.000.000 per transaksi.',
-              'Akses model pada masing-masing paket mengikuti daftar model yang tertera pada halaman Paket Harga. Kode promo diverifikasi langsung oleh server dan tidak dapat diuangkan maupun digabungkan tanpa ketentuan resmi.',
+              'Cerra API menerapkan skema Pay-As-You-Go tanpa biaya langganan bulanan (Rp 0/bulan). Akun standar memperoleh kuota 500.000 token gratis yang direset otomatis setiap 12 jam.',
+              'Akun yang menyelesaikan verifikasi bot Telegram satu kali otomatis mendapatkan peningkatan kuota menjadi 1.000.000 token gratis setiap 12 jam serta Bonus Token sebesar 20.000.000 token. Sistem memotong Bonus Token terlebih dahulu sebelum kuota 12 jam dan saldo Rupiah. Satu akun Cerra dan satu akun Telegram hanya dapat diverifikasi satu kali.',
+              'Isi ulang saldo melalui QRIS tersedia mulai Rp 10.000 hingga Rp 1.000.000 per transaksi dengan biaya admin Rp 1.000. Kode promo diverifikasi langsung di server sesuai status aktif, masa berlaku, dan batas kuota penggunaan, serta tidak dapat diuangkan.',
             ],
           },
           {
-            id: 'penggunaan',
-            title: '4. Penggunaan yang Diizinkan & Keamanan API Key',
+            id: 'api-key',
+            title: '4. Keamanan API Key & Penggunaan yang Dilarang',
             body: [
-              'Anda bertanggung jawab penuh menjaga kerahasiaan API Key milik Anda. Jangan pernah menanamkan API Key pada kode sisi klien, repositori publik, atau aplikasi yang mudah dibongkar. Segera cabut (revoke) API Key melalui halaman API Keys jika terindikasi bocor.',
-              'Dilarang menggunakan Cerra API untuk aktivitas melanggar hukum, pembuatan malware, penipuan, penyalahgunaan rate limit, spam otomatis, serangan siber, atau konten berbahaya yang bertentangan dengan peraturan yang berlaku di Indonesia.',
+              'Kunci API (crr_live_...) hanya ditampilkan penuh satu kali saat dibuat dan disimpan sebagai hash SHA-256 di server. Anda wajib menjaga kerahasiaan kunci, mengatur batas RPM atau masa berlaku bila diperlukan, dan segera mencabut kunci yang terindikasi bocor.',
+              'Pengguna dilarang memanfaatkan Cerra API untuk aktivitas melanggar hukum, pembuatan malware, spam otomatis, serangan DoS, manipulasi kuota gratis dengan akun ganda, maupun penyalahgunaan infrastruktur.',
             ],
           },
           {
             id: 'ketersediaan',
-            title: '5. Ketersediaan Layanan & Penanganan Gangguan',
+            title: '5. Ketersediaan Layanan & Pemeliharaan',
             body: [
-              'Seluruh informasi gangguan model dan batas kuota diarahkan secara terpusat ke cerrapi.web.id agar integrasi aplikasi Anda tetap terkelola dengan rapi. Kami berupaya menjaga kestabilan routing, namun tidak menjamin layanan bebas gangguan 100% selama masa pemeliharaan atau gangguan upstream.',
-              'Untuk pelanggan paket Ultra, kesepakatan SLA khusus, jalur inferensi prioritas, dan dukungan teknis terdedikasi diatur dalam perjanjian tertulis terpisah.',
+              'Kami menjaga kestabilan routing gateway dan pencatatan token real-time dengan respons error terstandar. Namun ketersediaan penuh 100% tidak dijamin selama masa pemeliharaan atau gangguan pada penyedia model eksternal.',
             ],
           },
           {
             id: 'penangguhan',
-            title: '6. Penangguhan & Pengakhiran Akses',
+            title: '6. Penangguhan & Penghentian Akses',
             body: [
-              'Cerra API berhak menangguhkan sementara atau menutup akun serta API Key apabila ditemukan pelanggaran terhadap ketentuan ini, indikasi transaksi tidak sah, atau aktivitas yang mengancam keamanan infrastruktur platform.',
+              'Cerra API berhak menangguhkan atau menonaktifkan akun, API Key, maupun hak kuota bonus apabila ditemukan pelanggaran ketentuan, penyalahgunaan kode promo, atau indikasi transaksi tidak sah.',
             ],
           },
           {
             id: 'tanggung-jawab',
-            title: '7. Batasan Tanggung Jawab',
+            title: '7. Batasan Tanggung Jawab Keluaran AI',
             body: [
-              'Hasil yang dihasilkan model AI dapat mengandung ketidakakuratan. Anda wajib memverifikasi setiap keluaran AI sebelum digunakan untuk keputusan bisnis, hukum, keuangan, medis, atau sistem produksi penting.',
-              'Sepanjang diizinkan oleh hukum yang berlaku, Cerra API tidak bertanggung jawab atas kerugian tidak langsung, kehilangan keuntungan, atau gangguan bisnis yang timbul akibat penggunaan atau ketidakmampuan menggunakan layanan.',
+              'Keluaran dari model AI teks, gambar, audio, maupun video bersifat probabilistik dan dapat mengandung ketidakakuratan. Anda bertanggung jawab penuh memvalidasi hasil sebelum dipakai pada sistem produksi, hukum, medis, atau keuangan. Sepanjang diizinkan hukum yang berlaku, Cerra API tidak bertanggung jawab atas kerugian tidak langsung.',
             ],
           },
         ]
@@ -136,96 +146,98 @@ export function LegalPage({ type, language, onBack, onSwitchType }: LegalPagePro
     ? [
         {
           id: 'overview',
-          title: '1. Overview',
+          title: '1. Scope of Policy',
           body: [
-            'This Privacy Policy explains how Cerra API (cerrapi.web.id) collects, stores, uses, and protects your information when you browse our website, manage API keys, top up credit, or send requests through Cerra AI and our gateway endpoints.',
+            'This Privacy Policy explains what information Cerra API (cerrapi.web.id and api.cerrapi.web.id/v1) collects, processes, and protects when you authenticate, use Cerra AI multimodal tools, manage API keys, verify Telegram, or top up via QRIS.',
           ],
         },
         {
           id: 'data-collected',
           title: '2. Information We Collect',
           body: [
-            'Account & Billing Information: Name, username, email address, deposit references, top-up amounts in IDR, applied promo codes, and spending records over time.',
-            'Usage Metadata: Model identifiers selected, token counts, request timestamps, API key prefixes (never exposing raw secret keys after creation), and error codes needed for billing accuracy and service stability.',
-            'Prompts & Attachments: Content you submit to Cerra AI or API endpoints (including text, images, files, or audio) is processed strictly to fulfill your request via the selected model provider.',
+            'Account & Identity Data: Name, username, email address, Google profile avatar (when signing in via Clerk Google OAuth) or salted scrypt password hashes, plus signed HttpOnly session cookies.',
+            'Wallet, QRIS & Telegram Verification: Rupiah balance, spend totals, deposit references, applied promo codes, and Telegram user ID/username strictly to prevent duplicate 20M bonus claims.',
+            'Gateway Telemetry & API Keys: Selected model IDs, input/output token counts, IDR costs, timestamps, API key prefixes, and SHA-256 hashes (raw secret keys are never retained in plaintext).',
+            'Prompts, Attachments & AI Memories: Text prompts, uploaded files/images/audio submitted to Cerra AI, temporary generated media blobs (auto-expiring after ~45 minutes), and AI memory notes you explicitly save.',
           ],
         },
         {
           id: 'how-used',
-          title: '3. How We Use Information',
+          title: '3. How Information Is Used',
           body: [
-            'We use collected data to authenticate your workspace, route requests to your chosen AI model, calculate real-time token usage and IDR balances, prevent abuse and unauthorized traffic, and communicate important service updates through our official channels.',
-            'We do not sell your personal data to third-party advertisers.',
+            'Collected data is used exclusively to authenticate sessions, route AI inference requests, calculate free/bonus/IDR token deductions accurately, enforce API rate limits and expiry, monitor system health, and prevent abuse.',
+            'Cerra API does not sell or rent personal data or prompt contents to advertisers.',
           ],
         },
         {
-          id: 'local-storage',
-          title: '4. Local Storage & Preferences',
+          id: 'storage-security',
+          title: '4. Storage, Local Cache & Security Controls',
           body: [
-            'Cerra API uses browser local storage to save interface preferences (such as language, light/dark theme mode), conversation history snapshots, and workspace state for faster loading on your device.',
+            'Core user, wallet, promo, Telegram verification, deposit, and usage records are stored server-side (Supabase PostgreSQL with Row-Level Security restricted to backend service access, or protected local JSON storage).',
+            'Your browser localStorage retains interface preferences (language, light/dark theme) and conversation snapshots for quick loading. Passwords are protected with per-user random salt scrypt hashing, and API keys are hashed with SHA-256.',
           ],
         },
         {
-          id: 'security',
-          title: '5. Security & Retention',
+          id: 'processors',
+          title: '5. Upstream AI & Payment Processors',
           body: [
-            'API keys are stored securely using hashed verification and masked prefixes. Administrative files and session data are restricted to server-side access with strict file permissions.',
-            'We retain billing and usage records for as long as necessary to operate your account, resolve disputes, or comply with applicable regulations.',
+            'Prompts and media sent to chosen AI models are transmitted over HTTPS to the corresponding model providers solely to fulfill your request. QRIS top-up requests transmit only invoice amounts and descriptions needed to issue and verify payment status.',
           ],
         },
         {
-          id: 'your-rights',
-          title: '6. Your Choices & Rights',
+          id: 'rights',
+          title: '6. User Controls & Data Rights',
           body: [
-            'You can clear your Cerra AI chat history directly from the sidebar, revoke API keys at any time, sign out of active sessions, or contact us via our official channels to request updates or deletion of your account information.',
+            'You can delete Cerra AI conversations, remove saved AI memories, revoke or delete API keys, or sign out of sessions directly inside the app. For data inquiries or deletion requests, contact us via the official channels below.',
           ],
         },
       ]
     : [
         {
           id: 'ringkasan',
-          title: '1. Ringkasan Kebijakan',
+          title: '1. Cakupan Kebijakan Privasi',
           body: [
-            'Kebijakan Privasi ini menjelaskan bagaimana Cerra API (cerrapi.web.id) mengumpulkan, menggunakan, menyimpan, dan melindungi informasi Anda saat mengunjungi situs kami, menggunakan Cerra AI, mengelola API Key, atau melakukan transaksi saldo.',
+            'Kebijakan Privasi ini menjelaskan bagaimana Cerra API (cerrapi.web.id dan api.cerrapi.web.id/v1) mengumpulkan, menggunakan, menyimpan, dan melindungi data saat Anda masuk akun, memakai fitur Cerra AI, mengelola API Key, memverifikasi Telegram, atau melakukan topup QRIS.',
           ],
         },
         {
           id: 'data',
           title: '2. Data yang Kami Kumpulkan',
           body: [
-            'Informasi Akun & Pembayaran: Nama, username, alamat email, riwayat referensi deposit, nominal topup dalam IDR, penggunaan kode promo, serta catatan pengeluaran.',
-            'Metadata Penggunaan: ID model yang digunakan, jumlah token masuk dan keluar, waktu permintaan, prefix API Key (tanpa menampilkan ulang kunci rahasia penuh setelah dibuat), serta kode status untuk akurasi tagihan dan kestabilan sistem.',
-            'Prompt & Lampiran: Teks, gambar, dokumen, atau audio yang Anda kirimkan ke Cerra AI atau endpoint API diproses untuk menghasilkan respons sesuai model pilihan Anda.',
+            'Data Akun & Autentikasi: Nama, username, alamat email, foto profil Google (jika masuk lewat Google/Clerk) atau hash kata sandi scrypt beserta cookie sesi HttpOnly bertanda tangan server.',
+            'Data Dompet, QRIS & Verifikasi Telegram: Saldo Rupiah, total pengeluaran, referensi transaksi QRIS, kode promo yang dipakai, serta ID/username Telegram khusus untuk mencegah klaim bonus 20 juta token berulang.',
+            'Telemetri Gateway & API Key: ID model yang dipanggil, jumlah token input/output, biaya IDR, waktu permintaan, prefix API Key, dan hash SHA-256 (kunci rahasia penuh tidak pernah disimpan ulang dalam teks biasa).',
+            'Prompt, Lampiran & AI Memory: Teks, gambar, file kode/dokumen, audio yang dikirim ke Cerra AI, media hasil generate sementara (kedaluwarsa otomatis ±45 menit di memori server), serta catatan AI Memory yang Anda simpan.',
           ],
         },
         {
-          id: 'penggunaan-data',
+          id: 'tujuan',
           title: '3. Tujuan Penggunaan Data',
           body: [
-            'Data digunakan untuk memverifikasi akses akun, meneruskan permintaan ke model AI yang Anda pilih, menghitung konsumsi token dan saldo IDR secara akurat, mencegah penyalahgunaan API, serta menyampaikan pembaruan resmi layanan.',
-            'Cerra API tidak menjual data pribadi pengguna kepada pengiklan maupun pihak ketiga.',
+            'Data dipakai untuk autentikasi sesi, meneruskan permintaan AI ke model pilihan Anda, menghitung pemotongan Bonus Token, kuota gratis 12 jam, dan saldo IDR secara akurat, menegakkan rate limit API Key, memantau kestabilan layanan, serta mencegah penyalahgunaan.',
+            'Cerra API tidak menjual data pribadi maupun isi percakapan pengguna kepada pihak ketiga atau pengiklan.',
           ],
         },
         {
-          id: 'penyimpanan-lokal',
-          title: '4. Penyimpanan Lokal & Preferensi',
+          id: 'penyimpanan-keamanan',
+          title: '4. Penyimpanan & Perlindungan Keamanan',
           body: [
-            'Antarmuka web Cerra API memanfaatkan penyimpanan lokal peramban (localStorage) untuk menyimpan preferensi bahasa, tema terang atau gelap, serta salinan riwayat percakapan agar pengalaman penggunaan terasa cepat dan responsif.',
+            'Data inti akun, dompet, deposit, verifikasi Telegram, kode promo, dan log penggunaan disimpan di sisi server (Supabase PostgreSQL dengan Row-Level Security tertutup dari akses browser langsung atau penyimpanan server terproteksi).',
+            'Peramban menyimpan preferensi bahasa, tema terang/gelap, dan salinan riwayat percakapan di localStorage. Kata sandi dilindungi scrypt dengan salt acak dan API Key disimpan dalam bentuk hash SHA-256.',
           ],
         },
         {
-          id: 'keamanan',
-          title: '5. Keamanan & Penyimpanan',
+          id: 'pihak-ketiga',
+          title: '5. Pemroses Model AI & Pembayaran',
           body: [
-            'API Key dilindungi melalui mekanisme masking dan verifikasi sisi server sehingga kunci rahasia penuh tidak pernah ditampilkan ulang setelah pembuatan. Kami menerapkan pembatasan akses sisi server untuk melindungi data saldo, sesi, dan konfigurasi.',
-            'Catatan transaksi dan pemakaian disimpan selama akun aktif atau sesuai kebutuhan audit internal serta kepatuhan hukum yang berlaku.',
+            'Prompt dan lampiran yang Anda kirimkan diteruskan melalui koneksi HTTPS ke penyedia model AI terkait semata-mata untuk memproses respons yang diminta. Proses QRIS hanya mengirimkan nominal tagihan dan keterangan transaksi untuk pengecekan status bayar.',
           ],
         },
         {
-          id: 'hak-pengguna',
-          title: '6. Hak & Kendali Pengguna',
+          id: 'kendali',
+          title: '6. Kendali & Hak Pengguna',
           body: [
-            'Anda dapat menghapus seluruh riwayat percakapan langsung dari Cerra AI, mencabut API Key kapan saja, mengeluarkan sesi aktif melalui halaman Profile, maupun menghubungi tim kami melalui saluran resmi untuk permintaan pembaruan atau penghapusan data akun.',
+            'Anda dapat menghapus riwayat obrolan Cerra AI, menghapus catatan AI Memory, menonaktifkan atau menghapus API Key, maupun keluar dari sesi kapan saja. Untuk permintaan terkait penghapusan data akun, hubungi kami melalui kanal resmi di bawah ini.',
           ],
         },
       ];
@@ -243,38 +255,19 @@ export function LegalPage({ type, language, onBack, onSwitchType }: LegalPagePro
             <span>{isEn ? 'Back to Home' : 'Kembali ke Beranda'}</span>
           </button>
 
-          <div className="flex items-center gap-1 rounded-lg bg-[#E6F0EC] p-1">
-            <button
-              type="button"
-              onClick={() => onSwitchType('terms')}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
-                isTerms
-                  ? 'bg-[#064734] text-[#F7F7FF]'
-                  : 'text-[#064734] hover:bg-white/60'
-              }`}
-            >
-              <FileText className="h-3.5 w-3.5" />
-              <span>Terms</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onSwitchType('privacy')}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
-                !isTerms
-                  ? 'bg-[#064734] text-[#F7F7FF]'
-                  : 'text-[#064734] hover:bg-white/60'
-              }`}
-            >
-              <Shield className="h-3.5 w-3.5" />
-              <span>Privacy</span>
-            </button>
+          <div className="flex items-center gap-2 text-xs font-semibold text-[#064734]">
+            {isTerms ? (
+              <FileText className="h-4 w-4" />
+            ) : (
+              <Shield className="h-4 w-4" />
+            )}
+            <span>{isTerms ? 'Terms of Service' : 'Privacy Policy'}</span>
           </div>
         </div>
       </header>
 
       <main className="mx-auto max-w-5xl px-4 py-12 sm:px-6 lg:px-8 lg:py-16">
         <div className="grid grid-cols-1 gap-10 lg:grid-cols-[240px_1fr]">
-          {/* Sticky sidebar TOC on desktop */}
           <aside className="hidden lg:block">
             <div className="sticky top-28 space-y-2">
               <p className="text-xs font-semibold text-[#52605A]">
@@ -294,7 +287,6 @@ export function LegalPage({ type, language, onBack, onSwitchType }: LegalPagePro
             </div>
           </aside>
 
-          {/* Main Legal Document Body */}
           <article className="min-w-0">
             <p className="text-xs font-medium text-[#52605A]">
               Cerra API · cerrapi.web.id ·{' '}
@@ -306,11 +298,11 @@ export function LegalPage({ type, language, onBack, onSwitchType }: LegalPagePro
             <p className="mt-4 max-w-2xl text-base leading-relaxed text-[#52605A]">
               {isTerms
                 ? isEn
-                  ? 'Clear rules governing your access to the Cerra API gateway, subscription plans, IDR wallet billing, and Cerra AI workspace.'
-                  : 'Ketentuan resmi yang mengatur penggunaan gateway Cerra API, paket berlangganan AI, pembayaran Cerra Wallet (IDR), serta ruang kerja Cerra AI.'
+                  ? 'Clear terms governing the Cerra API gateway, 12-hour free quotas, Telegram bonus verification, Pay-As-You-Go QRIS wallet, and Cerra AI workspace.'
+                  : 'Ketentuan resmi mengenai penggunaan gateway Cerra API, kuota gratis 12 jam, bonus verifikasi Telegram, dompet QRIS Pay-As-You-Go, dan ruang kerja Cerra AI.'
                 : isEn
-                ? 'How Cerra API handles account details, usage telemetry, API keys, and prompt data submitted through our services.'
-                : 'Penjelasan transparan mengenai cara Cerra API mengelola data akun, catatan pemakaian token, API Key, serta data prompt yang Anda kirimkan.'}
+                ? 'Transparent overview of how Cerra API collects, stores, and secures account data, gateway telemetry, API keys, and AI prompts.'
+                : 'Penjelasan transparan tentang cara Cerra API mengumpulkan, menyimpan, dan melindungi data akun, telemetri gateway, API Key, serta prompt AI.'}
             </p>
 
             <div className="mt-10 divide-y divide-[#E2E4EC] border-t border-[#E2E4EC]">
@@ -334,8 +326,8 @@ export function LegalPage({ type, language, onBack, onSwitchType }: LegalPagePro
               </h3>
               <p className="mt-1.5 text-sm leading-relaxed text-[#52605A]">
                 {isEn
-                  ? 'For legal questions, privacy inquiries, or enterprise agreements regarding Cerra API, reach us through our official channels:'
-                  : 'Untuk pertanyaan terkait ketentuan layanan, privasi data, atau kerja sama paket enterprise Cerra API, hubungi kami melalui kanal resmi berikut:'}
+                  ? 'For questions about these terms, privacy compliance, or account assistance on Cerra API, reach our official channels:'
+                  : 'Untuk pertanyaan seputar ketentuan layanan, privasi data, atau bantuan akun Cerra API, hubungi kanal resmi kami:'}
               </p>
               <div className="mt-4 flex flex-wrap gap-3">
                 <a
@@ -362,27 +354,15 @@ export function LegalPage({ type, language, onBack, onSwitchType }: LegalPagePro
 
       <footer className="border-t border-[#E2E4EC] bg-white py-8">
         <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-4 px-4 text-xs text-[#52605A] sm:px-6 lg:px-8">
-          <p>© {new Date().getFullYear()} Cerra API. All rights reserved.</p>
-          <div className="flex items-center gap-6">
-            <button
-              type="button"
-              onClick={() => onSwitchType('terms')}
-              className={`transition-colors hover:text-[#064734] ${
-                isTerms ? 'font-semibold text-[#064734]' : ''
-              }`}
-            >
-              Terms of Service
-            </button>
-            <button
-              type="button"
-              onClick={() => onSwitchType('privacy')}
-              className={`transition-colors hover:text-[#064734] ${
-                !isTerms ? 'font-semibold text-[#064734]' : ''
-              }`}
-            >
-              Privacy Policy
-            </button>
+          <div className="flex items-center gap-2.5">
+            <span className="flex h-6 w-6 items-center justify-center overflow-hidden rounded-md bg-black">
+              <img src={CERRA_LOGO_URL} alt="Cerra API" className="h-full w-full object-cover" />
+            </span>
+            <span>© {new Date().getFullYear()} Cerra API · cerrapi.web.id</span>
           </div>
+          <span className="font-mono text-[11px] text-[#52605A]/80">
+            {isTerms ? '/terms' : '/privacy'}
+          </span>
         </div>
       </footer>
     </div>
