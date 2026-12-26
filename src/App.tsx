@@ -32,6 +32,7 @@ import { LegalPage, type LegalPageType } from './components/LegalPage';
 import { LandingPage } from './components/LandingPage';
 import {
   AuthPage,
+  ClerkAutoSessionSync,
   ClerkSignOutListener,
   isClerkEnabled,
   type AuthSuccessPayload,
@@ -80,10 +81,13 @@ function readInitialView(isAuthenticated: boolean): { view: AppView; authMode: '
     const hash = window.location.hash.replace('#', '').toLowerCase();
     if (hash === 'terms') return { view: 'terms', authMode: 'login' };
     if (hash === 'privacy') return { view: 'privacy', authMode: 'login' };
+    if (isAuthenticated) {
+      return { view: 'app', authMode: 'login' };
+    }
     if (hash === 'signup' || hash === 'register') return { view: 'auth', authMode: 'signup' };
     if (hash === 'login' || hash === 'auth') return { view: 'auth', authMode: 'login' };
     if (hash === 'dashboard' || hash === 'app') {
-      return { view: isAuthenticated ? 'app' : 'auth', authMode: 'login' };
+      return { view: 'auth', authMode: 'login' };
     }
   } catch {
     // Fallback to landing / dashboard
@@ -125,6 +129,56 @@ export default function App() {
   useEffect(() => {
     saveState(state);
   }, [state]);
+
+  // Restore server-backed persistent session cookie automatically (no need to log in again even if localStorage was cleared)
+  useEffect(() => {
+    if (state.authenticated || state.loggedOut) return;
+    let active = true;
+    fetch('/api/auth/me', { credentials: 'include' })
+      .then(async (res) => {
+        if (!res.ok) return null;
+        return (await res.json()) as {
+          ok?: boolean;
+          authenticated?: boolean;
+          user?: {
+            email?: string;
+            name?: string;
+            avatarUrl?: string;
+            passwordUpdatedAt?: string;
+          } | null;
+        };
+      })
+      .then((json) => {
+        if (!active || !json?.authenticated || !json.user?.email) return;
+        const cleanEmail = json.user.email.trim().toLowerCase();
+        const derived = deriveProfileFromEmail(cleanEmail);
+        setState((prev) => {
+          if (prev.authenticated || prev.loggedOut) return prev;
+          return {
+            ...prev,
+            authenticated: true,
+            loggedOut: false,
+            profile: {
+              ...prev.profile,
+              email: cleanEmail,
+              name: json.user?.name?.trim() || derived.name,
+              username: derived.username,
+              avatarUrl: json.user?.avatarUrl ?? prev.profile.avatarUrl,
+              passwordUpdatedAt: json.user?.passwordUpdatedAt || prev.profile.passwordUpdatedAt,
+            },
+          };
+        });
+        const hash = window.location.hash.replace('#', '').toLowerCase();
+        if (hash !== 'terms' && hash !== 'privacy') {
+          setAppView('app');
+          setActiveTab('dashboard');
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [state.authenticated, state.loggedOut]);
 
   useEffect(() => {
     const mode: ThemeMode = state.profile.theme === 'dark' ? 'dark' : 'light';
@@ -233,16 +287,18 @@ export default function App() {
       const hash = window.location.hash.replace('#', '').toLowerCase();
       if (hash === 'terms') setAppView('terms');
       else if (hash === 'privacy') setAppView('privacy');
-      else if (hash === 'signup' || hash === 'register') {
+      else if (state.authenticated) {
+        setAppView('app');
+      } else if (hash === 'signup' || hash === 'register') {
         setAuthMode('signup');
         setAppView('auth');
       } else if (hash === 'login' || hash === 'auth') {
         setAuthMode('login');
         setAppView('auth');
       } else if (hash === 'dashboard' || hash === 'app') {
-        setAppView(state.authenticated ? 'app' : 'auth');
+        setAppView('auth');
       } else {
-        setAppView(state.authenticated ? 'app' : 'landing');
+        setAppView('landing');
       }
     };
     window.addEventListener('hashchange', onHashChange);
@@ -250,26 +306,28 @@ export default function App() {
   }, [state.authenticated]);
 
   function navigateView(next: AppView, targetTab?: TabKey, nextAuthMode?: 'login' | 'signup') {
-    if (nextAuthMode) {
+    const resolvedNext: AppView =
+      next === 'auth' && state.authenticated ? 'app' : next;
+    if (nextAuthMode && resolvedNext === 'auth') {
       setAuthMode(nextAuthMode);
     }
-    if (targetTab) {
+    if (targetTab || (next === 'auth' && resolvedNext === 'app')) {
       setResetFlow(null);
       if (targetTab === 'topup') setTopupInitialTab('add');
-      setActiveTab(targetTab);
+      setActiveTab(targetTab ?? 'dashboard');
     }
-    setAppView(next);
+    setAppView(resolvedNext);
     try {
       const targetHash =
-        next === 'terms'
+        resolvedNext === 'terms'
           ? '#terms'
-          : next === 'privacy'
+          : resolvedNext === 'privacy'
           ? '#privacy'
-          : next === 'auth'
+          : resolvedNext === 'auth'
           ? (nextAuthMode || authMode) === 'signup'
             ? '#signup'
             : '#login'
-          : next === 'app'
+          : resolvedNext === 'app'
           ? '#dashboard'
           : '';
       if (targetHash) {
@@ -451,6 +509,7 @@ export default function App() {
   }
 
   function handleLogout() {
+    fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
     if (isClerkEnabled) {
       setClerkSignOutPending(true);
     }
@@ -459,7 +518,13 @@ export default function App() {
       authenticated: false,
       loggedOut: true,
     }));
-    navigateView('auth', undefined, 'login');
+    setAppView('auth');
+    setAuthMode('login');
+    try {
+      window.history.pushState(null, '', '#login');
+    } catch {
+      // Ignore history restriction
+    }
   }
 
   function handleRevokeSession(sessionId: string) {
@@ -690,23 +755,39 @@ export default function App() {
   // Initial Landing Page (clean, concise, zero provider names)
   if (!resetFlow && appView === 'landing') {
     return (
-      <LandingPage
-        language={state.profile.language}
-        onOpenAuth={(mode) => navigateView('auth', undefined, mode)}
-        onOpenLegal={(type) => navigateView(type)}
-      />
+      <>
+        {isClerkEnabled && (
+          <ClerkAutoSessionSync
+            disabled={Boolean(state.authenticated) || Boolean(state.loggedOut) || clerkSignOutPending}
+            onSessionRestored={handleAuthSuccess}
+          />
+        )}
+        <LandingPage
+          language={state.profile.language}
+          isAuthenticated={Boolean(state.authenticated)}
+          onEnterDashboard={() => navigateView('app', 'dashboard')}
+          onOpenAuth={(mode) => navigateView('auth', undefined, mode)}
+          onOpenLegal={(type) => navigateView(type)}
+        />
+      </>
     );
   }
 
-  // Login / Sign Up page
-  if (!resetFlow && appView === 'auth') {
+  // Login / Sign Up page (skip immediately if already authenticated)
+  if (!resetFlow && appView === 'auth' && !state.authenticated) {
     return (
       <>
         {isClerkEnabled && (
-          <ClerkSignOutListener
-            pending={clerkSignOutPending}
-            onHandled={() => setClerkSignOutPending(false)}
-          />
+          <>
+            <ClerkSignOutListener
+              pending={clerkSignOutPending}
+              onHandled={() => setClerkSignOutPending(false)}
+            />
+            <ClerkAutoSessionSync
+              disabled={Boolean(state.loggedOut) || clerkSignOutPending}
+              onSessionRestored={handleAuthSuccess}
+            />
+          </>
         )}
         <AuthPage
           initialMode={authMode}

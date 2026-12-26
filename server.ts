@@ -2426,6 +2426,214 @@ function saveLocalUsers(list: StoredUserRecord[]) {
   fs.renameSync(tmp, USERS_FILE);
 }
 
+const SESSION_COOKIE_NAME = 'cerra_session';
+const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
+const SESSION_SECRET_FILE = path.resolve(DATA_DIR, 'session-secret.key');
+let cachedSessionSecret: string | null = null;
+
+function getSessionSecret(): string {
+  if (cachedSessionSecret) return cachedSessionSecret;
+  const envSecret =
+    process.env.SESSION_SECRET?.trim() ||
+    process.env.CERRA_API_SECRET?.trim() ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
+    process.env.CLERK_SECRET_KEY?.trim();
+  if (envSecret) {
+    cachedSessionSecret = envSecret;
+    return cachedSessionSecret;
+  }
+  try {
+    if (fs.existsSync(SESSION_SECRET_FILE)) {
+      const existing = fs.readFileSync(SESSION_SECRET_FILE, 'utf8').trim();
+      if (existing.length >= 32) {
+        cachedSessionSecret = existing;
+        return cachedSessionSecret;
+      }
+    }
+    fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(SESSION_SECRET_FILE, generated, { encoding: 'utf8', mode: 0o600 });
+    cachedSessionSecret = generated;
+    return cachedSessionSecret;
+  } catch {
+    cachedSessionSecret = crypto.randomBytes(32).toString('hex');
+    return cachedSessionSecret;
+  }
+}
+
+interface SessionTokenPayload {
+  email: string;
+  name?: string;
+  avatarUrl?: string;
+  passwordUpdatedAt?: string;
+  exp: number;
+}
+
+function createSignedSessionToken(user: {
+  email: string;
+  name?: string;
+  avatarUrl?: string;
+  passwordUpdatedAt?: string;
+}): string {
+  const payload: SessionTokenPayload = {
+    email: user.email.trim().toLowerCase(),
+    name: user.name?.trim() || undefined,
+    avatarUrl: user.avatarUrl?.trim() || undefined,
+    passwordUpdatedAt: user.passwordUpdatedAt?.trim() || undefined,
+    exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS,
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sigB64 = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(payloadB64)
+    .digest('base64url');
+  return `${payloadB64}.${sigB64}`;
+}
+
+function parseCookiesMap(cookieHeader: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(val);
+    } catch {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function verifySignedSessionToken(token: string | undefined): SessionTokenPayload | null {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) return null;
+
+  const expectedSig = crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(payloadB64)
+    .digest();
+  let providedSig: Buffer;
+  try {
+    providedSig = Buffer.from(sigB64, 'base64url');
+  } catch {
+    return null;
+  }
+  if (expectedSig.length !== providedSig.length || !crypto.timingSafeEqual(expectedSig, providedSig)) {
+    return null;
+  }
+
+  try {
+    const decoded = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as SessionTokenPayload;
+    if (!decoded || !isStrictEmail(decoded.email)) return null;
+    if (typeof decoded.exp !== 'number' || decoded.exp <= Math.floor(Date.now() / 1000)) return null;
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+function shouldUseSecureCookie(req: express.Request): boolean {
+  if (req.secure) return true;
+  const forwardedProto = req.header('x-forwarded-proto')?.toLowerCase();
+  if (forwardedProto === 'https') return true;
+  return process.env.NODE_ENV === 'production' && req.hostname !== 'localhost' && req.hostname !== '127.0.0.1';
+}
+
+function setSessionCookie(
+  req: express.Request,
+  res: express.Response,
+  user: { email: string; name?: string; avatarUrl?: string; passwordUpdatedAt?: string }
+): void {
+  const token = createSignedSessionToken(user);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    `Max-Age=${SESSION_TTL_SECONDS}`,
+    'HttpOnly',
+    'SameSite=Lax',
+  ];
+  if (shouldUseSecureCookie(req)) {
+    parts.push('Secure');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req: express.Request, res: express.Response): void {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'Max-Age=0',
+    'HttpOnly',
+    'SameSite=Lax',
+  ];
+  if (shouldUseSecureCookie(req)) {
+    parts.push('Secure');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+app.get('/api/auth/me', async (req, res) => {
+  const cookies = parseCookiesMap(req.header('cookie'));
+  const session = verifySignedSessionToken(cookies[SESSION_COOKIE_NAME]);
+  if (!session) {
+    res.json({ ok: true, authenticated: false, user: null });
+    return;
+  }
+
+  let resolvedUser = {
+    email: session.email,
+    name: session.name,
+    avatarUrl: session.avatarUrl,
+    passwordUpdatedAt: session.passwordUpdatedAt,
+  };
+
+  if (isSupabaseConfigured()) {
+    try {
+      const dbUser = await findSupabaseUserByEmail(session.email);
+      if (dbUser) {
+        resolvedUser = {
+          email: dbUser.email,
+          name: dbUser.name || resolvedUser.name,
+          avatarUrl: dbUser.avatar_url || resolvedUser.avatarUrl,
+          passwordUpdatedAt: dbUser.updated_at || resolvedUser.passwordUpdatedAt,
+        };
+      }
+    } catch {
+      // Keep verified cookie claims if DB lookup temporarily unavailable
+    }
+  } else {
+    const localUser = loadLocalUsers().find((u) => u.email.toLowerCase() === session.email.toLowerCase());
+    if (localUser) {
+      resolvedUser = {
+        email: localUser.email,
+        name: localUser.name || resolvedUser.name,
+        avatarUrl: resolvedUser.avatarUrl,
+        passwordUpdatedAt: localUser.updatedAt || resolvedUser.passwordUpdatedAt,
+      };
+    }
+  }
+
+  // Refresh sliding 30-day session cookie
+  setSessionCookie(req, res, resolvedUser);
+  res.json({
+    ok: true,
+    authenticated: true,
+    user: resolvedUser,
+  });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  clearSessionCookie(req, res);
+  res.json({ ok: true });
+});
+
 app.get('/api/auth/status', (_req, res) => {
   res.json({
     ok: true,
@@ -2480,6 +2688,11 @@ app.post('/api/auth/register', async (req, res) => {
         res.status(500).json({ error: 'Gagal membuat akun di Supabase.' });
         return;
       }
+      setSessionCookie(req, res, {
+        email: created.email,
+        name: created.name,
+        passwordUpdatedAt: created.updated_at,
+      });
       res.status(201).json({
         ok: true,
         storage: 'supabase',
@@ -2532,6 +2745,11 @@ app.post('/api/auth/register', async (req, res) => {
     return;
   }
 
+  setSessionCookie(req, res, {
+    email: entry.email,
+    name: entry.name,
+    passwordUpdatedAt: entry.updatedAt,
+  });
   res.status(201).json({
     ok: true,
     storage: 'local',
@@ -2575,6 +2793,12 @@ app.post('/api/auth/login', async (req, res) => {
         res.status(401).json({ error: 'Email atau kata sandi tidak sesuai.' });
         return;
       }
+      setSessionCookie(req, res, {
+        email: user.email,
+        name: user.name,
+        avatarUrl: user.avatar_url || undefined,
+        passwordUpdatedAt: user.updated_at,
+      });
       res.json({
         ok: true,
         storage: 'supabase',
@@ -2605,6 +2829,11 @@ app.post('/api/auth/login', async (req, res) => {
       res.status(401).json({ error: 'Email atau kata sandi tidak sesuai.' });
       return;
     }
+    setSessionCookie(req, res, {
+      email: matchedLocal.email,
+      name: matchedLocal.name,
+      passwordUpdatedAt: matchedLocal.updatedAt,
+    });
     res.json({
       ok: true,
       storage: 'local',
@@ -2638,6 +2867,10 @@ app.post('/api/auth/login', async (req, res) => {
     return;
   }
 
+  setSessionCookie(req, res, {
+    email: accountAuthStore.email,
+    passwordUpdatedAt: accountAuthStore.passwordUpdatedAt,
+  });
   res.json({
     ok: true,
     storage: 'local',
@@ -2775,6 +3008,12 @@ app.post('/api/auth/clerk-sync', async (req, res) => {
         clerkUserId: verifiedClerkId,
         avatarUrl: verifiedAvatar,
       });
+      setSessionCookie(req, res, {
+        email: user?.email || verifiedEmail,
+        name: user?.name || verifiedName || verifiedEmail.split('@')[0],
+        avatarUrl: user?.avatar_url || verifiedAvatar || undefined,
+        passwordUpdatedAt: user?.updated_at,
+      });
       res.json({
         ok: true,
         synced: true,
@@ -2796,6 +3035,11 @@ app.post('/api/auth/clerk-sync', async (req, res) => {
     }
   }
 
+  setSessionCookie(req, res, {
+    email: verifiedEmail,
+    name: verifiedName || verifiedEmail.split('@')[0],
+    avatarUrl: verifiedAvatar || undefined,
+  });
   res.json({
     ok: true,
     synced: false,

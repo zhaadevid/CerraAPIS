@@ -19,6 +19,7 @@ import { ParticleMeshBg } from './ParticleMeshBg';
 
 interface LandingPageProps {
   language: Language;
+  isAuthenticated?: boolean;
   onEnterDashboard?: () => void;
   onEnterChat?: () => void;
   onEnterTopup?: () => void;
@@ -190,6 +191,8 @@ const FAQ_EN = [
 
 export function LandingPage({
   language,
+  isAuthenticated = false,
+  onEnterDashboard,
   onOpenAuth,
   onOpenLegal,
 }: LandingPageProps) {
@@ -272,10 +275,12 @@ export function LandingPage({
           <div className="flex shrink-0 items-center gap-2">
             <button
               type="button"
-              onClick={() => onOpenAuth('login')}
+              onClick={() =>
+                isAuthenticated && onEnterDashboard ? onEnterDashboard() : onOpenAuth('login')
+              }
               className="hidden h-9 shrink-0 items-center whitespace-nowrap rounded-full bg-[#064734] px-5 text-xs font-semibold text-[#F7F7FF] transition-all duration-200 hover:bg-[#043627] active:scale-95 sm:inline-flex"
             >
-              {isEn ? 'Sign In' : 'Masuk'}
+              {isAuthenticated ? 'Dashboard' : isEn ? 'Sign In' : 'Masuk'}
             </button>
 
             <button
@@ -319,11 +324,15 @@ export function LandingPage({
                   type="button"
                   onClick={() => {
                     setMobileMenuOpen(false);
-                    onOpenAuth('login');
+                    if (isAuthenticated && onEnterDashboard) {
+                      onEnterDashboard();
+                    } else {
+                      onOpenAuth('login');
+                    }
                   }}
                   className="mt-2 flex h-11 w-full items-center justify-center rounded-full bg-[#064734] text-sm font-semibold text-[#F7F7FF] transition-transform active:scale-98"
                 >
-                  {isEn ? 'Sign In' : 'Masuk'}
+                  {isAuthenticated ? 'Dashboard' : isEn ? 'Sign In' : 'Masuk'}
                 </button>
               </nav>
             </motion.div>
@@ -365,10 +374,22 @@ export function LandingPage({
               >
                 <button
                   type="button"
-                  onClick={() => onOpenAuth('signup')}
+                  onClick={() =>
+                    isAuthenticated && onEnterDashboard
+                      ? onEnterDashboard()
+                      : onOpenAuth('signup')
+                  }
                   className="group inline-flex h-11 items-center gap-2 rounded-full bg-[#064734] px-6 text-sm font-semibold text-[#F7F7FF] transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#043627] hover:shadow-[0_10px_24px_-12px_rgba(6,71,52,0.55)] active:scale-95"
                 >
-                  <span>{isEn ? 'Create Account' : 'Mulai Sekarang'}</span>
+                  <span>
+                    {isAuthenticated
+                      ? isEn
+                        ? 'Open Dashboard'
+                        : 'Buka Dashboard'
+                      : isEn
+                      ? 'Create Account'
+                      : 'Mulai Sekarang'}
+                  </span>
                   <ArrowRight className="h-4 w-4 transition-transform duration-200 group-hover:translate-x-0.5" />
                 </button>
                 <a
@@ -724,10 +745,22 @@ export function LandingPage({
                   </div>
                   <button
                     type="button"
-                    onClick={() => onOpenAuth('signup')}
+                    onClick={() =>
+                      isAuthenticated && onEnterDashboard
+                        ? onEnterDashboard()
+                        : onOpenAuth('signup')
+                    }
                     className="group mt-1 inline-flex h-11 w-full items-center justify-center gap-2 rounded-full bg-[#064734] px-6 text-sm font-semibold text-[#F7F7FF] transition-all duration-200 hover:-translate-y-0.5 hover:bg-[#043627] active:scale-95"
                   >
-                    <span>{isEn ? 'Create Free Account' : 'Daftar Sekarang'}</span>
+                    <span>
+                      {isAuthenticated
+                        ? isEn
+                          ? 'Open Dashboard'
+                          : 'Buka Dashboard'
+                        : isEn
+                        ? 'Create Free Account'
+                        : 'Daftar Sekarang'}
+                    </span>
                     <ArrowRight className="h-4 w-4 transition-transform duration-200 group-hover:translate-x-0.5" />
                   </button>
                 </div>
@@ -841,10 +874,12 @@ export function LandingPage({
             </button>
             <button
               type="button"
-              onClick={() => onOpenAuth('login')}
+              onClick={() =>
+                isAuthenticated && onEnterDashboard ? onEnterDashboard() : onOpenAuth('login')
+              }
               className="font-semibold text-[#064734] hover:underline"
             >
-              {isEn ? 'Sign In' : 'Masuk'}
+              {isAuthenticated ? 'Dashboard' : isEn ? 'Sign In' : 'Masuk'}
             </button>
           </div>
         </div>

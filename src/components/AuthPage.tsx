@@ -401,6 +401,58 @@ function extractClerkError(err: unknown, fallback: string): string {
   return candidate.longMessage || candidate.message || (err instanceof Error ? err.message : fallback);
 }
 
+/** Automatically restores session if user already has an active Clerk login in this browser */
+export function ClerkAutoSessionSync({
+  disabled,
+  onSessionRestored,
+}: {
+  disabled: boolean;
+  onSessionRestored: (payload: AuthSuccessPayload) => void;
+}) {
+  const { isSignedIn, getToken } = useAuth();
+  const { user } = useUser();
+  const restoredRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (disabled || !isSignedIn || !user) return;
+    const primaryEmail = user.primaryEmailAddress?.emailAddress?.trim().toLowerCase();
+    if (!primaryEmail || restoredRef.current === user.id) return;
+    restoredRef.current = user.id;
+
+    const fullName =
+      user.fullName?.trim() ||
+      [user.firstName, user.lastName].filter(Boolean).join(' ').trim() ||
+      undefined;
+
+    void (async () => {
+      try {
+        const token = await getToken();
+        await fetch('/api/auth/clerk-sync', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({
+            email: primaryEmail,
+            name: fullName,
+          }),
+        });
+      } catch {
+        // Non-fatal
+      }
+      onSessionRestored({
+        email: primaryEmail,
+        name: fullName,
+        avatarUrl: user.imageUrl || undefined,
+      });
+    })();
+  }, [disabled, isSignedIn, user, getToken, onSessionRestored]);
+
+  return null;
+}
+
 /** Optional bridge so App logout also signs out of active Clerk sessions without calling Clerk hooks when disabled */
 export function ClerkSignOutListener({
   pending,
@@ -462,6 +514,7 @@ function ClerkAuthFlow({
       const token = await getToken();
       await fetch('/api/auth/clerk-sync', {
         method: 'POST',
+        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -743,6 +796,7 @@ function ServerAuthFlow({
       const endpoint = mode === 'signup' ? '/api/auth/register' : '/api/auth/login';
       const res = await fetch(endpoint, {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(
           mode === 'signup'
