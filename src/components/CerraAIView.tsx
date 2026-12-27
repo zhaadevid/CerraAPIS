@@ -168,25 +168,6 @@ function formatClientModelError(raw: string, language: Language): string {
   return text;
 }
 
-const DEFAULT_MODEL_OPTION: CerraModel = {
-  id: 'openrouter/free',
-  name: 'Free Models Router',
-  provider: 'openrouter',
-  group: 'openrouter',
-  source: 'openrouter',
-  description: 'Router otomatis ke model gratis aktif yang tersedia.',
-  contextLength: 200000,
-  maxOutputTokens: null,
-  inputPrice: '0',
-  outputPrice: '0',
-  tier: 'free',
-  status: 'active',
-  inputModalities: ['text', 'image'],
-  outputModalities: ['text'],
-  capabilities: ['chat', 'vision'],
-  created: 0,
-};
-
 const MarkdownRenderer = memo(function MarkdownRenderer({
   content,
   uiLanguage,
@@ -344,12 +325,10 @@ export function CerraAIView({
   const [toolMode, setToolMode] = useState<AiToolMode>('chat');
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
 
-  // Model selector state (all Cerra API models grouped by family)
-  const [availableModels, setAvailableModels] = useState<CerraModel[]>([
-    DEFAULT_MODEL_OPTION,
-  ]);
+  // Model selector state (only active models imported by admin)
+  const [availableModels, setAvailableModels] = useState<CerraModel[]>([]);
   const [selectedModelId, setSelectedModelId] = useState<string>(
-    focusModel || conversations[0]?.selectedModel || 'openrouter/free'
+    focusModel || conversations[0]?.selectedModel || ''
   );
   const [modelMenuOpen, setModelMenuOpen] = useState<boolean>(false);
   const [modelSearch, setModelSearch] = useState<string>('');
@@ -429,16 +408,15 @@ export function CerraAIView({
                 name: cleanModelName(m.name || m.id) || m.id,
               };
             });
-          if (cleanedItems.length > 0) {
-            setAvailableModels(cleanedItems);
-            setSelectedModelId((curr) => {
-              if (cleanedItems.some((m) => m.id === curr)) return curr;
-              return (
-                cleanedItems.find((m) => m.status !== 'maintenance')?.id ||
-                cleanedItems[0].id
-              );
-            });
-          }
+          setAvailableModels(cleanedItems);
+          setSelectedModelId((curr) => {
+            if (cleanedItems.length === 0) return '';
+            if (curr && cleanedItems.some((m) => m.id === curr)) return curr;
+            return (
+              cleanedItems.find((m) => m.status !== 'maintenance')?.id ||
+              cleanedItems[0].id
+            );
+          });
         })
         .catch(() => {
           // Keep current catalog list on transient error
@@ -669,6 +647,16 @@ export function CerraAIView({
   // Switch model pool dynamically based on active + tool mode
   const activeModelPool = useMemo<CerraModel[]>(() => {
     if (toolMode === 'chat') return availableModels;
+    if (toolMode === 'image') {
+      return availableModels.filter(
+        (m) => m.capabilities?.includes('image_gen') || m.outputModalities?.includes('image')
+      );
+    }
+    if (toolMode === 'speech') {
+      return availableModels.filter(
+        (m) => m.capabilities?.includes('tts') || m.outputModalities?.includes('audio')
+      );
+    }
     return TOOL_MODE_MODELS[toolMode];
   }, [toolMode, availableModels]);
 
@@ -680,39 +668,32 @@ export function CerraAIView({
       const firstChat =
         availableModels.find((m) => m.status !== 'maintenance')?.id ||
         availableModels[0]?.id ||
-        'openrouter/free';
+        '';
       setSelectedModelId(firstChat);
     } else {
-      const list = TOOL_MODE_MODELS[nextMode];
-      if (list.length > 0) {
-        setSelectedModelId(list[0].id);
-      }
+      const list =
+        nextMode === 'image'
+          ? availableModels.filter(
+              (m) => m.capabilities?.includes('image_gen') || m.outputModalities?.includes('image')
+            )
+          : nextMode === 'speech'
+          ? availableModels.filter(
+              (m) => m.capabilities?.includes('tts') || m.outputModalities?.includes('audio')
+            )
+          : TOOL_MODE_MODELS[nextMode];
+      setSelectedModelId(list[0]?.id || '');
       if (nextMode === 'transcribe') {
         fileInputRef.current?.click();
       }
     }
   }
 
-  const selectedModel = useMemo(
+  const selectedModel = useMemo<CerraModel | null>(
     () =>
       activeModelPool.find((m) => m.id === selectedModelId) ??
-      (toolMode !== 'chat'
-        ? TOOL_MODE_MODELS[toolMode][0]
-        : availableModels.find((m) => m.id === selectedModelId) ?? {
-            ...DEFAULT_MODEL_OPTION,
-            id: selectedModelId,
-            name: cleanModelName(selectedModelId.split('/').pop() || selectedModelId),
-            provider: normalizeGroupSlug(
-              selectedModelId.includes('/') ? selectedModelId.split('/')[0] : 'google',
-              selectedModelId
-            ),
-            group: normalizeGroupSlug(
-              selectedModelId.includes('/') ? selectedModelId.split('/')[0] : 'google',
-              selectedModelId
-            ),
-            source: 'openrouter',
-          }),
-    [activeModelPool, availableModels, selectedModelId, toolMode]
+      activeModelPool[0] ??
+      null,
+    [activeModelPool, selectedModelId]
   );
 
   // Group filtered models cleanly by family
@@ -980,6 +961,14 @@ export function CerraAIView({
     const currentAttachments = rawPrompt ? [] : attachments;
     const useDeepResearch = deepResearch;
     const currentModel = selectedModel;
+    if (!currentModel) {
+      setStreamError(
+        language === 'en'
+          ? 'No active models available. Please import or enable a provider in Admin Dashboard.'
+          : 'Belum ada model aktif. Silakan impor atau aktifkan provider di Admin Dashboard.'
+      );
+      return;
+    }
     const displayContent =
       text ||
       (currentAttachments.length > 0
@@ -2401,15 +2390,23 @@ export function CerraAIView({
                       }}
                       className="inline-flex h-9 max-w-[180px] items-center gap-2 rounded-full border border-[#E2E4EC] bg-[#F7F7FF] px-2.5 pr-3 text-xs font-medium text-[#0D1F18] transition-colors hover:border-[#064734]/40 hover:bg-[#E6F0EC]/55 sm:max-w-[260px]"
                     >
-                      <ProviderLogo
-                        provider={selectedModel.group || selectedModel.provider}
-                        modelId={selectedModel.id}
-                        size="sm"
-                      />
-                      <span className="truncate">{cleanModelName(selectedModel.name)}</span>
-                      {selectedModel.status === 'maintenance' && (
-                        <span className="shrink-0 rounded-full bg-amber-100 px-1.5 py-0.5 text-[9px] font-semibold text-amber-800">
-                          Maintenance
+                      {selectedModel ? (
+                        <>
+                          <ProviderLogo
+                            provider={selectedModel.group || selectedModel.provider}
+                            modelId={selectedModel.id}
+                            size="sm"
+                          />
+                          <span className="truncate">{cleanModelName(selectedModel.name)}</span>
+                          {selectedModel.status === 'maintenance' && (
+                            <span className="shrink-0 rounded-full bg-amber-100 px-1.5 py-0.5 text-[9px] font-semibold text-amber-800">
+                              Maintenance
+                            </span>
+                          )}
+                        </>
+                      ) : (
+                        <span className="truncate text-[#52605A]">
+                          {language === 'id' ? 'Belum ada model' : 'No active model'}
                         </span>
                       )}
                       <ChevronDown
@@ -2447,7 +2444,7 @@ export function CerraAIView({
                                 <span className="font-mono tabular-nums">{grp.models.length}</span>
                               </p>
                               {grp.models.map((m) => {
-                                const active = m.id === selectedModel.id;
+                                const active = Boolean(selectedModel && m.id === selectedModel.id);
                                 const isMaint = m.status === 'maintenance';
                                 return (
                                   <button

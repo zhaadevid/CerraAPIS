@@ -1,26 +1,7 @@
 import type { AiToolMode, CerraModel } from './types';
 
 export const TOOL_MODE_MODELS: Record<Exclude<AiToolMode, 'chat'>, CerraModel[]> = {
-  image: [
-    {
-      id: 'sensenova/sensenova-u1.5-lite',
-      name: 'SenseNova U1.5 Lite',
-      provider: 'sensenova',
-      group: 'sensenova',
-      source: 'xkiro',
-      description: 'Model pembuat gambar cepat dan tajam untuk mengubah prompt teks atau referensi gambar menjadi visual berkualitas tinggi.',
-      contextLength: 65536,
-      maxOutputTokens: null,
-      inputPrice: '0',
-      outputPrice: '0',
-      tier: 'free',
-      status: 'active',
-      inputModalities: ['text', 'image'],
-      outputModalities: ['image'],
-      capabilities: ['image_gen'],
-      created: 1766620800,
-    },
-  ],
+  image: [],
   video: [
     {
       id: 'gemini-omni-1.2-flash',
@@ -41,26 +22,7 @@ export const TOOL_MODE_MODELS: Record<Exclude<AiToolMode, 'chat'>, CerraModel[]>
       created: 0,
     },
   ],
-  speech: [
-    {
-      id: 'fish-audio/s3-pro:free',
-      name: 'Fish Audio S3 Pro',
-      provider: 'fish-audio',
-      group: 'fish-audio',
-      source: 'openrouter',
-      description: 'Model Text-to-Speech (TTS) flagship latensi rendah dengan artikulasi natural, akurat untuk angka dan nama, serta mendukung 60+ bahasa termasuk Bahasa Indonesia.',
-      contextLength: 65536,
-      maxOutputTokens: null,
-      inputPrice: '0',
-      outputPrice: '0',
-      tier: 'free',
-      status: 'active',
-      inputModalities: ['text'],
-      outputModalities: ['audio'],
-      capabilities: ['tts', 'audio'],
-      created: 1766620800,
-    },
-  ],
+  speech: [],
   transcribe: [
     {
       id: 'gemini-3.5-transcribe',

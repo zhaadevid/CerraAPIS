@@ -204,6 +204,7 @@ create table if not exists public.custom_providers (
   api_key_encrypted text not null,
   api_key_mask text not null,
   enabled boolean not null default true,
+  status text not null default 'active' check (status in ('active', 'nonactive')),
   model_count integer not null default 0 check (model_count >= 0),
   last_synced_at timestamptz,
   last_error text,
@@ -211,6 +212,13 @@ create table if not exists public.custom_providers (
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+
+alter table public.custom_providers
+  add column if not exists status text not null default 'active';
+
+update public.custom_providers
+  set status = case when enabled then 'active' else 'nonactive' end
+  where status is null or status not in ('active', 'nonactive');
 
 create index if not exists idx_custom_providers_created on public.custom_providers (created_at desc);
 

@@ -6,7 +6,7 @@ export type Language = 'id' | 'en';
 
 export type ChatMode = 'fast' | 'balanced' | 'deep';
 
-export type ModelSource = 'openrouter' | 'xkiro' | 'yuianai' | 'gemini' | 'custom';
+export type ModelSource = 'gemini' | 'custom';
 
 export interface CerraModel {
   id: string;
@@ -23,6 +23,7 @@ export interface CerraModel {
   requestPrice?: string;
   tier?: 'free' | 'paid';
   status?: 'active' | 'maintenance';
+  adminStatus?: 'active' | 'nonactive';
   maintenanceUntil?: string | null;
   inputModalities: string[];
   outputModalities: string[];
@@ -38,7 +39,7 @@ export interface ModelsResponse {
   limit: number;
   totalPages: number;
   providers: { name: string; label?: string; count: number }[];
-  sources?: { openrouter: number; xkiro: number; yuianai?: number };
+  sources?: { custom?: number; gemini?: number };
   usdToIdr?: number;
   source?: string;
   fetchedAt?: number;

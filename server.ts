@@ -924,83 +924,7 @@ function getMediaBetaAiClient(): GoogleGenAI {
   return _mediaBetaAi;
 }
 
-// Types for OpenRouter & xKiro free models
-interface OpenRouterModelRaw {
-  id: string;
-  name?: string;
-  description?: string;
-  context_length?: number;
-  expiration_date?: string | null;
-  status?: string;
-  created?: number;
-  architecture?: {
-    modality?: string;
-    input_modalities?: string[];
-    output_modalities?: string[];
-    tokenizer?: string;
-  };
-  pricing?: {
-    prompt?: string;
-    completion?: string;
-    request?: string;
-    image?: string;
-  };
-  top_provider?: {
-    context_length?: number;
-    max_completion_tokens?: number | null;
-    is_moderated?: boolean;
-  };
-}
-
-interface XKiroModelRaw {
-  id: string;
-  display_name?: string;
-  description?: string;
-  owned_by?: string;
-  modality?: string;
-  access_tier?: string;
-  maintenance_until?: string | null;
-  status?: string;
-  available?: boolean;
-  context_length?: number;
-  max_output_tokens?: number | null;
-  created?: number;
-  pricing?: {
-    input?: number | string;
-    output?: number | string;
-  };
-  capabilities?: {
-    vision?: boolean;
-    tools?: boolean;
-    reasoning?: boolean;
-    web_search?: Record<string, boolean> | boolean;
-  };
-}
-
-interface YuianaiModelEntry {
-  id: string;
-  name?: string;
-  provider?: string;
-  specLabel?: string;
-  ctxNum?: number;
-  outNum?: number;
-  vision?: boolean;
-  unlimitedOnly?: boolean;
-  inputPrice?: number;
-  outputPrice?: number;
-}
-
-interface YuianaiStatsItem {
-  model?: string;
-  requests?: number;
-  updated_at?: number;
-  health?: {
-    status?: string;
-    consec_fail?: number;
-  };
-}
-
-export type ModelSource = 'openrouter' | 'xkiro' | 'yuianai' | 'gemini' | 'custom';
+export type ModelSource = 'gemini' | 'custom';
 
 export interface CerraModel {
   id: string;
@@ -1018,6 +942,7 @@ export interface CerraModel {
   requestPrice?: string;
   tier: 'free' | 'paid';
   status: 'active' | 'maintenance';
+  adminStatus?: 'active' | 'nonactive';
   maintenanceUntil?: string | null;
   inputModalities: string[];
   outputModalities: string[];
@@ -1162,6 +1087,31 @@ function normalizeGroupSlug(raw: string, modelId?: string): string {
     if (txt.includes('subquadratic')) return 'subquadratic';
     if (txt.includes('sensenova')) return 'sensenova';
     if (txt.includes('fish-audio') || txt.includes('fishaudio')) return 'fish-audio';
+    if (txt.includes('black-forest-labs') || /\b(flux|bfl)\b|flux[-./]/.test(txt)) return 'black-forest-labs';
+    if (txt.includes('midjourney')) return 'midjourney';
+    if (txt.includes('ideogram')) return 'ideogram';
+    if (txt.includes('stability') || /\b(stable-diffusion|sdxl|sd3)\b|sd-\d/.test(txt)) return 'stability';
+    if (txt.includes('recraft')) return 'recraft';
+    if (txt.includes('runway') || /\bgen-[34]\b/.test(txt)) return 'runway';
+    if (txt.includes('kling') || txt.includes('kwaivgi') || txt.includes('kuaishou')) return 'kling';
+    if (txt.includes('luma') || txt.includes('lumalabs')) return 'luma';
+    if (txt.includes('bytedance') || txt.includes('seedream') || txt.includes('seedance') || txt.includes('doubao')) return 'bytedance';
+    if (/\b(wanx|wan-ai|wan2)\b|wan[-_.]\d/.test(txt)) return 'wan';
+    if (txt.includes('hailuo')) return 'hailuo';
+    if (txt.includes('suno') || txt.includes('udio')) return 'suno';
+    if (txt.includes('elevenlabs') || txt.includes('eleven-')) return 'elevenlabs';
+    if (txt.includes('xkiro')) return 'xkiro';
+    if (txt === 'groq' || txt.startsWith('groq/')) return 'groq';
+    if (txt.includes('together')) return 'together';
+    if (txt.includes('perplexity') || /\bsonar\b|sonar-/.test(txt)) return 'perplexity';
+    if (txt.includes('allenai') || /\b(olmo|molmo|tulu)\b/.test(txt)) return 'allenai';
+    if (txt.includes('nous') || /\bhermes\b/.test(txt)) return 'nousresearch';
+    if (txt.includes('arcee') || /\btrinity\b/.test(txt)) return 'arcee-ai';
+    if (txt.includes('ai21') || /\bjamba\b/.test(txt)) return 'ai21';
+    if (txt.includes('stepfun') || txt.includes('01-ai') || txt.includes('baichuan') || txt.includes('baidu') || /\b(ernie|yi-)\b/.test(txt)) return '01-ai';
+    if (txt.includes('huggingface') || txt.startsWith('hf/')) return 'huggingface';
+    if (txt.includes('venice') || txt.includes('dolphin') || txt.includes('cognitivecomputations')) return 'venice';
+    if (txt.includes('sarvam') || txt.includes('inception') || /\bmercury\b/.test(txt)) return 'inception';
     if (txt === 'yuianai') return 'yuianai';
     if (txt === 'openrouter') return 'openrouter';
     return null;
@@ -1214,8 +1164,34 @@ const GROUP_LABELS: Record<string, string> = {
   reflection: 'Reflection',
   subquadratic: 'Subquadratic',
   sensenova: 'SenseNova',
+  'fish-audio': 'Fish Audio',
+  'black-forest-labs': 'FLUX (Black Forest)',
+  midjourney: 'Midjourney',
+  ideogram: 'Ideogram',
+  stability: 'Stability AI',
+  recraft: 'Recraft',
+  runway: 'Runway',
+  kling: 'Kling AI',
+  luma: 'Luma AI',
+  bytedance: 'ByteDance Seed',
+  wan: 'Wan AI',
+  hailuo: 'Hailuo AI',
+  suno: 'Suno AI',
+  elevenlabs: 'ElevenLabs',
+  xkiro: 'Xkiro',
+  groq: 'Groq',
+  together: 'Together AI',
+  perplexity: 'Perplexity',
+  allenai: 'AllenAI',
+  nousresearch: 'Nous Research',
+  'arcee-ai': 'Arcee AI',
+  ai21: 'AI21 Labs',
+  '01-ai': '01.AI / StepFun',
+  huggingface: 'HuggingFace',
+  venice: 'Venice / Dolphin',
+  inception: 'Inception / Sarvam',
   yuianai: 'Cerra Special',
-  openrouter: 'Auto Router',
+  openrouter: 'OpenRouter',
   other: 'Lainnya',
 };
 
@@ -1911,26 +1887,29 @@ async function resolveWalletContext(
       const bundle = await getOrCreateSupabaseWalletByEmail(email);
       if (bundle) {
         const mapped = supabaseRowToWalletState(bundle.wallet, bundle.deposits);
-        // Mirror verified Telegram state locally so transient DB hiccups never hide verified status
-        if (mapped.telegramVerified) {
-          const prevLocal = walletsByEmailStore[email] || createDefaultWalletState();
-          if (!prevLocal.telegramVerified || prevLocal.telegramStatus !== 'verified') {
-            walletsByEmailStore[email] = {
-              ...prevLocal,
-              telegramVerified: true,
-              telegramStatus: 'verified',
-              telegramUserId: mapped.telegramUserId || prevLocal.telegramUserId,
-              telegramUsername: mapped.telegramUsername || prevLocal.telegramUsername,
-              telegramVerifiedAt: mapped.telegramVerifiedAt || prevLocal.telegramVerifiedAt,
-              bonusTokensClaimed: true,
-              freeTokensLimit: VERIFIED_FREE_TOKENS_LIMIT,
-            };
-            try {
-              saveWalletsByEmail(walletsByEmailStore);
-            } catch {
-              // Non-fatal
-            }
-          }
+        // Mirror Supabase wallet state locally (including bonusTokensRemaining) so transient DB hiccups never wipe bonus or verified state
+        const prevLocal = walletsByEmailStore[email] || createDefaultWalletState();
+        walletsByEmailStore[email] = {
+          ...prevLocal,
+          balanceIdr: mapped.balanceIdr,
+          totalSpendIdr: mapped.totalSpendIdr,
+          totalRequests: mapped.totalRequests,
+          totalOutputTokens: mapped.totalOutputTokens,
+          freeTokensLimit: mapped.freeTokensLimit,
+          freeTokensRemaining: mapped.freeTokensRemaining,
+          freeTokensResetAt: mapped.freeTokensResetAt,
+          bonusTokensRemaining: mapped.bonusTokensRemaining,
+          bonusTokensClaimed: mapped.bonusTokensClaimed,
+          telegramVerified: mapped.telegramVerified,
+          telegramStatus: mapped.telegramStatus,
+          telegramUserId: mapped.telegramUserId || prevLocal.telegramUserId,
+          telegramUsername: mapped.telegramUsername || prevLocal.telegramUsername,
+          telegramVerifiedAt: mapped.telegramVerifiedAt || prevLocal.telegramVerifiedAt,
+        };
+        try {
+          saveWalletsByEmail(walletsByEmailStore);
+        } catch {
+          // Non-fatal
         }
         return {
           storage: 'supabase',
@@ -2316,9 +2295,16 @@ let accountAuthStore: AccountAuthState | null = loadAccountAuth();
 
 // Live in-memory cache for synced models (20s TTL so new free models, removals & maintenance sync live)
 let cachedModels: CerraModel[] = [];
+interface ReferenceModelMetadata {
+  contextLength: number;
+  maxOutputTokens: number | null;
+  inputPrice: string;
+  outputPrice: string;
+  requestPrice?: string | null;
+}
+const cachedReferenceMetadataMap = new Map<string, ReferenceModelMetadata>();
 let cachedAt = 0;
 let cachedUsdToIdr = 18000;
-let cachedCounts = { openrouter: 0, xkiro: 0, yuianai: 0 };
 const CACHE_TTL_MS = 20 * 1000;
 
 // Tracks runtime maintenance detected directly from upstream 503/maintenance errors (10 min TTL)
@@ -2555,212 +2541,123 @@ function buildModelDescription(opts: {
   return extras.length > 0 ? `${base}, ${extras.join(' dengan ')}.` : `${base}.`;
 }
 
-function isStatusMaintenance(statusVal?: string, available?: boolean): boolean {
-  if (available === false) return true;
-  if (!statusVal) return false;
-  return /maint|down|offline|unavailable|disabled|deprecat|pause/i.test(statusVal);
+
+
+function normalizeModelSlugPart(slug: string): string {
+  return (slug || '')
+    .toLowerCase()
+    .trim()
+    .replace(/(\d)\.(\d)/g, '$1-$2')
+    .replace(/\b(qwen|llama)(\d)/g, '$1-$2');
 }
 
-async function fetchOpenRouterFree(): Promise<CerraModel[]> {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 15000);
-  try {
-    const res = await fetch('https://openrouter.ai/api/v1/models', {
-      headers: {
-        Accept: 'application/json',
-        'User-Agent': 'Cerra-API-Gateway/1.0',
-      },
-      signal: controller.signal,
-    });
-    if (!res.ok) throw new Error(`Catalog upstream HTTP ${res.status}`);
-
-    const payload = (await res.json()) as { data?: OpenRouterModelRaw[] };
-    const rawList = Array.isArray(payload?.data) ? payload.data : [];
-    const nowMs = Date.now();
-
-    return rawList
-      .filter((m) => {
-        if (!m?.id || isBlockedModel(m.id, m.name)) return false;
-        const promptFree = isZeroPrice(m.pricing?.prompt);
-        const completionFree = isZeroPrice(m.pricing?.completion);
-        const hasAnyPaidCharge =
-          hasPositivePrice(m.pricing?.prompt) ||
-          hasPositivePrice(m.pricing?.completion) ||
-          hasPositivePrice(m.pricing?.request) ||
-          hasPositivePrice(m.pricing?.image);
-        return promptFree && completionFree && !hasAnyPaidCharge;
-      })
-      .map((m): CerraModel => {
-        const rawProvider = m.id.includes('/') ? m.id.split('/')[0] : 'openrouter';
-        const group = normalizeGroupSlug(rawProvider, m.id);
-        const displayName = cleanDisplayName(m.name || m.id) || m.id;
-
-        const expMs = m.expiration_date ? Date.parse(m.expiration_date) : NaN;
-        const isExpired = Number.isFinite(expMs) && nowMs >= expMs;
-        const runtimeUntil = getRuntimeMaintenanceUntil(m.id);
-        const inMaintenance = isExpired || isStatusMaintenance(m.status) || Boolean(runtimeUntil);
-
-        const inputMods = m.architecture?.input_modalities ?? ['text'];
-        const outputMods = m.architecture?.output_modalities ?? ['text'];
-        const ctxLen = m.context_length ?? m.top_provider?.context_length ?? 0;
-        const hasVision = inputMods.includes('image');
-        const hasReasoning = /think|reason|r1|intellect/i.test(m.id);
-
-        return {
-          id: m.id,
-          name: displayName,
-          provider: group,
-          group,
-          source: 'openrouter',
-          description: buildModelDescription({
-            id: m.id,
-            name: displayName,
-            group,
-            rawDesc: m.description,
-            contextLength: ctxLen,
-            vision: hasVision,
-            reasoning: hasReasoning,
-            modality: outputMods.includes('audio') ? 'audio' : 'chat',
-            isPaid: false,
-          }),
-          contextLength: ctxLen,
-          maxOutputTokens: m.top_provider?.max_completion_tokens ?? null,
-          inputPrice: '0',
-          outputPrice: '0',
-          tier: 'free',
-          status: inMaintenance ? 'maintenance' : 'active',
-          maintenanceUntil: runtimeUntil ?? (isExpired ? null : null),
-          inputModalities: inputMods,
-          outputModalities: outputMods,
-          capabilities: deriveCapabilities({
-            id: m.id,
-            name: displayName,
-            inputModalities: inputMods,
-            outputModalities: outputMods,
-            vision: hasVision,
-            reasoning: hasReasoning,
-          }),
-          created: m.created ?? 0,
-        };
-      });
-  } finally {
-    clearTimeout(timeout);
-  }
+function normalizeCanonicalProviderAlias(rawProv: string): string {
+  const prov = (rawProv || '').toLowerCase().trim();
+  if (prov === 'zai' || prov === 'zhipu' || prov === 'zhipuai' || prov === 'glm') return 'z-ai';
+  if (prov === 'moonshotai' || prov === 'kimi') return 'moonshot';
+  if (prov === 'gemini' || prov === 'google-deepmind' || prov === 'models') return 'google';
+  if (prov === 'xai') return 'x-ai';
+  if (prov === 'meta' || prov === 'meta-llama') return 'meta-llama';
+  if (prov === 'mistral' || prov === 'mistralai') return 'mistralai';
+  if (prov === 'alibaba' || prov === 'tongyi' || prov === 'qwen') return 'qwen';
+  if (prov === 'bytedance-seed' || prov === 'bytedance') return 'bytedance';
+  if (prov === 'deepseek-ai' || prov === 'deepseek') return 'deepseek';
+  return prov;
 }
 
-async function fetchXKiroFree(): Promise<CerraModel[]> {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 15000);
-  try {
-    const res = await fetch('https://api.xkiro.com/v1/models', {
-      headers: {
-        Accept: 'application/json',
-        'User-Agent': 'Cerra-API-Gateway/1.0',
-      },
-      signal: controller.signal,
-    });
-    if (!res.ok) throw new Error(`Catalog upstream HTTP ${res.status}`);
-
-    const payload = (await res.json()) as { data?: XKiroModelRaw[] };
-    const rawList = Array.isArray(payload?.data) ? payload.data : [];
-    const nowMs = Date.now();
-
-    return rawList
-      .filter((m) => {
-        if (!m?.id || isBlockedModel(m.id, m.display_name)) return false;
-        const paidPrice =
-          hasPositivePrice(m.pricing?.input) || hasPositivePrice(m.pricing?.output);
-        if (paidPrice) return false;
-        const freeTier = m.access_tier === 'free';
-        const zeroPricing = isZeroPrice(m.pricing?.input) && isZeroPrice(m.pricing?.output);
-        return freeTier || m.id.endsWith(':free') || zeroPricing;
-      })
-      .map((m): CerraModel => {
-        const rawOwner = m.owned_by || (m.id.includes('/') ? m.id.split('/')[0] : 'other');
-        const group = normalizeGroupSlug(rawOwner, m.id);
-        const displayName = cleanDisplayName(m.display_name || m.id) || m.id;
-        const inputMods = m.capabilities?.vision ? ['text', 'image'] : ['text'];
-        const outputMods = ['text'];
-        const ctxLen = m.context_length ?? 0;
-
-        const maintUntilMs = m.maintenance_until ? Date.parse(m.maintenance_until) : NaN;
-        const upstreamMaintActive = Number.isFinite(maintUntilMs) && maintUntilMs > nowMs;
-        const runtimeUntil = getRuntimeMaintenanceUntil(m.id);
-        const inMaintenance =
-          upstreamMaintActive || isStatusMaintenance(m.status, m.available) || Boolean(runtimeUntil);
-        const maintenanceUntil = upstreamMaintActive
-          ? new Date(maintUntilMs).toISOString()
-          : runtimeUntil;
-
-        const hasWebSearch =
-          typeof m.capabilities?.web_search === 'boolean'
-            ? m.capabilities.web_search
-            : Boolean(
-                m.capabilities?.web_search &&
-                  Object.values(m.capabilities.web_search).some(Boolean)
-              );
-
-        return {
-          id: m.id,
-          name: displayName,
-          provider: group,
-          group,
-          source: 'xkiro',
-          description: buildModelDescription({
-            id: m.id,
-            name: displayName,
-            group,
-            rawDesc: m.description,
-            contextLength: ctxLen,
-            vision: Boolean(m.capabilities?.vision),
-            reasoning: Boolean(m.capabilities?.reasoning),
-            tools: Boolean(m.capabilities?.tools),
-            webSearch: hasWebSearch,
-            modality: m.modality,
-            isPaid: false,
-          }),
-          contextLength: ctxLen,
-          maxOutputTokens: m.max_output_tokens ?? null,
-          inputPrice: '0',
-          outputPrice: '0',
-          tier: 'free',
-          status: inMaintenance ? 'maintenance' : 'active',
-          maintenanceUntil: maintenanceUntil ?? null,
-          inputModalities: inputMods,
-          outputModalities: outputMods,
-          capabilities: deriveCapabilities({
-            id: m.id,
-            name: displayName,
-            inputModalities: inputMods,
-            outputModalities: outputMods,
-            vision: Boolean(m.capabilities?.vision),
-            reasoning: Boolean(m.capabilities?.reasoning),
-            tools: Boolean(m.capabilities?.tools),
-            webSearch: hasWebSearch,
-          }),
-          created: m.created ?? 0,
-        };
-      });
-  } finally {
-    clearTimeout(timeout);
-  }
+function inferCanonicalProviderFromSlug(slug: string): string | null {
+  const s = (slug || '').toLowerCase();
+  if (/^(gpt[-_.]?\d|gpt-?oss|o[134](?:-|$)|chatgpt|dall-e|whisper|tts-|codex)/.test(s)) return 'openai';
+  if (/^claude-/.test(s)) return 'anthropic';
+  if (/^(gemini|gemma|imagen|veo|lyria|learnlm)-/.test(s)) return 'google';
+  if (/^deepseek/.test(s)) return 'deepseek';
+  if (/^(qwen|qwq)/.test(s)) return 'qwen';
+  if (/^llama-?/.test(s)) return 'meta-llama';
+  if (/^(mistral|mixtral|codestral|pixtral|ministral|devstral|magistral)/.test(s)) return 'mistralai';
+  if (/^grok-?/.test(s)) return 'x-ai';
+  if (/^(glm|chatglm)-?/.test(s)) return 'z-ai';
+  if (/^(kimi|moonshot)-?/.test(s)) return 'moonshot';
+  if (/^minimax/.test(s)) return 'minimax';
+  if (/^(command-r|command-a|aya)/.test(s)) return 'cohere';
+  if (/^nemotron/.test(s)) return 'nvidia';
+  if (/^sensenova/.test(s)) return 'sensenova';
+  return null;
 }
 
-function canonicalModelKey(rawId: string): string {
-  const stripped = (rawId || '')
+function cleanRawModelIdForKey(rawId: string): string {
+  return (rawId || '')
     .toLowerCase()
     .trim()
     .replace(/^~+/, '')
-    .replace(/:(free|extended|nitro|floor|beta)$/i, '');
-  if (!stripped.includes('/')) return stripped;
-  const [rawProv, ...rest] = stripped.split('/');
-  let prov = rawProv.trim();
-  if (prov === 'zai' || prov === 'zhipu' || prov === 'glm') prov = 'z-ai';
-  else if (prov === 'moonshotai' || prov === 'kimi') prov = 'moonshot';
-  else if (prov === 'gemini') prov = 'google';
-  else if (prov === 'xai') prov = 'x-ai';
-  const slug = rest.join('/').trim();
+    .replace(/^accounts\/[^/]+\/models\//i, '')
+    .replace(/^(?:pro|free)\//i, '')
+    .replace(/^models\//i, '')
+    .replace(/:(free|extended|nitro|floor|beta|exacto|thinking|online|latest)$/i, '');
+}
+
+function canonicalModelKey(rawId: string): string {
+  const stripped = cleanRawModelIdForKey(rawId);
+  if (!stripped) return '';
+  if (!stripped.includes('/')) {
+    const slug = normalizeModelSlugPart(stripped);
+    const inferred = inferCanonicalProviderFromSlug(slug);
+    return inferred ? `${inferred}/${slug}` : slug;
+  }
+  const parts = stripped.split('/').filter(Boolean);
+  const rawProv = parts[0] || '';
+  const slug = normalizeModelSlugPart(parts.slice(1).join('/'));
+  const prov = normalizeCanonicalProviderAlias(rawProv);
   return `${prov}/${slug}`;
+}
+
+function extractModelTailSlug(rawId: string): string {
+  const stripped = cleanRawModelIdForKey(rawId);
+  if (!stripped) return '';
+  const lastSeg = stripped.includes('/') ? stripped.split('/').pop() || stripped : stripped;
+  return normalizeModelSlugPart(lastSeg);
+}
+
+function normalizeModelNameKey(rawName: string): string {
+  return cleanDisplayName(rawName || '')
+    .toLowerCase()
+    .replace(/:free\b/g, '')
+    .replace(/\b(free|gratis)\b/g, '')
+    .replace(/^[^:]{2,24}:\s+/, '')
+    .replace(/(\d)\.(\d)/g, '$1-$2')
+    .replace(/\b(qwen|llama)(\d)/g, '$1-$2')
+    .replace(/[^a-z0-9-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function getModelDuplicateKeys(
+  input: { id?: string; upstreamId?: string; name?: string },
+  options?: { includeName?: boolean }
+): string[] {
+  const keys = new Set<string>();
+  const rawCandidates = [input.id, input.upstreamId].filter(
+    (v): v is string => typeof v === 'string' && Boolean(v.trim())
+  );
+
+  for (const raw of rawCandidates) {
+    const clean = stripFreeSuffix(raw).toLowerCase().trim();
+    if (clean) keys.add(`id:${clean}`);
+    const canon = canonicalModelKey(raw);
+    if (canon) keys.add(`canon:${canon}`);
+    const tail = extractModelTailSlug(raw);
+    if (tail && tail.length >= 5 && (tail.includes('-') || /\d/.test(tail))) {
+      keys.add(`tail:${tail}`);
+    }
+  }
+
+  if (options?.includeName && typeof input.name === 'string' && input.name.trim()) {
+    const nameKey = normalizeModelNameKey(input.name);
+    if (nameKey.length >= 5 && (nameKey.includes(' ') || /\d/.test(nameKey))) {
+      keys.add(`name:${nameKey}`);
+    }
+  }
+
+  return Array.from(keys);
 }
 
 function stripFreeSuffix(rawId: string): string {
@@ -2776,296 +2673,35 @@ function resolveCatalogModel(requestedId: string, models: CerraModel[]): CerraMo
   const byStripped = models.find((m) => stripFreeSuffix(m.id).toLowerCase() === cleanTarget);
   if (byStripped) return byStripped;
   const canon = canonicalModelKey(target);
-  return models.find((m) => canonicalModelKey(m.id) === canon);
-}
-
-function formatYuianaiDisplayName(rawName: string, modelId: string): string {
-  const raw = (rawName || modelId || '').trim();
-  if (raw && raw !== modelId && !raw.includes('/')) {
-    return cleanDisplayName(raw) || modelId;
+  const byCanon = models.find((m) => canonicalModelKey(m.id) === canon);
+  if (byCanon) return byCanon;
+  const tail = extractModelTailSlug(target);
+  if (tail && tail.length >= 5 && (tail.includes('-') || /\d/.test(tail))) {
+    return models.find((m) => extractModelTailSlug(m.id) === tail);
   }
-  const slug = raw.includes('/') ? raw.split('/').slice(1).join('/') : raw;
-  const ACRONYMS: Record<string, string> = {
-    gpt: 'GPT',
-    glm: 'GLM',
-    vl: 'VL',
-    ai: 'AI',
-    pro: 'Pro',
-    max: 'Max',
-    flash: 'Flash',
-    plus: 'Plus',
-    mini: 'Mini',
-    nano: 'Nano',
-    opus: 'Opus',
-    sonnet: 'Sonnet',
-    haiku: 'Haiku',
-    deepseek: 'DeepSeek',
-    minimax: 'MiniMax',
-    qwen: 'Qwen',
-    claude: 'Claude',
-    gemini: 'Gemini',
-    gemma: 'Gemma',
-    nemotron: 'Nemotron',
-    kimi: 'Kimi',
-    grok: 'Grok',
-    mimo: 'MiMo',
-    ergo: 'Ergo',
-    uncensored: 'Uncensored',
-    preview: 'Preview',
-    high: 'High',
-    it: 'IT',
-  };
-  const formatted = slug
-    .split(/[-_]+/)
-    .filter(Boolean)
-    .map((part) => {
-      const lower = part.toLowerCase();
-      if (ACRONYMS[lower]) return ACRONYMS[lower];
-      if (/^v\d+(\.\d+)?$/i.test(part)) return part.toUpperCase();
-      if (/^(qwen|glm|gpt|r\d)/i.test(part)) {
-        return part.replace(/^(qwen|glm|gpt)/i, (m) =>
-          m.toLowerCase() === 'qwen' ? 'Qwen' : m.toUpperCase()
-        );
-      }
-      if (/^\d+[ab]$/i.test(part) || /^a\d+b$/i.test(part)) return part.toUpperCase();
-      return part.charAt(0).toUpperCase() + part.slice(1);
-    })
-    .join(' ');
-  return cleanDisplayName(formatted) || cleanDisplayName(raw) || modelId;
-}
-
-function parseYuianaiModelsFromHtml(html: string): YuianaiModelEntry[] {
-  const arrMatch = html.match(/(?:const|let|var)\s+MODELS\s*=\s*(\[[\s\S]*?\]);/);
-  if (!arrMatch) return [];
-  const blockMatches = arrMatch[1].match(/\{[^{}]*\}/g) || [];
-  const entries: YuianaiModelEntry[] = [];
-
-  for (const block of blockMatches) {
-    const getStr = (key: string): string | undefined => {
-      const m = block.match(new RegExp(`\\b${key}\\s*:\\s*['"]([^'"]+)['"]`));
-      return m ? m[1].trim() : undefined;
-    };
-    const getNum = (key: string): number | undefined => {
-      const m = block.match(new RegExp(`\\b${key}\\s*:\\s*(\\d+)`));
-      return m ? Number(m[1]) : undefined;
-    };
-    const getBool = (key: string): boolean | undefined => {
-      const m = block.match(new RegExp(`\\b${key}\\s*:\\s*(true|false)`));
-      return m ? m[1] === 'true' : undefined;
-    };
-
-    const id = getStr('id');
-    if (!id) continue;
-    entries.push({
-      id,
-      name: getStr('name'),
-      provider: getStr('provider'),
-      specLabel: getStr('specLabel'),
-      ctxNum: getNum('ctxNum'),
-      outNum: getNum('outNum'),
-      vision: getBool('vision'),
-      unlimitedOnly: getBool('unlimitedOnly'),
-    });
-  }
-  return entries;
-}
-
-async function fetchYuianaiModels(): Promise<CerraModel[]> {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 15000);
-  try {
-    const apiKey = process.env.YUIANAI_API_KEY?.trim();
-    const [htmlSettled, statsSettled, apiModelsSettled] = await Promise.allSettled([
-      fetch('https://yuianai.me', {
-        headers: {
-          Accept: 'text/html,application/xhtml+xml',
-          'User-Agent': 'Cerra-API-Gateway/1.0',
-        },
-        signal: controller.signal,
-      }).then((r) => (r.ok ? r.text() : '')),
-      fetch('https://yuianai.me/v1/stats', {
-        headers: {
-          Accept: 'application/json',
-          'User-Agent': 'Cerra-API-Gateway/1.0',
-        },
-        signal: controller.signal,
-      }).then((r) => (r.ok ? r.json() : null)),
-      apiKey
-        ? fetch('https://yuianai.me/v1/models', {
-            headers: {
-              Accept: 'application/json',
-              Authorization: `Bearer ${apiKey}`,
-              'User-Agent': 'Cerra-API-Gateway/1.0',
-            },
-            signal: controller.signal,
-          }).then((r) => (r.ok ? r.json() : null))
-        : Promise.resolve(null),
-    ]);
-
-    const byId = new Map<string, YuianaiModelEntry>();
-    const statsById = new Map<string, YuianaiStatsItem>();
-
-    if (htmlSettled.status === 'fulfilled' && htmlSettled.value) {
-      for (const entry of parseYuianaiModelsFromHtml(htmlSettled.value)) {
-        byId.set(entry.id, entry);
-      }
-    }
-
-    if (statsSettled.status === 'fulfilled' && statsSettled.value) {
-      const payload = statsSettled.value as { models?: YuianaiStatsItem[] };
-      const list = Array.isArray(payload?.models) ? payload.models : [];
-      for (const item of list) {
-        const mid = String(item?.model || '').trim();
-        if (!mid) continue;
-        statsById.set(mid, item);
-        if (!byId.has(mid)) {
-          byId.set(mid, { id: mid });
-        }
-      }
-    }
-
-    if (apiModelsSettled.status === 'fulfilled' && apiModelsSettled.value) {
-      const payload = apiModelsSettled.value as {
-        data?: Array<{
-          id?: string;
-          name?: string;
-          owned_by?: string;
-          context_length?: number;
-          max_output_tokens?: number;
-          pricing?: { prompt?: string | number; completion?: string | number };
-        }>;
-      };
-      const list = Array.isArray(payload?.data) ? payload.data : [];
-      for (const item of list) {
-        const mid = String(item?.id || '').trim();
-        if (!mid) continue;
-        const existing = byId.get(mid) || { id: mid };
-        const pIn = Number(item?.pricing?.prompt ?? existing.inputPrice ?? 0);
-        const pOut = Number(item?.pricing?.completion ?? existing.outputPrice ?? 0);
-        byId.set(mid, {
-          ...existing,
-          name: existing.name || item?.name,
-          provider: existing.provider || item?.owned_by,
-          ctxNum: existing.ctxNum || Number(item?.context_length) || undefined,
-          outNum: existing.outNum || Number(item?.max_output_tokens) || undefined,
-          inputPrice: Number.isFinite(pIn) && pIn > 0 ? pIn : existing.inputPrice,
-          outputPrice: Number.isFinite(pOut) && pOut > 0 ? pOut : existing.outputPrice,
-        });
-      }
-    }
-
-    if (byId.size === 0) {
-      throw new Error('Catalog upstream returned empty model list');
-    }
-
-    return Array.from(byId.values())
-      .filter((m) => Boolean(m.id) && !isBlockedModel(m.id, m.name))
-      .map((m): CerraModel => {
-        const modelId = m.id.trim();
-        const rawOwner =
-          m.provider || (modelId.includes('/') ? modelId.split('/')[0] : 'yuianai');
-        const group = normalizeGroupSlug(rawOwner, modelId);
-        const displayName = formatYuianaiDisplayName(m.name || modelId, modelId);
-
-        const specLower = (m.specLabel || '').toLowerCase();
-        const hasVision = Boolean(m.vision) || /vision|\bvl\b/i.test(`${modelId} ${specLower}`);
-        const hasCoding = /coder|codestral|\bcode\b/i.test(modelId);
-        const hasReasoning = /reason|think|r1|pro|super|uncensored|deepseek-v4/i.test(modelId);
-        const hasTools = true;
-
-        const inputMods = hasVision ? ['text', 'image'] : ['text'];
-        const outputMods = ['text'];
-        const ctxLen = Number(m.ctxNum) || 0;
-        const maxOut = Number(m.outNum) > 0 ? Number(m.outNum) : null;
-
-        const stat = statsById.get(modelId);
-        const healthStatus = String(stat?.health?.status || '').toLowerCase();
-        const runtimeUntil = getRuntimeMaintenanceUntil(modelId);
-        const inMaintenance =
-          healthStatus === 'offline' ||
-          healthStatus === 'maintenance' ||
-          healthStatus === 'down' ||
-          Boolean(runtimeUntil);
-
-        const capSet = new Set(
-          deriveCapabilities({
-            id: modelId,
-            name: displayName,
-            inputModalities: inputMods,
-            outputModalities: outputMods,
-            vision: hasVision,
-            reasoning: hasReasoning,
-            tools: hasTools,
-          })
-        );
-        if (hasCoding) capSet.add('code');
-
-        const inNum = Number(m.inputPrice ?? 0);
-        const outNum = Number(m.outputPrice ?? 0);
-        const forcedFree = isAlwaysFreeFamily(modelId, displayName, group);
-
-        return {
-          id: modelId,
-          name: displayName,
-          provider: group,
-          group,
-          source: 'yuianai',
-          description: buildModelDescription({
-            id: modelId,
-            name: displayName,
-            group,
-            rawDesc: m.specLabel,
-            contextLength: ctxLen,
-            vision: hasVision,
-            reasoning: hasReasoning,
-            tools: hasTools,
-            modality: 'chat',
-            isPaid: !forcedFree,
-          }),
-          contextLength: ctxLen,
-          maxOutputTokens: maxOut,
-          inputPrice: forcedFree ? '0' : Number.isFinite(inNum) && inNum > 0 ? String(inNum) : '0',
-          outputPrice: forcedFree ? '0' : Number.isFinite(outNum) && outNum > 0 ? String(outNum) : '0',
-          tier: forcedFree ? 'free' : 'paid',
-          status: inMaintenance ? 'maintenance' : 'active',
-          maintenanceUntil: runtimeUntil ?? null,
-          inputModalities: inputMods,
-          outputModalities: outputMods,
-          capabilities: Array.from(capSet),
-          created: stat?.updated_at ? Number(stat.updated_at) || 0 : 0,
-        };
-      });
-  } finally {
-    clearTimeout(timeout);
-  }
+  return undefined;
 }
 
 function isAlwaysFreeFamily(modelId: string, name?: string, group?: string): boolean {
   return /deepseek|gemma|nemotron/i.test(`${modelId || ''} ${name || ''} ${group || ''}`);
 }
 
-function isDisallowedNonXKiroQwen(m: CerraModel): boolean {
-  const isQwen =
-    m.group === 'qwen' ||
-    m.provider === 'qwen' ||
-    /\bqwen\b|qwen\//i.test(`${m.id} ${m.name}`);
-  return isQwen && m.source !== 'xkiro';
-}
-
 async function fetchAllFreeModels(): Promise<CerraModel[]> {
   await hydrateCustomProvidersFromSupabase();
   const now = Date.now();
-  if (cachedModels.length > 0 && now - cachedAt < CACHE_TTL_MS) {
+  if (cachedAt > 0 && now - cachedAt < CACHE_TTL_MS) {
     // Keep runtime maintenance flags live and enforce strict free/paid tiers only
     return cachedModels
       .filter(
         (m) =>
+          m.source === 'custom' &&
           !isBlockedModel(m.id, m.name) &&
-          !isDisallowedNonXKiroQwen(m) &&
           (m.tier === 'free' || m.tier === 'paid')
       )
       .map((m) => {
-        const forcedFree = isAlwaysFreeFamily(m.id, m.name, m.group);
+        const forcedFree =
+          m.tier !== 'paid' &&
+          isAlwaysFreeFamily(m.id, m.name, m.group);
         const strictTier: 'free' | 'paid' = forcedFree
           ? 'free'
           : m.tier === 'paid'
@@ -3083,121 +2719,32 @@ async function fetchAllFreeModels(): Promise<CerraModel[]> {
       });
   }
 
-  const [orSettled, xkSettled, yaSettled] = await Promise.allSettled([
-    fetchOpenRouterFree(),
-    fetchXKiroFree(),
-    fetchYuianaiModels(),
-  ]);
+  // Models come strictly from enabled (active) Admin-imported custom providers.
+  // If no custom providers are imported or all are disabled (nonactive), catalog stays empty (0 models).
+  const customModels = getEnabledCustomProviderModels();
 
-  // If an upstream call succeeded (fulfilled), use its exact live list so deleted models disappear immediately.
-  // Only fall back to cached items if the upstream request errored/timed out (rejected).
-  const effectiveOr =
-    orSettled.status === 'fulfilled'
-      ? orSettled.value
-      : cachedModels.filter((m) => m.source === 'openrouter');
-  const effectiveXk =
-    xkSettled.status === 'fulfilled'
-      ? xkSettled.value
-      : cachedModels.filter((m) => m.source === 'xkiro');
-  const effectiveYa =
-    yaSettled.status === 'fulfilled'
-      ? yaSettled.value
-      : cachedModels.filter((m) => m.source === 'yuianai');
-
-  // Collect enabled custom provider models managed via Admin Dashboard
-  const customModels: CerraModel[] = [];
-  for (const prov of getEnabledCustomProviderModels()) {
-    customModels.push(prov);
-  }
-
-  const seenIds = new Set<string>();
-  const seenCanonical = new Set<string>();
+  const seenDupKeys = new Set<string>();
   const merged: CerraModel[] = [];
-  let yuianaiImportedCount = 0;
 
-  // Put custom admin-imported models & YuianAI first so their explicit tier & routing stay intact
-  for (const m of [...customModels, ...effectiveYa, ...effectiveOr, ...effectiveXk]) {
-    if (m.source !== 'custom' && isBlockedModel(m.id, m.name)) continue;
-    if (m.source !== 'custom' && isDisallowedNonXKiroQwen(m)) continue;
-    if (m.source !== 'custom' && m.source !== 'yuianai' && m.tier !== 'free') continue;
-    const forcedFree = isAlwaysFreeFamily(m.id, m.name, m.group);
+  for (const m of customModels) {
+    if (isBlockedModel(m.id, m.name)) continue;
+    const forcedFree =
+      m.tier !== 'paid' &&
+      isAlwaysFreeFamily(m.id, m.name, m.group);
     const strictTier: 'free' | 'paid' = forcedFree
       ? 'free'
       : m.tier === 'paid'
       ? 'paid'
       : 'free';
-    const canon = canonicalModelKey(m.id);
-    if (seenIds.has(m.id) || (m.source !== 'custom' && seenCanonical.has(canon))) continue;
-    seenIds.add(m.id);
-    seenCanonical.add(canon);
+    const dupKeys = getModelDuplicateKeys({ id: m.id, upstreamId: m.upstreamId });
+    if (dupKeys.some((k) => seenDupKeys.has(k))) continue;
+    for (const k of dupKeys) seenDupKeys.add(k);
     merged.push({
       ...m,
       tier: strictTier,
       inputPrice: strictTier === 'free' ? '0' : m.inputPrice || '0',
       outputPrice: strictTier === 'free' ? '0' : m.outputPrice || '0',
     });
-    if (m.source === 'yuianai') yuianaiImportedCount += 1;
-  }
-
-  // Always include curated image generation model sensenova/sensenova-u1.5-lite
-  const sensenovaImageModel: CerraModel = {
-    id: 'sensenova/sensenova-u1.5-lite',
-    name: 'SenseNova U1.5 Lite',
-    provider: 'sensenova',
-    group: 'sensenova',
-    source: 'xkiro',
-    description:
-      'Model pembuat gambar cepat dan tajam untuk mengubah prompt teks atau referensi gambar menjadi visual berkualitas tinggi.',
-    contextLength: 65536,
-    maxOutputTokens: null,
-    inputPrice: '0',
-    outputPrice: '0',
-    tier: 'free',
-    status: getRuntimeMaintenanceUntil('sensenova/sensenova-u1.5-lite')
-      ? 'maintenance'
-      : 'active',
-    maintenanceUntil: getRuntimeMaintenanceUntil('sensenova/sensenova-u1.5-lite') ?? null,
-    inputModalities: ['text', 'image'],
-    outputModalities: ['image'],
-    capabilities: ['image_gen'],
-    created: 1766620800,
-  };
-  if (!seenIds.has(sensenovaImageModel.id)) {
-    seenIds.add(sensenovaImageModel.id);
-    seenCanonical.add(canonicalModelKey(sensenovaImageModel.id));
-    merged.push(sensenovaImageModel);
-  }
-
-  // Always include curated OpenRouter TTS model fish-audio/s3-pro:free
-  const fishAudioS3ProModel: CerraModel = {
-    id: 'fish-audio/s3-pro:free',
-    name: 'Fish Audio S3 Pro',
-    provider: 'fish-audio',
-    group: 'fish-audio',
-    source: 'openrouter',
-    description:
-      'Model Text-to-Speech (TTS) flagship latensi rendah dengan artikulasi natural, akurat untuk angka dan nama, serta mendukung 60+ bahasa termasuk Bahasa Indonesia.',
-    contextLength: 65536,
-    maxOutputTokens: null,
-    inputPrice: '0',
-    outputPrice: '0',
-    tier: 'free',
-    status: getRuntimeMaintenanceUntil('fish-audio/s3-pro:free')
-      ? 'maintenance'
-      : 'active',
-    maintenanceUntil: getRuntimeMaintenanceUntil('fish-audio/s3-pro:free') ?? null,
-    inputModalities: ['text'],
-    outputModalities: ['audio'],
-    capabilities: ['tts', 'audio'],
-    created: 1766620800,
-  };
-  if (
-    !seenIds.has(fishAudioS3ProModel.id) &&
-    !seenCanonical.has(canonicalModelKey(fishAudioS3ProModel.id))
-  ) {
-    seenIds.add(fishAudioS3ProModel.id);
-    seenCanonical.add(canonicalModelKey(fishAudioS3ProModel.id));
-    merged.push(fishAudioS3ProModel);
   }
 
   merged.sort((a, b) => {
@@ -3208,11 +2755,6 @@ async function fetchAllFreeModels(): Promise<CerraModel[]> {
   });
 
   cachedModels = merged;
-  cachedCounts = {
-    openrouter: effectiveOr.length,
-    xkiro: effectiveXk.length,
-    yuianai: yuianaiImportedCount,
-  };
   cachedAt = now;
   return merged;
 }
@@ -7488,6 +7030,7 @@ interface StoredCustomProvider {
   apiKeyEncrypted: string;
   apiKeyMask: string;
   enabled: boolean;
+  status: 'active' | 'nonactive';
   modelCount: number;
   lastSyncedAt: string | null;
   lastError: string | null;
@@ -7738,6 +7281,9 @@ async function validateProviderBaseUrl(
 
 function normalizeStoredCustomProvider(item: StoredCustomProvider): StoredCustomProvider {
   const strictTier: 'paid' | 'free' = item.tier === 'paid' ? 'paid' : 'free';
+  const enabledBool =
+    typeof item.enabled === 'boolean' ? item.enabled : item.status !== 'nonactive';
+  const statusVal: 'active' | 'nonactive' = enabledBool ? 'active' : 'nonactive';
   const normalizedModels: CerraModel[] = Array.isArray(item.importedModels)
     ? item.importedModels
         .filter((m) => Boolean(m) && typeof m.id === 'string')
@@ -7747,6 +7293,10 @@ function normalizeStoredCustomProvider(item: StoredCustomProvider): StoredCustom
           const cleanId = strictTier === 'free' ? stripFreeSuffix(rawUpstream) : m.id.trim();
           const cleanName = cleanDisplayName(m.name || cleanId).replace(/:free\b/gi, '').trim() || cleanId;
           const resolvedGroup = normalizeGroupSlug(m.group || m.provider || item.name, rawUpstream);
+          const adminStatus: 'active' | 'nonactive' =
+            m.adminStatus === 'nonactive' || (m.status as string) === 'nonactive'
+              ? 'nonactive'
+              : 'active';
           return {
             ...m,
             id: cleanId,
@@ -7757,6 +7307,7 @@ function normalizeStoredCustomProvider(item: StoredCustomProvider): StoredCustom
             source: 'custom' as const,
             customProviderId: item.id,
             tier: strictTier,
+            adminStatus,
             inputPrice: strictTier === 'free' ? '0' : m.inputPrice || '0',
             outputPrice: strictTier === 'free' ? '0' : m.outputPrice || '0',
           };
@@ -7764,6 +7315,8 @@ function normalizeStoredCustomProvider(item: StoredCustomProvider): StoredCustom
     : [];
   return {
     ...item,
+    enabled: enabledBool,
+    status: statusVal,
     tier: strictTier,
     modelCount: normalizedModels.length,
     importedModels: normalizedModels,
@@ -7773,6 +7326,12 @@ function normalizeStoredCustomProvider(item: StoredCustomProvider): StoredCustom
 function mapSupabaseCustomProviderToStored(row: SupabaseCustomProviderRow): StoredCustomProvider {
   const authScheme: CustomProviderAuthScheme =
     row.auth_scheme === 'x-api-key' || row.auth_scheme === 'api-key' ? row.auth_scheme : 'bearer';
+  const enabledBool =
+    row.status === 'nonactive'
+      ? false
+      : row.status === 'active'
+      ? true
+      : Boolean(row.enabled);
   return normalizeStoredCustomProvider({
     id: row.id,
     name: row.name,
@@ -7781,7 +7340,8 @@ function mapSupabaseCustomProviderToStored(row: SupabaseCustomProviderRow): Stor
     authScheme,
     apiKeyEncrypted: row.api_key_encrypted,
     apiKeyMask: row.api_key_mask,
-    enabled: Boolean(row.enabled),
+    enabled: enabledBool,
+    status: enabledBool ? 'active' : 'nonactive',
     modelCount: Number(row.model_count) || 0,
     lastSyncedAt: row.last_synced_at || null,
     lastError: row.last_error || null,
@@ -7912,8 +7472,9 @@ void hydrateCustomProvidersFromSupabase();
 function getEnabledCustomProviderModels(): CerraModel[] {
   const out: CerraModel[] = [];
   for (const prov of customProvidersStore) {
-    if (!prov.enabled || !Array.isArray(prov.importedModels)) continue;
+    if (!prov.enabled || prov.status === 'nonactive' || !Array.isArray(prov.importedModels)) continue;
     for (const m of prov.importedModels) {
+      if (m.adminStatus === 'nonactive' || (m.status as string) === 'nonactive') continue;
       const rawUpstream = typeof m.upstreamId === 'string' && m.upstreamId.trim() ? m.upstreamId.trim() : m.id.trim();
       const cleanId = prov.tier === 'free' ? stripFreeSuffix(m.id) : m.id;
       const resolvedGroup = normalizeGroupSlug(m.group || m.provider || prov.name, rawUpstream);
@@ -7926,6 +7487,7 @@ function getEnabledCustomProviderModels(): CerraModel[] {
         source: 'custom',
         customProviderId: prov.id,
         tier: prov.tier,
+        adminStatus: 'active',
         inputPrice: prov.tier === 'free' ? '0' : m.inputPrice || '0',
         outputPrice: prov.tier === 'free' ? '0' : m.outputPrice || '0',
         status: getRuntimeMaintenanceUntil(cleanId) || getRuntimeMaintenanceUntil(rawUpstream) ? 'maintenance' : 'active',
@@ -7936,6 +7498,40 @@ function getEnabledCustomProviderModels(): CerraModel[] {
   return out;
 }
 
+function resolveProviderSourceGroup(prov: { name: string; baseUrl: string }): {
+  key: string;
+  label: string;
+} {
+  const combined = `${prov.name || ''} ${prov.baseUrl || ''}`.toLowerCase();
+  if (combined.includes('xkiro')) return { key: 'xkiro', label: 'Xkiro' };
+  if (combined.includes('openrouter')) return { key: 'openrouter', label: 'OpenRouter' };
+  if (combined.includes('yuianai')) return { key: 'yuianai', label: 'YuianAI' };
+  if (combined.includes('together')) return { key: 'together', label: 'Together AI' };
+  if (combined.includes('groq')) return { key: 'groq', label: 'Groq' };
+  if (combined.includes('fireworks')) return { key: 'fireworks', label: 'Fireworks AI' };
+  if (combined.includes('deepinfra')) return { key: 'deepinfra', label: 'DeepInfra' };
+  if (combined.includes('cerebras')) return { key: 'cerebras', label: 'Cerebras' };
+  if (combined.includes('siliconflow')) return { key: 'siliconflow', label: 'SiliconFlow' };
+  if (combined.includes('openai.com')) return { key: 'openai', label: 'OpenAI' };
+  if (combined.includes('anthropic.com')) return { key: 'anthropic', label: 'Anthropic' };
+  if (combined.includes('generativelanguage.googleapis.com')) {
+    return { key: 'google', label: 'Google Gemini' };
+  }
+  const cleanName = (prov.name || '').trim();
+  if (cleanName) {
+    return {
+      key: cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'custom',
+      label: cleanName,
+    };
+  }
+  try {
+    const host = new URL(prov.baseUrl).hostname.replace(/^www\./, '');
+    return { key: host.toLowerCase(), label: host };
+  } catch {
+    return { key: 'custom', label: 'Custom Provider' };
+  }
+}
+
 function toPublicCustomProvider(prov: StoredCustomProvider) {
   const capCounts: Record<string, number> = {};
   for (const m of prov.importedModels || []) {
@@ -7943,13 +7539,18 @@ function toPublicCustomProvider(prov: StoredCustomProvider) {
       capCounts[cap] = (capCounts[cap] || 0) + 1;
     }
   }
+  const status: 'active' | 'nonactive' = prov.enabled ? 'active' : 'nonactive';
+  const sourceGroup = resolveProviderSourceGroup(prov);
   return {
     id: prov.id,
     name: prov.name,
     baseUrl: prov.baseUrl,
+    sourceGroupKey: sourceGroup.key,
+    sourceGroupLabel: sourceGroup.label,
     tier: prov.tier,
     apiKeyMask: prov.apiKeyMask,
     enabled: prov.enabled,
+    status,
     modelCount: prov.modelCount,
     lastSyncedAt: prov.lastSyncedAt,
     lastError: prov.lastError,
@@ -7957,14 +7558,77 @@ function toPublicCustomProvider(prov: StoredCustomProvider) {
     detectedCapabilities: Object.entries(capCounts)
       .sort((a, b) => b[1] - a[1])
       .map(([name, count]) => ({ name, count })),
-    sampleModels: (prov.importedModels || []).slice(0, 12).map((m) => ({
+    sampleModels: (prov.importedModels || []).slice(0, 25).map((m) => ({
       id: m.id,
       name: m.name,
       tier: prov.tier,
+      status: m.adminStatus === 'nonactive' ? ('nonactive' as const) : ('active' as const),
       capabilities: m.capabilities,
       contextLength: m.contextLength,
+      inputPrice: prov.tier === 'free' ? '0' : m.inputPrice || '0',
+      outputPrice: prov.tier === 'free' ? '0' : m.outputPrice || '0',
     })),
   };
+}
+
+function buildAdminModelsList() {
+  const items: Array<{
+    id: string;
+    upstreamId: string;
+    name: string;
+    provider: string;
+    group: string;
+    providerId: string;
+    providerName: string;
+    providerBaseUrl: string;
+    providerStatus: 'active' | 'nonactive';
+    sourceGroupKey: string;
+    sourceGroupLabel: string;
+    tier: 'paid' | 'free';
+    status: 'active' | 'nonactive';
+    effectivelyLive: boolean;
+    contextLength: number;
+    maxOutputTokens: number | null;
+    inputPrice: string;
+    outputPrice: string;
+    capabilities: string[];
+    created: number;
+  }> = [];
+
+  for (const prov of customProvidersStore) {
+    const provStatus: 'active' | 'nonactive' =
+      prov.enabled && prov.status !== 'nonactive' ? 'active' : 'nonactive';
+    const sourceGroup = resolveProviderSourceGroup(prov);
+    for (const m of prov.importedModels || []) {
+      const modelStatus: 'active' | 'nonactive' =
+        m.adminStatus === 'nonactive' || (m.status as string) === 'nonactive'
+          ? 'nonactive'
+          : 'active';
+      items.push({
+        id: m.id,
+        upstreamId: m.upstreamId || m.id,
+        name: m.name,
+        provider: m.provider,
+        group: m.group || m.provider,
+        providerId: prov.id,
+        providerName: prov.name,
+        providerBaseUrl: prov.baseUrl,
+        providerStatus: provStatus,
+        sourceGroupKey: sourceGroup.key,
+        sourceGroupLabel: sourceGroup.label,
+        tier: prov.tier,
+        status: modelStatus,
+        effectivelyLive: provStatus === 'active' && modelStatus === 'active',
+        contextLength: m.contextLength || 32768,
+        maxOutputTokens: m.maxOutputTokens ?? null,
+        inputPrice: prov.tier === 'free' ? '0' : m.inputPrice || '0',
+        outputPrice: prov.tier === 'free' ? '0' : m.outputPrice || '0',
+        capabilities: Array.isArray(m.capabilities) ? m.capabilities : ['chat'],
+        created: Number(m.created) || 0,
+      });
+    }
+  }
+  return items;
 }
 
 function resolveCustomProviderTarget(providerId?: string): {
@@ -7976,7 +7640,7 @@ function resolveCustomProviderTarget(providerId?: string): {
   tier: 'paid' | 'free';
 } | null {
   if (!providerId) return null;
-  const prov = customProvidersStore.find((p) => p.id === providerId && p.enabled);
+  const prov = customProvidersStore.find((p) => p.id === providerId && p.enabled && p.status !== 'nonactive');
   if (!prov) return null;
   try {
     const apiKey = sanitizeProviderApiKey(decryptProviderSecret(prov.apiKeyEncrypted));
@@ -8012,6 +7676,349 @@ function buildCustomChatEndpoint(baseUrl: string): string {
   if (/\/chat\/completions$/i.test(clean)) return clean;
   if (/\/v\d+(beta)?$/i.test(clean)) return `${clean}/chat/completions`;
   return `${clean}/v1/chat/completions`;
+}
+
+function buildCustomImagesEndpoint(baseUrl: string): string {
+  const clean = baseUrl.replace(/\/+$/, '');
+  if (/\/images\/generations$/i.test(clean)) return clean;
+  if (/\/v\d+(beta)?$/i.test(clean)) return `${clean}/images/generations`;
+  return `${clean}/v1/images/generations`;
+}
+
+function buildCustomAudioSpeechEndpoint(baseUrl: string): string {
+  const clean = baseUrl.replace(/\/+$/, '');
+  if (/\/audio\/speech$/i.test(clean)) return clean;
+  if (/\/v\d+(beta)?$/i.test(clean)) return `${clean}/audio/speech`;
+  return `${clean}/v1/audio/speech`;
+}
+
+function parseProviderTokenCount(raw: unknown): number {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
+  }
+  if (typeof raw !== 'string') return 0;
+  const trimmed = raw.trim().toLowerCase().replace(/,/g, '');
+  if (!trimmed) return 0;
+  const suffixed = /^(\d+(?:\.\d+)?)\s*(k|m)\b/.exec(trimmed);
+  if (suffixed) {
+    const base = Number(suffixed[1]);
+    if (!Number.isFinite(base) || base <= 0) return 0;
+    const mult = suffixed[2] === 'm' ? 1_000_000 : 1_000;
+    return Math.floor(base * mult);
+  }
+  const plain = Number(trimmed);
+  return Number.isFinite(plain) && plain > 0 ? Math.floor(plain) : 0;
+}
+
+function parseProviderPriceNumber(raw: unknown): { value: number; isIdr: boolean } | null {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw < 0) return null;
+    return { value: raw, isIdr: false };
+  }
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^(free|gratis)$/i.test(trimmed)) return { value: 0, isIdr: false };
+  const isIdr = /\b(rp|idr)\b/i.test(trimmed);
+  // Strip currency markers and trailing unit hints like "$2.50 / 1M"
+  const beforeSlash = trimmed.split('/')[0] || trimmed;
+  let cleaned = beforeSlash.replace(/[^0-9.,+-]/g, '');
+  if (!cleaned) return null;
+  if (isIdr && /^\d{1,3}(\.\d{3})+$/.test(cleaned)) {
+    cleaned = cleaned.replace(/\./g, '');
+  } else {
+    cleaned = cleaned.replace(/,/g, '');
+  }
+  const num = Number(cleaned);
+  if (!Number.isFinite(num) || num < 0) return null;
+  return { value: num, isIdr };
+}
+
+function formatCanonicalUsdPerToken(usdPerToken: number): string {
+  if (!Number.isFinite(usdPerToken) || usdPerToken <= 0) return '0';
+  const formatted = usdPerToken.toFixed(12).replace(/\.?0+$/, '');
+  return formatted && formatted !== '0' ? formatted : '0';
+}
+
+type ProviderPriceUnit = 'auto' | 'per_token' | 'per_1k' | 'per_1m' | 'idr_per_1k' | 'idr_per_1m';
+
+function convertRawPriceToUsdPerToken(
+  raw: unknown,
+  unit: ProviderPriceUnit,
+  usdToIdr: number
+): { provided: boolean; value: string } {
+  const parsed = parseProviderPriceNumber(raw);
+  if (!parsed) return { provided: false, value: '0' };
+  if (parsed.value === 0) return { provided: true, value: '0' };
+
+  const safeRate = Number.isFinite(usdToIdr) && usdToIdr > 0 ? usdToIdr : 18000;
+  let usdPerToken = 0;
+
+  if (parsed.isIdr || unit === 'idr_per_1m' || unit === 'idr_per_1k') {
+    const idrPerToken =
+      unit === 'idr_per_1k'
+        ? parsed.value / 1_000
+        : unit === 'idr_per_1m' || parsed.value >= 10
+        ? parsed.value / 1_000_000
+        : parsed.value;
+    usdPerToken = idrPerToken / safeRate;
+  } else if (unit === 'per_1m') {
+    usdPerToken = parsed.value / 1_000_000;
+  } else if (unit === 'per_1k') {
+    usdPerToken = parsed.value / 1_000;
+  } else {
+    // 'auto' or 'per_token': values >= 0.005 in generic fields are USD per 1M tokens (no model charges >= $5,000/1M)
+    usdPerToken = parsed.value >= 0.005 ? parsed.value / 1_000_000 : parsed.value;
+  }
+
+  return {
+    provided: true,
+    value: formatCanonicalUsdPerToken(usdPerToken),
+  };
+}
+
+function asObjRecord(val: unknown): Record<string, unknown> {
+  return val && typeof val === 'object' && !Array.isArray(val)
+    ? (val as Record<string, unknown>)
+    : {};
+}
+
+function extractCustomModelMetadata(
+  rawItem: Record<string, unknown>,
+  usdToIdr: number
+): {
+  contextLength: number;
+  hasExplicitContext: boolean;
+  maxOutputTokens: number | null;
+  inputPrice: string;
+  outputPrice: string;
+  requestPrice: string | null;
+  hasExplicitPricing: boolean;
+} {
+  const topProv = asObjRecord(rawItem.top_provider);
+  const modelInfo = asObjRecord(rawItem.model_info);
+  const limits = asObjRecord(rawItem.limits);
+  const spec = asObjRecord(rawItem.spec);
+  const params = asObjRecord(rawItem.parameters);
+
+  const ctxCandidates: unknown[] = [
+    rawItem.context_length,
+    rawItem.context_window,
+    rawItem.max_context_length,
+    rawItem.max_context_tokens,
+    rawItem.max_input_tokens,
+    rawItem.inputTokenLimit,
+    rawItem.input_token_limit,
+    topProv.context_length,
+    topProv.context_window,
+    modelInfo.max_input_tokens,
+    modelInfo.max_tokens,
+    limits.context,
+    limits.context_length,
+    limits.input,
+    spec.context_length,
+    spec.context_window,
+    params.context_length,
+    rawItem.ctxNum,
+    rawItem.context,
+  ];
+  let contextLength = 0;
+  for (const cand of ctxCandidates) {
+    const parsed = parseProviderTokenCount(cand);
+    if (parsed > 0) {
+      contextLength = parsed;
+      break;
+    }
+  }
+
+  const maxOutCandidates: unknown[] = [
+    rawItem.max_output_tokens,
+    rawItem.max_completion_tokens,
+    rawItem.outputTokenLimit,
+    rawItem.output_token_limit,
+    topProv.max_completion_tokens,
+    topProv.max_output_tokens,
+    modelInfo.max_output_tokens,
+    limits.output,
+    spec.max_output_tokens,
+    rawItem.outNum,
+  ];
+  let maxOutputTokens: number | null = null;
+  for (const cand of maxOutCandidates) {
+    const parsed = parseProviderTokenCount(cand);
+    if (parsed > 0) {
+      maxOutputTokens = parsed;
+      break;
+    }
+  }
+
+  const pricing = asObjRecord(rawItem.pricing);
+  const priceObj = asObjRecord(rawItem.price);
+  const costObj = asObjRecord(rawItem.cost);
+  const billingObj = asObjRecord(rawItem.billing);
+  const ratesObj = asObjRecord(rawItem.rates);
+  const topProvPricing = asObjRecord(topProv.pricing);
+  const pricingIdr1k = asObjRecord(rawItem.pricing_idr_per_1k);
+  const pricingIdr1m = asObjRecord(rawItem.pricing_idr_per_1m);
+
+  const pricingContainers = [pricing, priceObj, costObj, billingObj, ratesObj, topProvPricing];
+  const rawCurrency = String(
+    pricing.currency ?? priceObj.currency ?? costObj.currency ?? rawItem.currency ?? ''
+  )
+    .trim()
+    .toUpperCase();
+  const rawUnit = String(
+    pricing.unit ?? priceObj.unit ?? costObj.unit ?? rawItem.pricing_unit ?? ''
+  )
+    .trim()
+    .toLowerCase();
+  const defaultUnit: ProviderPriceUnit =
+    rawCurrency === 'IDR'
+      ? rawUnit.includes('1k')
+        ? 'idr_per_1k'
+        : 'idr_per_1m'
+      : rawUnit.includes('1m') || rawUnit.includes('million')
+      ? 'per_1m'
+      : rawUnit.includes('1k')
+      ? 'per_1k'
+      : rawUnit.includes('token')
+      ? 'per_token'
+      : 'auto';
+
+  const pickFirstPrice = (
+    candidates: Array<{ val: unknown; unit: ProviderPriceUnit }>
+  ): { provided: boolean; value: string } => {
+    let seenZero = false;
+    for (const c of candidates) {
+      if (c.val === undefined || c.val === null || c.val === '') continue;
+      const conv = convertRawPriceToUsdPerToken(c.val, c.unit, usdToIdr);
+      if (conv.provided) {
+        if (Number(conv.value) > 0) return conv;
+        seenZero = true;
+      }
+    }
+    return seenZero ? { provided: true, value: '0' } : { provided: false, value: '0' };
+  };
+
+  const inCandidates: Array<{ val: unknown; unit: ProviderPriceUnit }> = [
+    { val: rawItem.input_idr_per_1m ?? pricing.input_idr_per_1m ?? pricingIdr1m.input, unit: 'idr_per_1m' },
+    { val: rawItem.input_idr_per_1k ?? pricing.input_idr_per_1k ?? pricingIdr1k.input, unit: 'idr_per_1k' },
+    { val: rawItem.input_price_usd_per_m ?? rawItem.price_input_1m, unit: 'per_1m' },
+    ...pricingContainers.flatMap((c): Array<{ val: unknown; unit: ProviderPriceUnit }> => [
+      {
+        val:
+          c.prompt_per_1m ??
+          c.input_per_1m ??
+          c.prompt_per_million ??
+          c.input_per_million ??
+          c.input_1m ??
+          c.per_1m_input ??
+          c.input_usd_per_m,
+        unit: 'per_1m',
+      },
+      {
+        val: c.prompt_per_1k ?? c.input_per_1k ?? c.per_1k_input ?? c.input_1k ?? c.input_price_per_1k,
+        unit: 'per_1k',
+      },
+      {
+        val: c.input_cost_per_token ?? c.cost_per_input_token,
+        unit: 'per_token',
+      },
+      {
+        val: c.prompt ?? c.input ?? c.prompt_tokens ?? c.input_tokens,
+        unit: defaultUnit,
+      },
+    ]),
+    { val: modelInfo.input_cost_per_token, unit: 'per_token' },
+    { val: modelInfo.input_cost_per_1m_tokens, unit: 'per_1m' },
+    {
+      val: rawItem.input_price ?? rawItem.prompt_price ?? rawItem.price_input ?? rawItem.input_cost_per_token,
+      unit: defaultUnit,
+    },
+  ];
+
+  const outCandidates: Array<{ val: unknown; unit: ProviderPriceUnit }> = [
+    { val: rawItem.output_idr_per_1m ?? pricing.output_idr_per_1m ?? pricingIdr1m.output, unit: 'idr_per_1m' },
+    { val: rawItem.output_idr_per_1k ?? pricing.output_idr_per_1k ?? pricingIdr1k.output, unit: 'idr_per_1k' },
+    { val: rawItem.output_price_usd_per_m ?? rawItem.price_output_1m, unit: 'per_1m' },
+    ...pricingContainers.flatMap((c): Array<{ val: unknown; unit: ProviderPriceUnit }> => [
+      {
+        val:
+          c.completion_per_1m ??
+          c.output_per_1m ??
+          c.completion_per_million ??
+          c.output_per_million ??
+          c.output_1m ??
+          c.per_1m_output ??
+          c.output_usd_per_m,
+        unit: 'per_1m',
+      },
+      {
+        val: c.completion_per_1k ?? c.output_per_1k ?? c.per_1k_output ?? c.output_1k ?? c.output_price_per_1k,
+        unit: 'per_1k',
+      },
+      {
+        val: c.output_cost_per_token ?? c.cost_per_output_token,
+        unit: 'per_token',
+      },
+      {
+        val: c.completion ?? c.output ?? c.completion_tokens ?? c.output_tokens,
+        unit: defaultUnit,
+      },
+    ]),
+    { val: modelInfo.output_cost_per_token, unit: 'per_token' },
+    { val: modelInfo.output_cost_per_1m_tokens, unit: 'per_1m' },
+    {
+      val: rawItem.output_price ?? rawItem.completion_price ?? rawItem.price_output ?? rawItem.output_cost_per_token,
+      unit: defaultUnit,
+    },
+  ];
+
+  let pickedIn = pickFirstPrice(inCandidates);
+  let pickedOut = pickFirstPrice(outCandidates);
+
+  // OneAPI / NewAPI ratio fallback (1 quota = $2.00 / 1M tokens)
+  const modelRatio = Number(rawItem.model_ratio ?? pricing.model_ratio ?? 0);
+  const completionRatio = Number(rawItem.completion_ratio ?? pricing.completion_ratio ?? 1);
+  const quotaType = Number(rawItem.quota_type ?? pricing.quota_type ?? 0);
+  if (!pickedIn.provided && !pickedOut.provided && Number.isFinite(modelRatio) && modelRatio > 0 && quotaType !== 1) {
+    const inPer1M = modelRatio * 2;
+    const outMult = Number.isFinite(completionRatio) && completionRatio > 0 ? completionRatio : 1;
+    const outPer1M = inPer1M * outMult;
+    pickedIn = { provided: true, value: formatCanonicalUsdPerToken(inPer1M / 1_000_000) };
+    pickedOut = { provided: true, value: formatCanonicalUsdPerToken(outPer1M / 1_000_000) };
+  }
+
+  let requestPrice: string | null = null;
+  const reqRaw = pricing.request ?? pricing.per_request ?? rawItem.request_price_usd ?? (quotaType === 1 ? rawItem.model_price : undefined);
+  const reqParsed = parseProviderPriceNumber(reqRaw);
+  if (reqParsed && reqParsed.value > 0) {
+    const reqUsd = reqParsed.isIdr
+      ? reqParsed.value / (Number.isFinite(usdToIdr) && usdToIdr > 0 ? usdToIdr : 18000)
+      : reqParsed.value;
+    requestPrice = formatCanonicalUsdPerToken(reqUsd);
+  }
+
+  return {
+    contextLength,
+    hasExplicitContext: contextLength > 0,
+    maxOutputTokens,
+    inputPrice: pickedIn.value,
+    outputPrice: pickedOut.value,
+    requestPrice,
+    hasExplicitPricing: pickedIn.provided || pickedOut.provided || Boolean(requestPrice),
+  };
+}
+
+function lookupReferenceModelMetadata(rawId: string, publicId?: string): ReferenceModelMetadata | null {
+  for (const candidate of [rawId, publicId]) {
+    if (!candidate) continue;
+    for (const k of getModelDuplicateKeys({ id: candidate })) {
+      const hit = cachedReferenceMetadataMap.get(k);
+      if (hit) return hit;
+    }
+  }
+  return null;
 }
 
 function autoDetectCustomModel(
@@ -8140,23 +8147,8 @@ function autoDetectCustomModel(
   if (hasAudio) caps.add('audio');
   if (hasVideo) caps.add('video');
 
-  const topProv =
-    rawItem.top_provider && typeof rawItem.top_provider === 'object'
-      ? (rawItem.top_provider as Record<string, unknown>)
-      : {};
-  const ctxVal = Number(rawItem.context_length ?? topProv.context_length ?? 0);
-  const maxOutVal = Number(
-    rawItem.max_output_tokens ?? rawItem.max_completion_tokens ?? topProv.max_completion_tokens ?? 0
-  );
-
-  const pricing =
-    rawItem.pricing && typeof rawItem.pricing === 'object'
-      ? (rawItem.pricing as Record<string, unknown>)
-      : {};
-  const upstreamIn = pricing.prompt ?? pricing.input ?? '0';
-  const upstreamOut = pricing.completion ?? pricing.output ?? '0';
-
-  const forcedFree = isAlwaysFreeFamily(rawId, name, group);
+  const meta = extractCustomModelMetadata(rawItem, cachedUsdToIdr);
+  const forcedFree = prov.tier !== 'paid' && isAlwaysFreeFamily(rawId, name, group);
   const strictTier: 'paid' | 'free' = forcedFree
     ? 'free'
     : prov.tier === 'paid'
@@ -8164,6 +8156,36 @@ function autoDetectCustomModel(
     : 'free';
   const publicId = strictTier === 'free' ? stripFreeSuffix(rawId) : rawId;
   const publicName = name.replace(/:free\b/gi, '').replace(/\(\s*free\s*\)/gi, '').trim() || publicId;
+
+  const refMeta =
+    !meta.hasExplicitContext || (strictTier === 'paid' && !meta.hasExplicitPricing)
+      ? lookupReferenceModelMetadata(rawId, publicId)
+      : null;
+
+  const resolvedContextLength = meta.hasExplicitContext
+    ? meta.contextLength
+    : refMeta && refMeta.contextLength > 0
+    ? refMeta.contextLength
+    : 128000;
+  const resolvedMaxOut =
+    meta.maxOutputTokens ?? (refMeta?.maxOutputTokens && refMeta.maxOutputTokens > 0 ? refMeta.maxOutputTokens : null);
+  const resolvedInputPrice =
+    strictTier === 'free'
+      ? '0'
+      : meta.hasExplicitPricing
+      ? meta.inputPrice
+      : refMeta?.inputPrice || '0';
+  const resolvedOutputPrice =
+    strictTier === 'free'
+      ? '0'
+      : meta.hasExplicitPricing
+      ? meta.outputPrice
+      : refMeta?.outputPrice || '0';
+  const resolvedRequestPrice =
+    strictTier === 'free'
+      ? null
+      : meta.requestPrice ?? (meta.hasExplicitPricing ? null : refMeta?.requestPrice ?? null);
+
   const desc =
     typeof rawItem.description === 'string' && rawItem.description.trim()
       ? rawItem.description.trim().slice(0, 320)
@@ -8178,12 +8200,14 @@ function autoDetectCustomModel(
     source: 'custom',
     customProviderId: prov.id,
     description: desc,
-    contextLength: Number.isFinite(ctxVal) && ctxVal > 0 ? Math.floor(ctxVal) : 128000,
-    maxOutputTokens: Number.isFinite(maxOutVal) && maxOutVal > 0 ? Math.floor(maxOutVal) : null,
-    inputPrice: strictTier === 'free' ? '0' : String(upstreamIn ?? '0'),
-    outputPrice: strictTier === 'free' ? '0' : String(upstreamOut ?? '0'),
+    contextLength: resolvedContextLength,
+    maxOutputTokens: resolvedMaxOut,
+    inputPrice: resolvedInputPrice,
+    outputPrice: resolvedOutputPrice,
+    requestPrice: resolvedRequestPrice ?? undefined,
     tier: strictTier,
     status: 'active',
+    adminStatus: 'active',
     maintenanceUntil: null,
     inputModalities: Array.from(inputSet),
     outputModalities: Array.from(outputSet),
@@ -8244,166 +8268,278 @@ async function syncCustomProviderModels(
     return { ok: false, error: prov.lastError };
   }
 
-  // Ensure existing catalog is populated so duplicate detection catches all existing models
-  if (cachedModels.length === 0) {
-    await fetchAllFreeModels().catch(() => []);
-  }
-
-  const existingCleanIds = new Set<string>();
-  const existingCanonKeys = new Set<string>();
-
-  for (const m of cachedModels) {
-    if (m.source === 'custom' && m.customProviderId === prov.id) continue;
-    const clean = stripFreeSuffix(m.id).toLowerCase();
-    if (clean) existingCleanIds.add(clean);
-    const canon = canonicalModelKey(m.id);
-    if (canon) existingCanonKeys.add(canon);
-  }
-  for (const other of customProvidersStore) {
-    if (other.id === prov.id || !Array.isArray(other.importedModels)) continue;
-    for (const m of other.importedModels) {
-      const clean = stripFreeSuffix(m.id).toLowerCase();
-      if (clean) existingCleanIds.add(clean);
-      const canon = canonicalModelKey(m.id);
-      if (canon) existingCanonKeys.add(canon);
+    // Ensure existing custom provider catalog is hydrated before duplicate checking
+    if (cachedAt === 0 || Date.now() - cachedAt >= CACHE_TTL_MS) {
+      await fetchAllFreeModels().catch(() => []);
     }
-  }
 
-  const candidateEndpoints = buildCandidateCustomModelsEndpoints(urlCheck.normalizedUrl);
-  const candidateSchemes: CustomProviderAuthScheme[] = Array.from(
-    new Set<CustomProviderAuthScheme>([
-      prov.authScheme || 'bearer',
-      'bearer',
-      'x-api-key',
-      'api-key',
-    ])
-  );
+    const existingMatchKeys = new Set<string>();
+    const registerExistingModelKeys = (m: CerraModel) => {
+      for (const key of getModelDuplicateKeys(
+        { id: m.id, upstreamId: m.upstreamId, name: m.name },
+        { includeName: true }
+      )) {
+        existingMatchKeys.add(key);
+      }
+    };
 
-  try {
-    let successPayload: unknown = null;
-    let winningScheme: CustomProviderAuthScheme = prov.authScheme || 'bearer';
-    let lastStatus = 0;
-    let lastDetail = '';
-    let hadRedirect = false;
+    for (const m of cachedModels) {
+      if (m.source === 'custom' && m.customProviderId === prov.id) continue;
+      registerExistingModelKeys(m);
+    }
+    for (const other of customProvidersStore) {
+      if (other.id === prov.id || !other.enabled || !Array.isArray(other.importedModels)) continue;
+      for (const m of other.importedModels) {
+        registerExistingModelKeys(m);
+      }
+    }
 
-    outerLoop: for (const endpoint of candidateEndpoints) {
-      for (const scheme of candidateSchemes) {
-        const headers: Record<string, string> = {
-          Accept: 'application/json',
-          'User-Agent': 'Cerra-API-Gateway/1.0',
-        };
-        applyCustomProviderAuthHeaders(headers, apiKey, scheme);
+    const candidateEndpoints = buildCandidateCustomModelsEndpoints(urlCheck.normalizedUrl);
+    const candidateSchemes: CustomProviderAuthScheme[] = Array.from(
+      new Set<CustomProviderAuthScheme>([
+        prov.authScheme || 'bearer',
+        'bearer',
+        'x-api-key',
+        'api-key',
+      ])
+    );
 
-        const res = await fetch(endpoint, {
-          method: 'GET',
-          redirect: 'manual',
-          headers,
-          signal: AbortSignal.timeout(15000),
-        });
+    try {
+      let successPayload: unknown = null;
+      let winningEndpoint = candidateEndpoints[0];
+      let winningScheme: CustomProviderAuthScheme = prov.authScheme || 'bearer';
+      let lastStatus = 0;
+      let lastDetail = '';
+      let hadRedirect = false;
 
-        if (res.status >= 300 && res.status < 400) {
-          hadRedirect = true;
-          break outerLoop;
-        }
+      outerLoop: for (const endpoint of candidateEndpoints) {
+        for (const scheme of candidateSchemes) {
+          const headers: Record<string, string> = {
+            Accept: 'application/json',
+            'User-Agent': 'Cerra-API-Gateway/1.0',
+          };
+          applyCustomProviderAuthHeaders(headers, apiKey, scheme);
 
-        if (res.ok) {
-          const parsed = await res.json().catch(() => null);
-          if (parsed !== null) {
-            successPayload = parsed;
-            winningScheme = scheme;
+          const res = await fetch(endpoint, {
+            method: 'GET',
+            redirect: 'manual',
+            headers,
+            signal: AbortSignal.timeout(15000),
+          });
+
+          if (res.status >= 300 && res.status < 400) {
+            hadRedirect = true;
             break outerLoop;
           }
-          lastStatus = 502;
-          lastDetail = 'Respons JSON /models tidak valid.';
+
+          if (res.ok) {
+            const parsed = await res.json().catch(() => null);
+            if (parsed !== null) {
+              successPayload = parsed;
+              winningEndpoint = endpoint;
+              winningScheme = scheme;
+              break outerLoop;
+            }
+            lastStatus = 502;
+            lastDetail = 'Respons JSON /models tidak valid.';
+            continue;
+          }
+
+          lastStatus = res.status;
+          const rawErr = await res.text().catch(() => '');
+          const summary = extractUpstreamErrorSummary(rawErr);
+          if (summary) lastDetail = summary;
+
+          if (res.status === 404 || res.status === 405) {
+            break;
+          }
+          if (res.status !== 401 && res.status !== 403) {
+            break;
+          }
+        }
+      }
+
+      if (hadRedirect) {
+        prov.lastError = 'Endpoint provider mengalihkan URL dan ditolak demi keamanan.';
+        return { ok: false, error: prov.lastError };
+      }
+
+      if (successPayload === null) {
+        if (lastStatus === 401 || lastStatus === 403) {
+          const detailPart = lastDetail ? ` (${lastDetail})` : '';
+          prov.lastError = `Provider menolak kredensial HTTP ${lastStatus}${detailPart}. Pastikan API Key aktif dan Base URL benar lalu klik Edit / Sync.`;
+        } else {
+          prov.lastError = `Provider mengembalikan status HTTP ${lastStatus || 502}${lastDetail ? `: ${lastDetail}` : '.'}`;
+        }
+        return { ok: false, error: prov.lastError };
+      }
+
+      prov.authScheme = winningScheme;
+      const payload = successPayload as
+        | { data?: unknown[]; models?: unknown[] }
+        | unknown[]
+        | null;
+      const rawList = Array.isArray(payload)
+        ? payload
+        : Array.isArray(payload?.data)
+        ? payload.data
+        : Array.isArray(payload?.models)
+        ? payload.models
+        : [];
+
+      // If any items in /models lack context or pricing, probe sibling metadata endpoints on the same validated provider origin
+      const siblingMetaById = new Map<string, Record<string, unknown>>();
+      const needsProviderEnrichment = rawList.some((item) => {
+        if (!item || typeof item !== 'object') return false;
+        const m = extractCustomModelMetadata(item as Record<string, unknown>, cachedUsdToIdr);
+        return !m.hasExplicitContext || (prov.tier === 'paid' && !m.hasExplicitPricing);
+      });
+
+      if (needsProviderEnrichment && rawList.length > 0) {
+        try {
+          const origin = new URL(urlCheck.normalizedUrl).origin;
+          const siblingUrls = [
+            `${origin}/api/models?limit=500`,
+            `${origin}/v1/stats`,
+            `${origin}/model/info`,
+            `${origin}/v1/model/info`,
+            `${origin}/api/pricing`,
+            `${origin}/v1/pricing`,
+          ].filter((u) => u !== winningEndpoint);
+
+          const siblingHeaders: Record<string, string> = {
+            Accept: 'application/json',
+            'User-Agent': 'Cerra-API-Gateway/1.0',
+          };
+          applyCustomProviderAuthHeaders(siblingHeaders, apiKey, winningScheme);
+
+          const settled = await Promise.allSettled(
+            siblingUrls.map(async (u) => {
+              const r = await fetch(u, {
+                method: 'GET',
+                redirect: 'manual',
+                headers: siblingHeaders,
+                signal: AbortSignal.timeout(4000),
+              });
+              if (!r.ok) return null;
+              return (await r.json().catch(() => null)) as unknown;
+            })
+          );
+
+          for (const resItem of settled) {
+            if (resItem.status !== 'fulfilled' || !resItem.value || typeof resItem.value !== 'object') {
+              continue;
+            }
+            const body = resItem.value as Record<string, unknown>;
+            const arr = Array.isArray(body)
+              ? body
+              : Array.isArray(body.items)
+              ? body.items
+              : Array.isArray(body.data)
+              ? body.data
+              : Array.isArray(body.models)
+              ? body.models
+              : [];
+            for (const entry of arr) {
+              if (!entry || typeof entry !== 'object') continue;
+              const rec = entry as Record<string, unknown>;
+              const eid = String(
+                rec.id ?? rec.model ?? rec.model_name ?? rec.name ?? ''
+              ).trim();
+              if (!eid) continue;
+              const canon = canonicalModelKey(eid);
+              for (const k of [eid.toLowerCase(), canon]) {
+                if (k && !siblingMetaById.has(k)) {
+                  siblingMetaById.set(k, rec);
+                }
+              }
+            }
+          }
+        } catch {
+          // Non-fatal sibling enrichment
+        }
+      }
+
+      const prevStatusByKey = new Map<string, 'active' | 'nonactive'>();
+      for (const prevModel of prov.importedModels || []) {
+        const prevState: 'active' | 'nonactive' =
+          prevModel.adminStatus === 'nonactive' ? 'nonactive' : 'active';
+        for (const k of getModelDuplicateKeys(
+          { id: prevModel.id, upstreamId: prevModel.upstreamId, name: prevModel.name },
+          { includeName: false }
+        )) {
+          prevStatusByKey.set(k, prevState);
+        }
+      }
+
+      const detected: CerraModel[] = [];
+      const seenBatchKeys = new Set<string>();
+      let skippedTier = 0;
+      let skippedDuplicates = 0;
+
+      for (const item of rawList) {
+        if (!item || typeof item !== 'object') continue;
+        const baseRec = item as Record<string, unknown>;
+        const rawId = typeof baseRec.id === 'string' ? baseRec.id.trim() : '';
+        if (!rawId) continue;
+
+        const isTaggedFree = hasFreeTag(rawId);
+        // Free provider imports ONLY :free tagged models; Paid provider skips :free tagged models
+        if (prov.tier === 'free' && !isTaggedFree) {
+          skippedTier += 1;
+          continue;
+        }
+        if (prov.tier === 'paid' && isTaggedFree) {
+          skippedTier += 1;
           continue;
         }
 
-        lastStatus = res.status;
-        const rawErr = await res.text().catch(() => '');
-        const summary = extractUpstreamErrorSummary(rawErr);
-        if (summary) lastDetail = summary;
+        const siblingRec =
+          siblingMetaById.get(rawId.toLowerCase()) ||
+          siblingMetaById.get(canonicalModelKey(rawId));
+        const enrichedRec: Record<string, unknown> = siblingRec
+          ? {
+              ...siblingRec,
+              ...baseRec,
+              pricing:
+                baseRec.pricing && typeof baseRec.pricing === 'object'
+                  ? { ...(asObjRecord(siblingRec.pricing)), ...(asObjRecord(baseRec.pricing)) }
+                  : siblingRec.pricing ?? baseRec.pricing,
+              model_info:
+                baseRec.model_info && typeof baseRec.model_info === 'object'
+                  ? { ...(asObjRecord(siblingRec.model_info)), ...(asObjRecord(baseRec.model_info)) }
+                  : siblingRec.model_info ?? baseRec.model_info,
+            }
+          : baseRec;
 
-        // If endpoint itself isn't found (404/405), try next endpoint candidate immediately
-        if (res.status === 404 || res.status === 405) {
-          break;
+        const model = autoDetectCustomModel(enrichedRec, prov);
+        if (!model || isBlockedModel(model.id, model.name)) continue;
+
+        const candidateKeys = getModelDuplicateKeys(
+          { id: model.id, upstreamId: rawId, name: model.name },
+          { includeName: true }
+        );
+        if (
+          candidateKeys.some(
+            (key) => existingMatchKeys.has(key) || seenBatchKeys.has(key)
+          )
+        ) {
+          skippedDuplicates += 1;
+          continue;
         }
-        // On 401/403, try remaining auth header schemes before falling back to next endpoint
-        if (res.status !== 401 && res.status !== 403) {
-          break;
+
+        for (const key of candidateKeys) {
+          seenBatchKeys.add(key);
         }
+        const preservedStatus = getModelDuplicateKeys(
+          { id: model.id, upstreamId: rawId, name: model.name },
+          { includeName: false }
+        )
+          .map((k) => prevStatusByKey.get(k))
+          .find((s): s is 'active' | 'nonactive' => Boolean(s));
+        model.adminStatus = preservedStatus ?? 'active';
+        detected.push(model);
       }
-    }
-
-    if (hadRedirect) {
-      prov.lastError = 'Endpoint provider mengalihkan URL dan ditolak demi keamanan.';
-      return { ok: false, error: prov.lastError };
-    }
-
-    if (successPayload === null) {
-      if (lastStatus === 401 || lastStatus === 403) {
-        const detailPart = lastDetail ? ` (${lastDetail})` : '';
-        prov.lastError = `Provider menolak kredensial HTTP ${lastStatus}${detailPart}. Pastikan API Key aktif dan Base URL benar lalu klik Edit / Sync.`;
-      } else {
-        prov.lastError = `Provider mengembalikan status HTTP ${lastStatus || 502}${lastDetail ? `: ${lastDetail}` : '.'}`;
-      }
-      return { ok: false, error: prov.lastError };
-    }
-
-    prov.authScheme = winningScheme;
-    const payload = successPayload as
-      | { data?: unknown[]; models?: unknown[] }
-      | unknown[]
-      | null;
-    const rawList = Array.isArray(payload)
-      ? payload
-      : Array.isArray(payload?.data)
-      ? payload.data
-      : Array.isArray(payload?.models)
-      ? payload.models
-      : [];
-
-    const detected: CerraModel[] = [];
-    const seenClean = new Set<string>();
-    const seenCanon = new Set<string>();
-    let skippedTier = 0;
-    let skippedDuplicates = 0;
-
-    for (const item of rawList) {
-      if (!item || typeof item !== 'object') continue;
-      const rec = item as Record<string, unknown>;
-      const rawId = typeof rec.id === 'string' ? rec.id.trim() : '';
-      if (!rawId) continue;
-
-      const isTaggedFree = hasFreeTag(rawId);
-      // Free provider imports ONLY :free tagged models; Paid provider skips :free tagged models
-      if (prov.tier === 'free' && !isTaggedFree) {
-        skippedTier += 1;
-        continue;
-      }
-      if (prov.tier === 'paid' && isTaggedFree) {
-        skippedTier += 1;
-        continue;
-      }
-
-      const cleanId = stripFreeSuffix(rawId).toLowerCase();
-      const canon = canonicalModelKey(cleanId);
-      if (
-        existingCleanIds.has(cleanId) ||
-        existingCanonKeys.has(canon) ||
-        seenClean.has(cleanId) ||
-        seenCanon.has(canon)
-      ) {
-        skippedDuplicates += 1;
-        continue;
-      }
-
-      const model = autoDetectCustomModel(rec, prov);
-      if (!model || isBlockedModel(model.id, model.name)) continue;
-
-      seenClean.add(cleanId);
-      seenCanon.add(canon);
-      detected.push(model);
-    }
 
     prov.baseUrl = urlCheck.normalizedUrl;
     prov.importedModels = detected;
@@ -8411,9 +8547,9 @@ async function syncCustomProviderModels(
     prov.lastSyncedAt = new Date().toISOString();
     if (detected.length === 0) {
       if (skippedDuplicates > 0 && prov.tier === 'free') {
-        prov.lastError = `Semua model :free (${skippedDuplicates}) sudah ada di katalog web.`;
+        prov.lastError = `Semua model :free (${skippedDuplicates}) sudah ada di katalog web (tidak diimpor ulang agar tidak dobel).`;
       } else if (skippedDuplicates > 0) {
-        prov.lastError = `Semua model yang cocok (${skippedDuplicates}) sudah ada di katalog web.`;
+        prov.lastError = `Semua model yang cocok (${skippedDuplicates}) sudah ada di katalog web (tidak diimpor ulang agar tidak dobel).`;
       } else if (prov.tier === 'free' && skippedTier > 0) {
         prov.lastError = `Tidak ditemukan model ber-tag :free dari provider ini (${skippedTier} model lain dilewati).`;
       } else {
@@ -8756,6 +8892,7 @@ app.post('/api/admin/providers', async (req, res) => {
     apiKeyEncrypted: encryptProviderSecret(rawApiKey),
     apiKeyMask: maskProviderApiKey(rawApiKey),
     enabled: true,
+    status: 'active',
     modelCount: 0,
     lastSyncedAt: null,
     lastError: null,
@@ -8764,18 +8901,25 @@ app.post('/api/admin/providers', async (req, res) => {
   };
 
   const syncRes = await syncCustomProviderModels(prov);
+  if (isSupabaseConfigured()) {
+    const savedSupabase = await upsertSupabaseCustomProvider(prov).catch(() => false);
+    if (!savedSupabase) {
+      res.status(500).json({
+        ok: false,
+        error: 'Gagal menyimpan provider ke database Supabase. Pastikan tabel custom_providers sudah dibuat via schema.sql.',
+      });
+      return;
+    }
+  }
   customProvidersStore = [prov, ...customProvidersStore];
-  let savedLocal = false;
   try {
     saveCustomProviders(customProvidersStore);
-    savedLocal = true;
-  } catch {
-    // Fallback check via Supabase below
-  }
-  const savedSupabase = await upsertSupabaseCustomProvider(prov).catch(() => false);
-  if (!savedLocal && !savedSupabase) {
-    res.status(500).json({ ok: false, error: 'Gagal menyimpan provider.' });
-    return;
+  } catch (err) {
+    if (!isSupabaseConfigured()) {
+      res.status(500).json({ ok: false, error: 'Gagal menyimpan provider.' });
+      return;
+    }
+    console.warn('[Providers] Local cache write skipped:', err instanceof Error ? err.message : err);
   }
   cachedAt = 0;
   await fetchAllFreeModels().catch(() => []);
@@ -8790,7 +8934,7 @@ app.post('/api/admin/providers', async (req, res) => {
   });
 });
 
-// PATCH /api/admin/providers/:id — Toggle enabled, update tier (Paid/Free), name, baseUrl, or apiKey
+// PATCH /api/admin/providers/:id — Toggle enabled/status ('active'|'nonactive'), update tier (Paid/Free), name, baseUrl, or apiKey
 app.patch('/api/admin/providers/:id', async (req, res) => {
   const session = requireAdminSession(req, res);
   if (!session) return;
@@ -8804,7 +8948,17 @@ app.patch('/api/admin/providers/:id', async (req, res) => {
     return;
   }
 
-  if (typeof req.body?.enabled === 'boolean') target.enabled = req.body.enabled;
+  if (typeof req.body?.enabled === 'boolean') {
+    target.enabled = req.body.enabled;
+    target.status = req.body.enabled ? 'active' : 'nonactive';
+  }
+  if (typeof req.body?.status === 'string') {
+    const reqStatus = req.body.status.trim().toLowerCase();
+    if (reqStatus === 'active' || reqStatus === 'nonactive') {
+      target.status = reqStatus;
+      target.enabled = reqStatus === 'active';
+    }
+  }
   let shouldResync = false;
   if (req.body?.tier !== undefined) {
     const nextTier = typeof req.body.tier === 'string' ? req.body.tier.trim().toLowerCase() : '';
@@ -8859,17 +9013,24 @@ app.patch('/api/admin/providers/:id', async (req, res) => {
     }
   }
 
-  let savedLocal = false;
+  if (isSupabaseConfigured()) {
+    const savedSupabase = await upsertSupabaseCustomProvider(target).catch(() => false);
+    if (!savedSupabase) {
+      res.status(500).json({
+        ok: false,
+        error: 'Gagal memperbarui status provider di database Supabase.',
+      });
+      return;
+    }
+  }
   try {
     saveCustomProviders(customProvidersStore);
-    savedLocal = true;
-  } catch {
-    // Fallback check via Supabase below
-  }
-  const savedSupabase = await upsertSupabaseCustomProvider(target).catch(() => false);
-  if (!savedLocal && !savedSupabase) {
-    res.status(500).json({ ok: false, error: 'Gagal memperbarui provider.' });
-    return;
+  } catch (err) {
+    if (!isSupabaseConfigured()) {
+      res.status(500).json({ ok: false, error: 'Gagal memperbarui provider.' });
+      return;
+    }
+    console.warn('[Providers] Local cache write skipped:', err instanceof Error ? err.message : err);
   }
   cachedAt = 0;
   await fetchAllFreeModels().catch(() => []);
@@ -8898,17 +9059,24 @@ app.post('/api/admin/providers/:id/sync', async (req, res) => {
   }
 
   const syncRes = await syncCustomProviderModels(target);
-  let savedLocal = false;
+  if (isSupabaseConfigured()) {
+    const savedSupabase = await upsertSupabaseCustomProvider(target).catch(() => false);
+    if (!savedSupabase) {
+      res.status(500).json({
+        ok: false,
+        error: 'Gagal menyimpan hasil sinkronisasi provider ke database Supabase.',
+      });
+      return;
+    }
+  }
   try {
     saveCustomProviders(customProvidersStore);
-    savedLocal = true;
-  } catch {
-    // Fallback check via Supabase below
-  }
-  const savedSupabase = await upsertSupabaseCustomProvider(target).catch(() => false);
-  if (!savedLocal && !savedSupabase) {
-    res.status(500).json({ ok: false, error: 'Gagal menyimpan hasil sinkronisasi.' });
-    return;
+  } catch (err) {
+    if (!isSupabaseConfigured()) {
+      res.status(500).json({ ok: false, error: 'Gagal menyimpan hasil sinkronisasi.' });
+      return;
+    }
+    console.warn('[Providers] Local cache write skipped:', err instanceof Error ? err.message : err);
   }
   cachedAt = 0;
   await fetchAllFreeModels().catch(() => []);
@@ -8934,23 +9102,173 @@ app.delete('/api/admin/providers/:id', async (req, res) => {
     res.status(404).json({ ok: false, error: 'Provider tidak ditemukan.' });
     return;
   }
+  if (isSupabaseConfigured()) {
+    const deletedSupabase = await deleteSupabaseCustomProvider(id).catch(() => false);
+    if (!deletedSupabase) {
+      res.status(500).json({
+        ok: false,
+        error: 'Gagal menghapus provider dari database Supabase.',
+      });
+      return;
+    }
+  }
   deletedCustomProviderIds.add(id);
   customProvidersStore = customProvidersStore.filter((p) => p.id !== id);
-  let savedLocal = false;
   try {
     saveCustomProviders(customProvidersStore);
-    savedLocal = true;
-  } catch {
-    // Non-fatal if Supabase delete succeeds
-  }
-  const deletedSupabase = await deleteSupabaseCustomProvider(id).catch(() => false);
-  if (!savedLocal && !deletedSupabase) {
-    res.status(500).json({ ok: false, error: 'Gagal menghapus provider.' });
-    return;
+  } catch (err) {
+    if (!isSupabaseConfigured()) {
+      res.status(500).json({ ok: false, error: 'Gagal menghapus provider.' });
+      return;
+    }
+    console.warn('[Providers] Local cache write skipped:', err instanceof Error ? err.message : err);
   }
   cachedAt = 0;
   await fetchAllFreeModels().catch(() => []);
   res.json({ ok: true });
+});
+
+// GET /api/admin/models — List all imported models across providers grouped by source
+app.get('/api/admin/models', async (req, res) => {
+  const session = requireAdminSession(req, res);
+  if (!session) return;
+  await hydrateCustomProvidersFromSupabase();
+  res.json({
+    ok: true,
+    items: buildAdminModelsList(),
+  });
+});
+
+// PATCH /api/admin/models/status — Toggle an imported model between 'active' and 'nonactive'
+app.patch('/api/admin/models/status', async (req, res) => {
+  const session = requireAdminSession(req, res);
+  if (!session) return;
+  if (!assertSameOriginAdminRequest(req, res)) return;
+  await hydrateCustomProvidersFromSupabase();
+
+  const providerId = typeof req.body?.providerId === 'string' ? req.body.providerId.trim() : '';
+  const modelId = typeof req.body?.modelId === 'string' ? req.body.modelId.trim() : '';
+  const nextStatusRaw = typeof req.body?.status === 'string' ? req.body.status.trim().toLowerCase() : '';
+  if (!providerId || !modelId || (nextStatusRaw !== 'active' && nextStatusRaw !== 'nonactive')) {
+    res.status(400).json({ ok: false, error: 'Parameter providerId, modelId, dan status ("active"|"nonactive") wajib valid.' });
+    return;
+  }
+  const nextStatus: 'active' | 'nonactive' = nextStatusRaw;
+
+  const targetProv = customProvidersStore.find((p) => p.id === providerId);
+  if (!targetProv) {
+    res.status(404).json({ ok: false, error: 'Provider tidak ditemukan.' });
+    return;
+  }
+  const targetModel = (targetProv.importedModels || []).find(
+    (m) => m.id === modelId || m.upstreamId === modelId
+  );
+  if (!targetModel) {
+    res.status(404).json({ ok: false, error: 'Model tidak ditemukan pada provider ini.' });
+    return;
+  }
+
+  targetModel.adminStatus = nextStatus;
+
+  if (isSupabaseConfigured()) {
+    const savedSupabase = await upsertSupabaseCustomProvider(targetProv).catch(() => false);
+    if (!savedSupabase) {
+      res.status(500).json({
+        ok: false,
+        error: 'Gagal menyinkronkan status model ke database Supabase.',
+      });
+      return;
+    }
+  }
+  try {
+    saveCustomProviders(customProvidersStore);
+  } catch (err) {
+    if (!isSupabaseConfigured()) {
+      res.status(500).json({ ok: false, error: 'Gagal menyimpan status model.' });
+      return;
+    }
+    console.warn('[AdminModels] Local cache write skipped:', err instanceof Error ? err.message : err);
+  }
+  cachedAt = 0;
+  await fetchAllFreeModels().catch(() => []);
+  res.json({
+    ok: true,
+    status: nextStatus,
+    provider: toPublicCustomProvider(targetProv),
+    models: buildAdminModelsList(),
+  });
+});
+
+// DELETE /api/admin/models — Permanently delete an imported model from its provider and sync catalog
+async function handleDeleteAdminModel(req: express.Request, res: express.Response) {
+  const session = requireAdminSession(req, res);
+  if (!session) return;
+  if (!assertSameOriginAdminRequest(req, res)) return;
+  await hydrateCustomProvidersFromSupabase();
+
+  const providerId =
+    (typeof req.body?.providerId === 'string' ? req.body.providerId : '') ||
+    (typeof req.query?.providerId === 'string' ? req.query.providerId : '');
+  const modelId =
+    (typeof req.body?.modelId === 'string' ? req.body.modelId : '') ||
+    (typeof req.query?.modelId === 'string' ? req.query.modelId : '');
+
+  const cleanProviderId = providerId.trim();
+  const cleanModelId = modelId.trim();
+  if (!cleanProviderId || !cleanModelId) {
+    res.status(400).json({ ok: false, error: 'Parameter providerId dan modelId wajib diisi.' });
+    return;
+  }
+
+  const targetProv = customProvidersStore.find((p) => p.id === cleanProviderId);
+  if (!targetProv) {
+    res.status(404).json({ ok: false, error: 'Provider tidak ditemukan.' });
+    return;
+  }
+
+  const beforeLen = (targetProv.importedModels || []).length;
+  targetProv.importedModels = (targetProv.importedModels || []).filter(
+    (m) => m.id !== cleanModelId && m.upstreamId !== cleanModelId
+  );
+  if (targetProv.importedModels.length === beforeLen) {
+    res.status(404).json({ ok: false, error: 'Model tidak ditemukan.' });
+    return;
+  }
+  targetProv.modelCount = targetProv.importedModels.length;
+
+  if (isSupabaseConfigured()) {
+    const savedSupabase = await upsertSupabaseCustomProvider(targetProv).catch(() => false);
+    if (!savedSupabase) {
+      res.status(500).json({
+        ok: false,
+        error: 'Gagal menghapus model di database Supabase.',
+      });
+      return;
+    }
+  }
+  try {
+    saveCustomProviders(customProvidersStore);
+  } catch (err) {
+    if (!isSupabaseConfigured()) {
+      res.status(500).json({ ok: false, error: 'Gagal menyimpan perubahan model.' });
+      return;
+    }
+    console.warn('[AdminModels] Local cache write skipped:', err instanceof Error ? err.message : err);
+  }
+  cachedAt = 0;
+  await fetchAllFreeModels().catch(() => []);
+  res.json({
+    ok: true,
+    provider: toPublicCustomProvider(targetProv),
+    models: buildAdminModelsList(),
+  });
+}
+
+app.delete('/api/admin/models', (req, res) => {
+  void handleDeleteAdminModel(req, res);
+});
+app.post('/api/admin/models/delete', (req, res) => {
+  void handleDeleteAdminModel(req, res);
 });
 
 app.get('/api/admin/overview', async (req, res) => {
@@ -9343,6 +9661,7 @@ app.get('/api/admin/overview', async (req, res) => {
     users: enrichedUsers,
     apiKeys: adminApiKeys,
     providers: customProvidersStore.map(toPublicCustomProvider),
+    adminModels: buildAdminModelsList(),
     recentGifts: tokenGiftsStore.slice(0, 30),
     recentDeposits: depositsList.slice(0, 40),
     recentUsage: usageList.slice(0, 30),
@@ -9360,7 +9679,6 @@ app.get('/api/admin/overview', async (req, res) => {
       supabaseKeyRole: supabaseDiag.effectiveKeyRole,
       clerkConfigured: Boolean(process.env.CLERK_SECRET_KEY?.trim()),
       telegramBotConfigured: Boolean(process.env.TELEGRAM_BOT_TOKEN?.trim()),
-      openrouterConfigured: Boolean(process.env.OPENROUTER_API_KEY?.trim()),
       qrisConfigured: Boolean(process.env.BQ_ACCOUNT_ID?.trim() && process.env.BQ_SECRET_TOKEN?.trim()),
       modelsCachedCount: cachedModels.length,
     },
@@ -10048,22 +10366,44 @@ async function requireAuthenticatedMediaSession(
 }
 
 // POST /api/media/generate-image
-const ALLOWED_IMAGE_MODELS = new Set([
-  'sensenova/sensenova-u1.5-lite',
-]);
+function findActiveCustomMediaModel(
+  requestedId: string,
+  kind: 'image' | 'tts',
+  models: CerraModel[]
+): CerraModel | undefined {
+  const isKindMatch = (m: CerraModel) =>
+    kind === 'image'
+      ? m.capabilities.includes('image_gen') || m.outputModalities.includes('image')
+      : m.capabilities.includes('tts') || m.outputModalities.includes('audio');
+
+  if (requestedId) {
+    const resolved = resolveCatalogModel(requestedId, models);
+    if (resolved && resolved.source === 'custom' && isKindMatch(resolved)) {
+      return resolved;
+    }
+    return undefined;
+  }
+  return models.find(
+    (m) => m.source === 'custom' && m.status === 'active' && isKindMatch(m)
+  );
+}
 
 async function runImageGeneration(opts: {
   prompt: string;
   model: string;
+  upstreamModel: string;
+  customProviderId?: string;
   aspectRatio: string;
   image?: { data?: string; mimeType?: string };
   ownerEmail?: string | null;
   signForGateway?: boolean;
 }): Promise<{ url: string; mimeType: string; caption: string; b64?: string }> {
-  const { prompt, aspectRatio, ownerEmail, signForGateway } = opts;
-  const xkiroKey = process.env.XKIRO_API_KEY?.trim();
-  if (!xkiroKey) {
-    throw new Error('Layanan gambar belum aktif pada gateway saat ini.');
+  const { prompt, aspectRatio, ownerEmail, signForGateway, customProviderId, upstreamModel } = opts;
+  const customTarget = resolveCustomProviderTarget(customProviderId);
+  if (!customTarget) {
+    const err = new Error('Layanan gambar belum aktif. Impor model pembuat gambar dari Admin Dashboard.') as Error & { status?: number };
+    err.status = 503;
+    throw err;
   }
 
   const sizeMap: Record<string, string> = {
@@ -10075,15 +10415,18 @@ async function runImageGeneration(opts: {
     '3:2': '1216x832',
     '2:3': '832x1216',
   };
-  const upstreamRes = await fetch('https://api.xkiro.com/v1/images/generations', {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'User-Agent': 'Cerra-API-Gateway/1.0',
+  };
+  applyCustomProviderAuthHeaders(headers, customTarget.apiKey, customTarget.authScheme);
+
+  const upstreamRes = await fetch(buildCustomImagesEndpoint(customTarget.baseUrl), {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${xkiroKey}`,
-      'User-Agent': 'Cerra-API-Gateway/1.0',
-    },
+    redirect: 'manual',
+    headers,
     body: JSON.stringify({
-      model: 'sensenova/sensenova-u1.5-lite',
+      model: upstreamModel,
       prompt,
       size: sizeMap[aspectRatio] || '1024x1024',
       response_format: 'b64_json',
@@ -10092,7 +10435,9 @@ async function runImageGeneration(opts: {
   });
   if (!upstreamRes.ok) {
     const errText = await upstreamRes.text().catch(() => '');
-    throw new Error(errText || `Image generation error HTTP ${upstreamRes.status}`);
+    const err = new Error(errText || `Image generation error HTTP ${upstreamRes.status}`) as Error & { status?: number };
+    err.status = upstreamRes.status;
+    throw err;
   }
   const upJson = (await upstreamRes.json()) as {
     data?: Array<{ b64_json?: string; url?: string }>;
@@ -10120,17 +10465,16 @@ app.post('/api/media/generate-image', async (req, res) => {
   const walletCtx = await requireAuthenticatedMediaSession(req, res, lang);
   if (!walletCtx) return;
 
-  const hasModelInput = typeof req.body?.model === 'string' && req.body.model.trim().length > 0;
-  const requestedModel = hasModelInput
-    ? stripFreeSuffix(req.body.model.trim())
-    : 'sensenova/sensenova-u1.5-lite';
-  if (!ALLOWED_IMAGE_MODELS.has(requestedModel)) {
-    res.status(400).json({
+  const activeModels = await fetchAllFreeModels().catch(() => []);
+  const requestedModel = typeof req.body?.model === 'string' ? req.body.model.trim() : '';
+  const matched = findActiveCustomMediaModel(requestedModel, 'image', activeModels);
+  if (!matched) {
+    res.status(503).json({
       ok: false,
       error:
         lang === 'en'
-          ? 'The selected image model is invalid or unavailable.'
-          : 'Model gambar yang dipilih tidak valid atau tidak tersedia.',
+          ? 'No active image generation model imported yet. Add one in Admin Dashboard.'
+          : 'Belum ada model pembuat gambar aktif. Silakan impor model dari Admin Dashboard.',
     });
     return;
   }
@@ -10149,7 +10493,9 @@ app.post('/api/media/generate-image', async (req, res) => {
   try {
     const result = await runImageGeneration({
       prompt,
-      model: requestedModel,
+      model: matched.id,
+      upstreamModel: matched.upstreamId || matched.id,
+      customProviderId: matched.customProviderId,
       aspectRatio,
       image: req.body?.image as { data?: string; mimeType?: string } | undefined,
       ownerEmail: walletCtx.email,
@@ -10158,13 +10504,13 @@ app.post('/api/media/generate-image', async (req, res) => {
 
     const approxIn = Math.max(8, Math.round(prompt.length / 4));
     await deductTokensForContext(walletCtx, approxIn, 128, {
-      modelId: requestedModel,
-      provider: 'sensenova',
+      modelId: matched.id,
+      provider: matched.provider,
     }).catch(() => {});
 
     res.json({
       ok: true,
-      model: requestedModel,
+      model: matched.id,
       media: {
         kind: 'image',
         url: result.url,
@@ -10207,21 +10553,22 @@ app.post('/api/v1/images/generations', async (req, res) => {
     return;
   }
 
-  const hasModelInput = typeof req.body?.model === 'string' && req.body.model.trim().length > 0;
-  const requestedModel = hasModelInput
-    ? stripFreeSuffix(req.body.model.trim())
-    : 'sensenova/sensenova-u1.5-lite';
-  if (!ALLOWED_IMAGE_MODELS.has(requestedModel)) {
+  const activeModels = await fetchAllFreeModels().catch(() => []);
+  const requestedModel = typeof req.body?.model === 'string' ? req.body.model.trim() : '';
+  const matched = findActiveCustomMediaModel(requestedModel, 'image', activeModels);
+  if (!matched) {
     res.status(400).json({
       error: {
-        message: `Model gambar '${requestedModel}' tidak didukung.`,
+        message: requestedModel
+          ? `Model gambar '${stripFreeSuffix(requestedModel)}' tidak tersedia atau belum aktif.`
+          : 'Belum ada model gambar aktif yang diimpor dari Admin Dashboard.',
         type: 'invalid_request_error',
         code: 400,
       },
     });
     return;
   }
-  const model = requestedModel;
+  const model = matched.id;
 
   const sizeRaw = typeof req.body?.size === 'string' ? req.body.size.trim() : '1024x1024';
   const ratioFromSize: Record<string, string> = {
@@ -10240,6 +10587,8 @@ app.post('/api/v1/images/generations', async (req, res) => {
     const result = await runImageGeneration({
       prompt,
       model,
+      upstreamModel: matched.upstreamId || matched.id,
+      customProviderId: matched.customProviderId,
       aspectRatio,
       ownerEmail: auth.ownerEmail,
       signForGateway: true,
@@ -10379,32 +10728,27 @@ app.post('/api/media/generate-video', async (req, res) => {
   }
 });
 
-// POST /api/media/generate-speech (TTS)
-const OPENROUTER_TTS_MODELS = new Set(['fish-audio/s3-pro:free', 'fish-audio/s3-pro']);
-const ALLOWED_TTS_MODELS = new Set([
-  'fish-audio/s3-pro:free',
-  'fish-audio/s3-pro',
-]);
-
-async function runOpenRouterSpeech(opts: {
+// POST /api/media/generate-speech (TTS via active custom provider)
+async function runCustomSpeech(opts: {
   model: string;
+  upstreamModel: string;
+  customProviderId?: string;
   input: string;
   voice?: string;
   responseFormat?: 'mp3' | 'pcm';
   speed?: number;
   instructions?: string;
 }): Promise<{ buffer: Buffer; mimeType: string; format: 'mp3' | 'pcm' }> {
-  const apiKey = process.env.OPENROUTER_API_KEY?.trim();
-  if (!apiKey) {
-    const err = new Error('Layanan Text-to-Speech belum aktif pada gateway.') as Error & {
+  const customTarget = resolveCustomProviderTarget(opts.customProviderId);
+  if (!customTarget) {
+    const err = new Error('Layanan Text-to-Speech belum aktif. Impor model suara dari Admin Dashboard.') as Error & {
       status?: number;
     };
     err.status = 503;
     throw err;
   }
 
-  const upstreamModel =
-    opts.model === 'fish-audio/s3-pro' ? 'fish-audio/s3-pro:free' : opts.model;
+  const upstreamModel = opts.upstreamModel || opts.model;
   const format: 'mp3' | 'pcm' = opts.responseFormat === 'pcm' ? 'pcm' : 'mp3';
 
   const bodyPayload: Record<string, unknown> = {
@@ -10422,14 +10766,16 @@ async function runOpenRouterSpeech(opts: {
     bodyPayload.instructions = opts.instructions.trim().slice(0, 500);
   }
 
-  const upRes = await fetch('https://openrouter.ai/api/v1/audio/speech', {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'User-Agent': 'Cerra-API-Gateway/1.0',
+  };
+  applyCustomProviderAuthHeaders(headers, customTarget.apiKey, customTarget.authScheme);
+
+  const upRes = await fetch(buildCustomAudioSpeechEndpoint(customTarget.baseUrl), {
     method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-      'HTTP-Referer': process.env.APP_URL || 'https://cerrapi.web.id',
-      'X-Title': 'Cerra API',
-    },
+    redirect: 'manual',
+    headers,
     body: JSON.stringify(bodyPayload),
   });
 
@@ -10492,21 +10838,21 @@ app.post('/api/media/generate-speech', async (req, res) => {
   const walletCtx = await requireAuthenticatedMediaSession(req, res, lang);
   if (!walletCtx) return;
 
-  const hasModelInput = typeof req.body?.model === 'string' && req.body.model.trim().length > 0;
-  const requestedModel = hasModelInput ? req.body.model.trim() : 'fish-audio/s3-pro:free';
-  if (!ALLOWED_TTS_MODELS.has(requestedModel)) {
-    res.status(400).json({
+  const activeModels = await fetchAllFreeModels().catch(() => []);
+  const requestedModel = typeof req.body?.model === 'string' ? req.body.model.trim() : '';
+  const matched = findActiveCustomMediaModel(requestedModel, 'tts', activeModels);
+  if (!matched) {
+    res.status(503).json({
       ok: false,
       error:
         lang === 'en'
-          ? 'The selected speech model is invalid or unavailable.'
-          : 'Model suara yang dipilih tidak valid atau tidak tersedia.',
+          ? 'No active speech model imported yet. Add one in Admin Dashboard.'
+          : 'Belum ada model suara aktif. Silakan impor model dari Admin Dashboard.',
     });
     return;
   }
 
   const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim().slice(0, 2500) : '';
-  const model = requestedModel;
   const voiceRaw = typeof req.body?.voice === 'string' ? req.body.voice.trim() : '';
 
   if (!prompt) {
@@ -10515,8 +10861,10 @@ app.post('/api/media/generate-speech', async (req, res) => {
   }
 
   try {
-    const speech = await runOpenRouterSpeech({
-      model,
+    const speech = await runCustomSpeech({
+      model: matched.id,
+      upstreamModel: matched.upstreamId || matched.id,
+      customProviderId: matched.customProviderId,
       input: prompt,
       voice: voiceRaw || undefined,
       responseFormat: 'mp3',
@@ -10527,13 +10875,13 @@ app.post('/api/media/generate-speech', async (req, res) => {
     const approxIn = Math.max(8, Math.round(prompt.length / 4));
     const approxOut = Math.max(16, Math.round(speech.buffer.byteLength / 256));
     await deductTokensForContext(walletCtx, approxIn, approxOut, {
-      modelId: stripFreeSuffix(model),
-      provider: 'fish-audio',
+      modelId: stripFreeSuffix(matched.id),
+      provider: matched.provider,
     }).catch(() => {});
 
     res.json({
       ok: true,
-      model: stripFreeSuffix(model),
+      model: stripFreeSuffix(matched.id),
       media: {
         kind: 'audio',
         url,
@@ -10581,10 +10929,6 @@ app.post('/api/v1/audio/speech', async (req, res) => {
     return;
   }
 
-  const requestedModel =
-    typeof req.body?.model === 'string' && req.body.model.trim()
-      ? req.body.model.trim()
-      : 'fish-audio/s3-pro:free';
   const input = typeof req.body?.input === 'string' ? req.body.input.trim().slice(0, 4096) : '';
   if (!input) {
     res.status(400).json({
@@ -10597,10 +10941,15 @@ app.post('/api/v1/audio/speech', async (req, res) => {
     return;
   }
 
-  if (!OPENROUTER_TTS_MODELS.has(requestedModel)) {
+  const activeModels = await fetchAllFreeModels().catch(() => []);
+  const requestedModel = typeof req.body?.model === 'string' ? req.body.model.trim() : '';
+  const matched = findActiveCustomMediaModel(requestedModel, 'tts', activeModels);
+  if (!matched) {
     res.status(400).json({
       error: {
-        message: `Model '${stripFreeSuffix(requestedModel)}' tidak didukung pada endpoint /v1/audio/speech. Gunakan 'fish-audio/s3-pro'.`,
+        message: requestedModel
+          ? `Model suara '${stripFreeSuffix(requestedModel)}' tidak tersedia atau belum aktif.`
+          : 'Belum ada model suara aktif yang diimpor dari Admin Dashboard.',
         type: 'invalid_request_error',
         code: 400,
       },
@@ -10616,8 +10965,10 @@ app.post('/api/v1/audio/speech', async (req, res) => {
     typeof req.body?.instructions === 'string' ? req.body.instructions : undefined;
 
   try {
-    const speech = await runOpenRouterSpeech({
-      model: requestedModel,
+    const speech = await runCustomSpeech({
+      model: matched.id,
+      upstreamModel: matched.upstreamId || matched.id,
+      customProviderId: matched.customProviderId,
       input,
       voice,
       responseFormat,
@@ -10627,8 +10978,8 @@ app.post('/api/v1/audio/speech', async (req, res) => {
     const approxIn = Math.max(8, Math.round(input.length / 4));
     const approxOut = Math.max(16, Math.round(speech.buffer.byteLength / 256));
     const deducted = await deductTokensForContext(walletCtx, approxIn, approxOut, {
-      modelId: stripFreeSuffix(requestedModel),
-      provider: 'fish-audio',
+      modelId: stripFreeSuffix(matched.id),
+      provider: matched.provider,
     });
     recordSuccessfulApiKeyUsage(auth.keyId);
     applyGatewayAuthHeaders(res, auth);
@@ -10870,20 +11221,33 @@ app.post('/api/chat', async (req, res) => {
   const messagesRaw = Array.isArray(req.body?.messages) ? req.body.messages : [];
   const mode = typeof req.body?.mode === 'string' ? req.body.mode : 'balanced';
   const deepResearch = Boolean(req.body?.deepResearch);
-  // Always sync live free catalog when cache TTL expired
+  // Always sync live custom-provider catalog
   await fetchAllFreeModels().catch(() => []);
   const requestedModelRaw =
     typeof req.body?.model === 'string' && req.body.model.trim().length > 0
       ? req.body.model.trim().slice(0, 140)
       : '';
   const defaultActiveFree =
-    cachedModels.find((m) => m.status === 'active')?.id || 'openrouter/free';
+    cachedModels.find((m) => m.status === 'active')?.id || '';
   const selectedModel = requestedModelRaw || defaultActiveFree;
-  const requestedSource =
-    typeof req.body?.source === 'string' ? req.body.source.trim().toLowerCase() : '';
   const focusModel =
     typeof req.body?.focusModel === 'string' ? req.body.focusModel.trim().slice(0, 120) : '';
   const language = req.body?.language === 'en' ? 'en' : 'id';
+
+  if (cachedModels.length === 0 || !selectedModel) {
+    res.status(503).json({
+      code: 503,
+      supportUrl: CERRA_SUPPORT_URL,
+      error: formatModelGatewayError(
+        language === 'en'
+          ? 'No active models available yet. Please import and activate a provider in Admin Dashboard.'
+          : 'Belum ada model aktif. Silakan impor dan aktifkan provider di Admin Dashboard.',
+        503,
+        language
+      ),
+    });
+    return;
+  }
 
   if (isBlockedModel(selectedModel)) {
     res.status(404).json({
@@ -10899,22 +11263,22 @@ app.post('/api/chat', async (req, res) => {
   }
 
   const cachedMatch = resolveCatalogModel(selectedModel, cachedModels);
-  const upstreamModel = cachedMatch?.upstreamId || cachedMatch?.id || selectedModel;
-  if (cachedModels.length > 0 && !cachedMatch) {
+  if (!cachedMatch) {
     res.status(404).json({
       code: 404,
       supportUrl: CERRA_SUPPORT_URL,
       error: formatModelGatewayError(
         language === 'en'
           ? 'This model is no longer available in the active catalog.'
-          : 'Model ini sudah tidak tersedia atau telah dihapus dari katalog aktif.',
+          : 'Model ini sudah tidak tersedia atau provider-nya sedang nonaktif.',
         404,
         language
       ),
     });
     return;
   }
-  if (cachedMatch?.status === 'maintenance' || getRuntimeMaintenanceUntil(upstreamModel)) {
+  const upstreamModel = cachedMatch.upstreamId || cachedMatch.id;
+  if (cachedMatch.status === 'maintenance' || getRuntimeMaintenanceUntil(upstreamModel)) {
     res.status(503).json({
       code: 503,
       type: 'model_maintenance',
@@ -10930,14 +11294,7 @@ app.post('/api/chat', async (req, res) => {
     return;
   }
 
-  const resolvedSource: ModelSource =
-    cachedMatch?.source === 'custom'
-      ? 'custom'
-      : cachedMatch?.source === 'yuianai' || requestedSource === 'yuianai'
-      ? 'yuianai'
-      : cachedMatch?.source === 'xkiro' || requestedSource === 'xkiro'
-      ? 'xkiro'
-      : 'openrouter';
+  const resolvedSource: ModelSource = 'custom';
 
   const attachmentsRaw = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
   const attachments: ChatAttachmentInput[] = attachmentsRaw
@@ -11209,35 +11566,19 @@ app.post('/api/chat', async (req, res) => {
     promptInput = `Previous conversation context:\n${formattedHistory}\n\nLatest User message:\n${latest.content}${attachmentTextBlock}`;
   }
 
-  // OpenAI-compatible upstream path for OpenRouter, xKiro.com, YuianAI.me & Custom Admin Providers
-  if (
-    resolvedSource === 'openrouter' ||
-    resolvedSource === 'xkiro' ||
-    resolvedSource === 'yuianai' ||
-    resolvedSource === 'custom'
-  ) {
-    const isXKiro = resolvedSource === 'xkiro';
-    const isYuianai = resolvedSource === 'yuianai';
-    const isCustom = resolvedSource === 'custom';
-    const customTarget = isCustom
-      ? resolveCustomProviderTarget(cachedMatch?.customProviderId)
-      : null;
-    const upstreamKey = isCustom
-      ? customTarget?.apiKey
-      : isYuianai
-      ? process.env.YUIANAI_API_KEY?.trim()
-      : isXKiro
-      ? process.env.XKIRO_API_KEY?.trim()
-      : process.env.OPENROUTER_API_KEY?.trim();
+  // OpenAI-compatible upstream path strictly via active Admin-imported custom providers
+  if (resolvedSource === 'custom') {
+    const customTarget = resolveCustomProviderTarget(cachedMatch?.customProviderId);
+    const upstreamKey = customTarget?.apiKey;
 
-    if (!upstreamKey) {
+    if (!customTarget || !upstreamKey) {
       res.status(503).json({
         code: 503,
         supportUrl: CERRA_SUPPORT_URL,
         error: formatModelGatewayError(
           language === 'en'
-            ? 'Model service is not configured on this gateway yet.'
-            : 'Layanan model belum aktif pada gateway saat ini.',
+            ? 'Model provider is not active or configured yet.'
+            : 'Provider untuk model ini sedang nonaktif atau belum terkonfigurasi.',
           503,
           language
         ),
@@ -11245,13 +11586,7 @@ app.post('/api/chat', async (req, res) => {
       return;
     }
 
-    const upstreamUrl = isCustom && customTarget
-      ? buildCustomChatEndpoint(customTarget.baseUrl)
-      : isYuianai
-      ? 'https://yuianai.me/v1/chat/completions'
-      : isXKiro
-      ? 'https://api.xkiro.com/v1/chat/completions'
-      : 'https://openrouter.ai/api/v1/chat/completions';
+    const upstreamUrl = buildCustomChatEndpoint(customTarget.baseUrl);
 
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -11296,19 +11631,11 @@ app.post('/api/chat', async (req, res) => {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
       };
-      if (isCustom && customTarget) {
-        applyCustomProviderAuthHeaders(headers, upstreamKey, customTarget.authScheme);
-      } else {
-        headers.Authorization = `Bearer ${upstreamKey}`;
-      }
-      if (!isXKiro && !isYuianai && !isCustom) {
-        headers['HTTP-Referer'] = process.env.APP_URL || 'https://cerrapi.web.id';
-        headers['X-Title'] = 'Cerra API';
-      }
+      applyCustomProviderAuthHeaders(headers, upstreamKey, customTarget.authScheme);
 
       const upRes = await fetch(upstreamUrl, {
         method: 'POST',
-        redirect: isCustom ? 'manual' : 'follow',
+        redirect: 'manual',
         headers,
         body: JSON.stringify({
           model: upstreamModel,
@@ -11811,7 +12138,7 @@ app.post('/api/v1/chat/completions', async (req, res) => {
   const model =
     requestedV1Model ||
     cachedModels.find((m) => m.status === 'active')?.id ||
-    'openrouter/free';
+    '';
   const messagesRaw = Array.isArray(req.body?.messages) ? req.body.messages : [];
   const wantStream = Boolean(req.body?.stream);
 
@@ -11828,6 +12155,22 @@ app.post('/api/v1/chat/completions', async (req, res) => {
     return;
   }
 
+  if (cachedModels.length === 0 || !model) {
+    res.status(503).json({
+      error: {
+        message: formatModelGatewayError(
+          'Belum ada model aktif pada gateway. Silakan impor dan aktifkan provider di Admin Dashboard.',
+          503,
+          'id'
+        ),
+        type: 'service_unavailable',
+        code: 503,
+        url: CERRA_SUPPORT_URL,
+      },
+    });
+    return;
+  }
+
   if (isBlockedModel(model)) {
     res.status(404).json({
       error: {
@@ -11841,9 +12184,7 @@ app.post('/api/v1/chat/completions', async (req, res) => {
   }
 
   const cachedMatch = resolveCatalogModel(model, cachedModels);
-  const upstreamModel = cachedMatch?.upstreamId || cachedMatch?.id || model;
-  const publicModelId = stripFreeSuffix(upstreamModel);
-  if (cachedModels.length > 0 && !cachedMatch) {
+  if (!cachedMatch) {
     res.status(404).json({
       error: {
         message: formatModelGatewayError(
@@ -11858,7 +12199,9 @@ app.post('/api/v1/chat/completions', async (req, res) => {
     });
     return;
   }
-  if (cachedMatch && isBlockedModel(cachedMatch.id)) {
+  const upstreamModel = cachedMatch.upstreamId || cachedMatch.id;
+  const publicModelId = stripFreeSuffix(cachedMatch.id);
+  if (isBlockedModel(cachedMatch.id)) {
     res.status(404).json({
       error: {
         message: formatModelGatewayError(`Model '${publicModelId}' tidak ditemukan.`, 404, 'id'),
@@ -11869,7 +12212,7 @@ app.post('/api/v1/chat/completions', async (req, res) => {
     });
     return;
   }
-  if (cachedMatch?.status === 'maintenance' || getRuntimeMaintenanceUntil(upstreamModel)) {
+  if (cachedMatch.status === 'maintenance' || getRuntimeMaintenanceUntil(upstreamModel)) {
     res.status(503).json({
       error: {
         message: formatModelGatewayError(
@@ -11889,7 +12232,7 @@ app.post('/api/v1/chat/completions', async (req, res) => {
     validMessages[validMessages.length - 1]?.content.trim() ||
     '';
 
-  if (OPENROUTER_TTS_MODELS.has(upstreamModel) || OPENROUTER_TTS_MODELS.has(publicModelId)) {
+  if (cachedMatch.capabilities.includes('tts') || cachedMatch.outputModalities.includes('audio')) {
     if (!lastUserPrompt) {
       res.status(400).json({
         error: {
@@ -11901,8 +12244,10 @@ app.post('/api/v1/chat/completions', async (req, res) => {
       return;
     }
     try {
-      const speech = await runOpenRouterSpeech({
-        model: upstreamModel,
+      const speech = await runCustomSpeech({
+        model: cachedMatch.id,
+        upstreamModel,
+        customProviderId: cachedMatch.customProviderId,
         input: lastUserPrompt.slice(0, 4096),
         voice: typeof req.body?.voice === 'string' ? req.body.voice : undefined,
         responseFormat: req.body?.response_format === 'pcm' ? 'pcm' : 'mp3',
@@ -11917,7 +12262,7 @@ app.post('/api/v1/chat/completions', async (req, res) => {
       const approxOut = Math.max(16, Math.round(speech.buffer.byteLength / 256));
       const deducted = await deductTokensForContext(walletCtx, approxIn, approxOut, {
         modelId: publicModelId,
-        provider: 'fish-audio',
+        provider: cachedMatch.provider || 'custom',
       });
       recordSuccessfulApiKeyUsage(auth.keyId);
       applyGatewayAuthHeaders(res, auth);
@@ -11989,7 +12334,7 @@ app.post('/api/v1/chat/completions', async (req, res) => {
     return;
   }
 
-  if (ALLOWED_IMAGE_MODELS.has(upstreamModel) || ALLOWED_IMAGE_MODELS.has(publicModelId)) {
+  if (cachedMatch.capabilities.includes('image_gen') || cachedMatch.outputModalities.includes('image')) {
     if (!lastUserPrompt) {
       res.status(400).json({
         error: {
@@ -12001,12 +12346,11 @@ app.post('/api/v1/chat/completions', async (req, res) => {
       return;
     }
     try {
-      const targetImgModel = ALLOWED_IMAGE_MODELS.has(upstreamModel)
-        ? upstreamModel
-        : publicModelId;
       const result = await runImageGeneration({
         prompt: lastUserPrompt.slice(0, 1500),
-        model: targetImgModel,
+        model: cachedMatch.id,
+        upstreamModel,
+        customProviderId: cachedMatch.customProviderId,
         aspectRatio: '1:1',
         ownerEmail: auth.ownerEmail,
         signForGateway: true,
@@ -12017,7 +12361,7 @@ app.post('/api/v1/chat/completions', async (req, res) => {
       const approxOut = 128;
       const deducted = await deductTokensForContext(walletCtx, approxIn, approxOut, {
         modelId: publicModelId,
-        provider: cachedMatch?.provider || 'sensenova',
+        provider: cachedMatch.provider || 'custom',
       });
       recordSuccessfulApiKeyUsage(auth.keyId);
       applyGatewayAuthHeaders(res, auth);
@@ -12088,13 +12432,7 @@ app.post('/api/v1/chat/completions', async (req, res) => {
     }
     return;
   }
-  const isXKiro = cachedMatch?.source === 'xkiro';
-  const isYuianai = cachedMatch?.source === 'yuianai';
-  const isCustom = cachedMatch?.source === 'custom';
-  const customTarget = isCustom
-    ? resolveCustomProviderTarget(cachedMatch?.customProviderId)
-    : null;
-  const isGemini = false;
+  const customTarget = resolveCustomProviderTarget(cachedMatch.customProviderId);
 
   applyGatewayAuthHeaders(res, auth);
 
@@ -12112,118 +12450,12 @@ app.post('/api/v1/chat/completions', async (req, res) => {
     optionalParams.stop = req.body.stop;
   }
 
-  if (isGemini) {
-    try {
-      const ai = getGeminiClient();
-      const prompt = validMessages
-        .map(
-          (m: { role: 'system' | 'user' | 'assistant'; content: string }) =>
-            `${m.role === 'user' ? 'User' : m.role === 'system' ? 'System' : 'Assistant'}: ${m.content}`
-        )
-        .join('\n\n');
-
-      if (wantStream) {
-        const completionId = `chatcmpl_${Date.now()}`;
-        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-        res.setHeader('Cache-Control', 'no-cache, no-transform');
-        res.setHeader('Connection', 'keep-alive');
-        res.setHeader('X-Accel-Buffering', 'no');
-        res.flushHeaders?.();
-
-        const stream = await ai.interactions.create({
-          model: 'gemini-helium',
-          input: prompt,
-          stream: true,
-          store: false,
-        });
-        for await (const event of stream) {
-          if (event.event_type === 'step.delta') {
-            const delta = event.delta as { type?: string; text?: string };
-            if (delta.type === 'text' && delta.text) {
-              res.write(
-                `data: ${JSON.stringify({
-                  id: completionId,
-                  object: 'chat.completion.chunk',
-                  model,
-                  choices: [{ index: 0, delta: { content: delta.text }, finish_reason: null }],
-                })}\n\n`
-              );
-            }
-          }
-        }
-        res.write(
-          `data: ${JSON.stringify({
-            id: completionId,
-            object: 'chat.completion.chunk',
-            model,
-            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
-          })}\n\n`
-        );
-        res.write('data: [DONE]\n\n');
-        res.end();
-        return;
-      }
-
-      const result = await ai.interactions.create({
-        model: 'gemini-helium',
-        input: prompt,
-        store: false,
-      });
-      const text = result.output_text || '';
-      const inputTokens = Math.max(8, Math.round(prompt.length / 4));
-      const outputTokens = Math.max(4, Math.round(text.length / 4));
-      const costIdr = calculatePayAsYouGoIDR(inputTokens, outputTokens);
-      res.setHeader('X-Cerra-Cost-IDR', String(costIdr));
-
-      res.json({
-        id: `chatcmpl_${Date.now()}`,
-        object: 'chat.completion',
-        model,
-        billing_mode: 'pay-as-you-go',
-        choices: [
-          {
-            index: 0,
-            message: { role: 'assistant', content: text },
-            finish_reason: 'stop',
-          },
-        ],
-        usage: {
-          prompt_tokens: inputTokens,
-          completion_tokens: outputTokens,
-          total_tokens: inputTokens + outputTokens,
-          cost_idr: costIdr,
-        },
-      });
-    } catch (err: unknown) {
-      const msg = formatModelGatewayError(
-        err instanceof Error ? err.message : 'Layanan model mengalami gangguan.',
-        502,
-        'id'
-      );
-      if (!res.headersSent) {
-        res.status(502).json({ error: { message: msg, code: 502, url: CERRA_SUPPORT_URL } });
-      } else {
-        res.write(`data: ${JSON.stringify({ error: { message: msg, code: 502, url: CERRA_SUPPORT_URL } })}\n\n`);
-        res.write('data: [DONE]\n\n');
-        res.end();
-      }
-    }
-    return;
-  }
-
-  const upstreamKey = isCustom
-    ? customTarget?.apiKey
-    : isYuianai
-    ? process.env.YUIANAI_API_KEY?.trim()
-    : isXKiro
-    ? process.env.XKIRO_API_KEY?.trim()
-    : process.env.OPENROUTER_API_KEY?.trim();
-
-  if (!upstreamKey) {
+  const upstreamKey = customTarget?.apiKey;
+  if (!customTarget || !upstreamKey) {
     res.status(503).json({
       error: {
         message: formatModelGatewayError(
-          'Layanan model belum aktif pada gateway.',
+          'Provider untuk model ini sedang nonaktif atau belum terkonfigurasi.',
           503,
           'id'
         ),
@@ -12235,30 +12467,15 @@ app.post('/api/v1/chat/completions', async (req, res) => {
   }
 
   try {
-    const upstreamUrl = isCustom && customTarget
-      ? buildCustomChatEndpoint(customTarget.baseUrl)
-      : isYuianai
-      ? 'https://yuianai.me/v1/chat/completions'
-      : isXKiro
-      ? 'https://api.xkiro.com/v1/chat/completions'
-      : 'https://openrouter.ai/api/v1/chat/completions';
-
+    const upstreamUrl = buildCustomChatEndpoint(customTarget.baseUrl);
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
     };
-    if (isCustom && customTarget) {
-      applyCustomProviderAuthHeaders(headers, upstreamKey, customTarget.authScheme);
-    } else {
-      headers.Authorization = `Bearer ${upstreamKey}`;
-    }
-    if (!isXKiro && !isYuianai && !isCustom) {
-      headers['HTTP-Referer'] = process.env.APP_URL || 'https://cerrapi.web.id';
-      headers['X-Title'] = 'Cerra API';
-    }
+    applyCustomProviderAuthHeaders(headers, upstreamKey, customTarget.authScheme);
 
     const upRes = await fetch(upstreamUrl, {
       method: 'POST',
-      redirect: isCustom ? 'manual' : 'follow',
+      redirect: 'manual',
       headers,
       body: JSON.stringify({
         model: upstreamModel,

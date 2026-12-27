@@ -19,12 +19,6 @@ services:
         sync: false
       - key: GEMINI_API_KEY
         sync: false
-      - key: OPENROUTER_API_KEY
-        sync: false
-      - key: XKIRO_API_KEY
-        sync: false
-      - key: YUIANAI_API_KEY
-        sync: false
       - key: BQ_ACCOUNT_ID
         sync: false
       - key: BQ_SECRET_TOKEN

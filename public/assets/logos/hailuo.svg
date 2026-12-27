@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="hailuoG" x1="14" y1="14" x2="50" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FB7185"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="#18121E"/>
+  <path d="M32 14C42 14 48 21 48 31C48 41 40 48 31 48C22 48 16 42 16 34C16 27 21 22 28 22C33 22 37 26 37 31C37 35 34 38 30 38" stroke="url(#hailuoG)" stroke-width="5.5" stroke-linecap="round"/>
+</svg>

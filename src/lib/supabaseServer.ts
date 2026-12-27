@@ -1865,6 +1865,7 @@ export interface SupabaseCustomProviderRow {
   api_key_encrypted: string;
   api_key_mask: string;
   enabled: boolean;
+  status?: 'active' | 'nonactive';
   model_count: number;
   last_synced_at: string | null;
   last_error: string | null;
@@ -1880,7 +1881,11 @@ export async function listSupabaseCustomProviders(): Promise<SupabaseCustomProvi
     .from('custom_providers')
     .select('*')
     .order('created_at', { ascending: false });
-  if (error || !Array.isArray(data)) return null;
+  if (error) {
+    console.error('[Supabase] listSupabaseCustomProviders error:', error.code, error.message);
+    return null;
+  }
+  if (!Array.isArray(data)) return null;
   return data as SupabaseCustomProviderRow[];
 }
 
@@ -1893,6 +1898,7 @@ export async function upsertSupabaseCustomProvider(input: {
   apiKeyEncrypted: string;
   apiKeyMask: string;
   enabled: boolean;
+  status?: 'active' | 'nonactive';
   modelCount: number;
   lastSyncedAt: string | null;
   lastError: string | null;
@@ -1901,31 +1907,55 @@ export async function upsertSupabaseCustomProvider(input: {
 }): Promise<boolean> {
   const client = getSupabaseAdmin();
   if (!client || !input.id) return false;
-  const { error } = await client.from('custom_providers').upsert(
-    {
-      id: input.id,
-      name: input.name.slice(0, 60),
-      base_url: input.baseUrl,
-      tier: input.tier === 'paid' ? 'paid' : 'free',
-      auth_scheme: input.authScheme || 'bearer',
-      api_key_encrypted: input.apiKeyEncrypted,
-      api_key_mask: input.apiKeyMask,
-      enabled: Boolean(input.enabled),
-      model_count: Math.max(0, Math.round(input.modelCount)),
-      last_synced_at: input.lastSyncedAt,
-      last_error: input.lastError,
-      imported_models: Array.isArray(input.importedModels) ? input.importedModels : [],
-      created_at: input.createdAt || new Date().toISOString(),
-      updated_at: new Date().toISOString(),
-    },
-    { onConflict: 'id' }
-  );
-  return !error;
+  const enabledBool = Boolean(input.enabled);
+  const statusVal: 'active' | 'nonactive' =
+    input.status === 'nonactive' || !enabledBool ? 'nonactive' : 'active';
+  const baseRow = {
+    id: input.id,
+    name: input.name.slice(0, 60),
+    base_url: input.baseUrl,
+    tier: input.tier === 'paid' ? 'paid' : 'free',
+    auth_scheme: input.authScheme || 'bearer',
+    api_key_encrypted: input.apiKeyEncrypted,
+    api_key_mask: input.apiKeyMask,
+    enabled: enabledBool,
+    model_count: Math.max(0, Math.round(input.modelCount)),
+    last_synced_at: input.lastSyncedAt,
+    last_error: input.lastError,
+    imported_models: Array.isArray(input.importedModels) ? input.importedModels : [],
+    created_at: input.createdAt || new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  };
+
+  const { error } = await client
+    .from('custom_providers')
+    .upsert({ ...baseRow, status: statusVal }, { onConflict: 'id' });
+
+  if (error) {
+    const errCode = (error as { code?: string }).code || '';
+    const errMsg = error.message || '';
+    if (errCode === '42703' || errCode === 'PGRST204' || /status/i.test(errMsg)) {
+      console.warn('[Supabase] custom_providers.status column missing yet, retrying without status:', errMsg);
+      const retry = await client.from('custom_providers').upsert(baseRow, { onConflict: 'id' });
+      if (retry.error) {
+        console.error('[Supabase] upsertSupabaseCustomProvider retry error:', retry.error.code, retry.error.message);
+        return false;
+      }
+      return true;
+    }
+    console.error('[Supabase] upsertSupabaseCustomProvider error:', errCode, errMsg);
+    return false;
+  }
+  return true;
 }
 
 export async function deleteSupabaseCustomProvider(id: string): Promise<boolean> {
   const client = getSupabaseAdmin();
   if (!client || !id) return false;
   const { error } = await client.from('custom_providers').delete().eq('id', id);
-  return !error;
+  if (error) {
+    console.error('[Supabase] deleteSupabaseCustomProvider error:', error.code, error.message);
+    return false;
+  }
+  return true;
 }

@@ -70,6 +70,9 @@ interface ModelsViewProps {
 const MODELS_PER_PAGE = 20;
 
 function isPaidCatalogModel(model: CerraModel): boolean {
+  if (Number(model.inputPrice) > 0 || Number(model.outputPrice) > 0) {
+    return true;
+  }
   if (/deepseek|gemma|nemotron/i.test(`${model.id} ${model.name} ${model.provider || ''} ${model.group || ''}`)) {
     return false;
   }
@@ -535,20 +538,42 @@ export function ModelsView({
       {/* Empty State */}
       {!loading && !error && data && data.items.length === 0 && (
         <div className="rounded-2xl border border-[#E2E4EC] bg-white px-6 py-16 text-center">
-          <p className="text-base font-semibold text-[#0D1F18]">{t.emptyTitle}</p>
-          <p className="mt-1.5 text-sm text-[#52605A]">{t.emptyDesc}</p>
-          <button
-            type="button"
-            onClick={() => {
-              setSearchInput('');
-              setSearchQuery('');
-              setProvider('all');
-              setPage(1);
-            }}
-            className="mt-5 h-10 rounded-full bg-[#064734] px-5 text-xs font-medium text-[#F7F7FF]"
-          >
-            {t.allProviders}
-          </button>
+          {data.totalAll === 0 ? (
+            <>
+              <p className="text-base font-semibold text-[#0D1F18]">
+                {language === 'en' ? 'No active models yet' : 'Belum ada model aktif'}
+              </p>
+              <p className="mt-1.5 text-sm text-[#52605A]">
+                {language === 'en'
+                  ? 'No models have been imported or activated by an admin yet.'
+                  : 'Belum ada model yang diimpor atau diaktifkan oleh admin.'}
+              </p>
+              <button
+                type="button"
+                onClick={() => void loadModels(1, '', 'all', tierFilter, true)}
+                className="mt-5 h-10 rounded-full bg-[#064734] px-5 text-xs font-medium text-[#F7F7FF]"
+              >
+                {t.refresh}
+              </button>
+            </>
+          ) : (
+            <>
+              <p className="text-base font-semibold text-[#0D1F18]">{t.emptyTitle}</p>
+              <p className="mt-1.5 text-sm text-[#52605A]">{t.emptyDesc}</p>
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchInput('');
+                  setSearchQuery('');
+                  setProvider('all');
+                  setPage(1);
+                }}
+                className="mt-5 h-10 rounded-full bg-[#064734] px-5 text-xs font-medium text-[#F7F7FF]"
+              >
+                {t.allProviders}
+              </button>
+            </>
+          )}
         </div>
       )}
 

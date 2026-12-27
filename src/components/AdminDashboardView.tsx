@@ -55,7 +55,9 @@ import {
   useUser,
 } from '@clerk/react';
 import { CERRA_LOGO_URL } from '../lib/assets';
-import { formatCompactNumber, formatIDR } from '../lib/store';
+import { formatCompactNumber, formatIDR, formatTokens } from '../lib/store';
+import { cleanModelName, formatPerMillionIdr } from '../lib/modelGroups';
+import { ProviderLogo } from './ProviderLogo';
 import {
   clearAdminClerkOwnerIfSet,
   clearAdminSsoFlags,
@@ -143,6 +145,7 @@ interface AdminProviderRow {
   tier: 'paid' | 'free';
   apiKeyMask: string;
   enabled: boolean;
+  status?: 'active' | 'nonactive';
   modelCount: number;
   lastSyncedAt: string | null;
   lastError: string | null;
@@ -152,9 +155,35 @@ interface AdminProviderRow {
     id: string;
     name: string;
     tier: 'paid' | 'free';
+    status?: 'active' | 'nonactive';
     capabilities: string[];
     contextLength: number;
+    inputPrice?: string;
+    outputPrice?: string;
   }>;
+}
+
+interface AdminModelRow {
+  id: string;
+  upstreamId: string;
+  name: string;
+  provider: string;
+  group: string;
+  providerId: string;
+  providerName: string;
+  providerBaseUrl: string;
+  providerStatus: 'active' | 'nonactive';
+  sourceGroupKey: string;
+  sourceGroupLabel: string;
+  tier: 'paid' | 'free';
+  status: 'active' | 'nonactive';
+  effectivelyLive: boolean;
+  contextLength: number;
+  maxOutputTokens: number | null;
+  inputPrice: string;
+  outputPrice: string;
+  capabilities: string[];
+  created: number;
 }
 
 interface AdminDepositRow {
@@ -271,6 +300,7 @@ interface AdminOverviewResponse {
   users: AdminUserRow[];
   apiKeys?: AdminApiKeyRow[];
   providers?: AdminProviderRow[];
+  adminModels?: AdminModelRow[];
   recentGifts?: AdminGiftRow[];
   recentDeposits: AdminDepositRow[];
   recentUsage: AdminUsageRow[];
@@ -292,7 +322,6 @@ interface AdminOverviewResponse {
     supabaseKeyRole?: string;
     clerkConfigured: boolean;
     telegramBotConfigured: boolean;
-    openrouterConfigured: boolean;
     qrisConfigured: boolean;
     modelsCachedCount: number;
   };
@@ -304,7 +333,7 @@ grant all privileges on all sequences in schema public to service_role;
 alter default privileges in schema public grant all on tables to service_role;
 alter default privileges in schema public grant all on sequences to service_role;`;
 
-type AdminSection = 'overview' | 'users' | 'gift' | 'promos' | 'models';
+type AdminSection = 'overview' | 'users' | 'gift' | 'promos' | 'providers' | 'models';
 
 const SIDEBAR_ITEMS: Array<{
   key: AdminSection;
@@ -316,7 +345,8 @@ const SIDEBAR_ITEMS: Array<{
   { key: 'users', label: 'Daftar Pengguna', hint: 'Kelola & ban', icon: Users },
   { key: 'gift', label: 'Gift Token', hint: 'Kirim token user', icon: Gift },
   { key: 'promos', label: 'Code Promo', hint: 'Diskon & durasi', icon: Tag },
-  { key: 'models', label: 'Models', hint: 'Provider AI', icon: Boxes },
+  { key: 'providers', label: 'Provider', hint: 'Upstream AI', icon: Server },
+  { key: 'models', label: 'Models', hint: 'Pantau & status', icon: Boxes },
 ];
 
 const GIFT_TOKEN_PRESETS = [
@@ -771,6 +801,7 @@ export function AdminDashboardView() {
         saved === 'users' ||
         saved === 'gift' ||
         saved === 'promos' ||
+        saved === 'providers' ||
         saved === 'models'
       ) {
         return saved;
@@ -841,6 +872,12 @@ export function AdminDashboardView() {
   const [editProvName, setEditProvName] = useState('');
   const [editProvBaseUrl, setEditProvBaseUrl] = useState('');
   const [editProvApiKey, setEditProvApiKey] = useState('');
+
+  // Admin Models monitoring state
+  const [adminModelSearch, setAdminModelSearch] = useState('');
+  const [adminModelGroupFilter, setAdminModelGroupFilter] = useState<string>('all');
+  const [adminModelStatusFilter, setAdminModelStatusFilter] = useState<'all' | 'active' | 'nonactive'>('all');
+  const [adminModelBusyKey, setAdminModelBusyKey] = useState<string | null>(null);
 
   const showToast = useCallback((kind: 'ok' | 'err', msg: string) => {
     setToast({ kind, msg });
@@ -1370,7 +1407,7 @@ export function AdminDashboardView() {
 
   async function handlePatchProvider(
     prov: AdminProviderRow,
-    patch: { enabled?: boolean; tier?: 'paid' | 'free'; name?: string; baseUrl?: string; apiKey?: string }
+    patch: { enabled?: boolean; status?: 'active' | 'nonactive'; tier?: 'paid' | 'free'; name?: string; baseUrl?: string; apiKey?: string }
   ) {
     setProvBusyId(prov.id);
     try {
@@ -1417,7 +1454,9 @@ export function AdminDashboardView() {
           `Diubah ke ${patch.tier === 'free' ? 'Free' : 'Paid'} · ${json.provider?.modelCount ?? 0} model baru${suffix}.`
         );
       } else if (patch.apiKey || patch.baseUrl) {
-        showToast('ok', `Provider ${json.provider?.name || prov.name} diperbarui & disinkronkan (${json.provider?.modelCount ?? 0} model).`);
+        const dup = json.skippedDuplicates ?? 0;
+        const suffix = dup > 0 ? ` · ${dup} duplikat dilewati` : '';
+        showToast('ok', `Provider ${json.provider?.name || prov.name} diperbarui & disinkronkan (${json.provider?.modelCount ?? 0} model${suffix}).`);
       } else {
         showToast('ok', 'Provider diperbarui.');
       }
@@ -1494,6 +1533,169 @@ export function AdminDashboardView() {
       setProvBusyId(null);
     }
   }
+
+  async function handleSetAdminModelStatus(
+    model: AdminModelRow,
+    nextStatus: 'active' | 'nonactive'
+  ) {
+    const busyKey = `${model.providerId}::${model.id}`;
+    setAdminModelBusyKey(busyKey);
+    try {
+      const res = await fetch('/api/admin/models/status', {
+        method: 'PATCH',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          providerId: model.providerId,
+          modelId: model.id,
+          status: nextStatus,
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        provider?: AdminProviderRow;
+        models?: AdminModelRow[];
+      };
+      if (!res.ok || !json.ok) {
+        showToast('err', json.error || 'Gagal memperbarui status model.');
+        return;
+      }
+      mutationEpochRef.current += 1;
+      setOverview((prev) =>
+        prev
+          ? {
+              ...prev,
+              adminModels: json.models ?? prev.adminModels,
+              providers: json.provider
+                ? (prev.providers ?? []).map((p) =>
+                    p.id === json.provider!.id ? json.provider! : p
+                  )
+                : prev.providers,
+            }
+          : prev
+      );
+      showToast(
+        'ok',
+        `${cleanModelName(model.name)} diubah menjadi ${nextStatus} & tersinkron.`
+      );
+      void fetchOverview(true);
+    } catch {
+      showToast('err', 'Gagal terhubung ke server.');
+    } finally {
+      setAdminModelBusyKey(null);
+    }
+  }
+
+  async function handleDeleteAdminModel(model: AdminModelRow) {
+    const busyKey = `${model.providerId}::${model.id}`;
+    setAdminModelBusyKey(busyKey);
+    try {
+      const res = await fetch('/api/admin/models/delete', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          providerId: model.providerId,
+          modelId: model.id,
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        provider?: AdminProviderRow;
+        models?: AdminModelRow[];
+      };
+      if (!res.ok || !json.ok) {
+        showToast('err', json.error || 'Gagal menghapus model.');
+        return;
+      }
+      mutationEpochRef.current += 1;
+      setOverview((prev) =>
+        prev
+          ? {
+              ...prev,
+              adminModels:
+                json.models ??
+                (prev.adminModels ?? []).filter(
+                  (m) => !(m.providerId === model.providerId && m.id === model.id)
+                ),
+              providers: json.provider
+                ? (prev.providers ?? []).map((p) =>
+                    p.id === json.provider!.id ? json.provider! : p
+                  )
+                : prev.providers,
+            }
+          : prev
+      );
+      showToast('ok', `${cleanModelName(model.name)} dihapus & tersinkron.`);
+      void fetchOverview(true);
+    } catch {
+      showToast('err', 'Gagal menghapus model.');
+    } finally {
+      setAdminModelBusyKey(null);
+    }
+  }
+
+  const allAdminModels = useMemo(() => overview?.adminModels ?? [], [overview?.adminModels]);
+
+  const adminModelGroups = useMemo(() => {
+    const map = new Map<string, { key: string; label: string; count: number; activeCount: number }>();
+    for (const m of allAdminModels) {
+      const existing = map.get(m.sourceGroupKey);
+      if (existing) {
+        existing.count += 1;
+        if (m.status === 'active') existing.activeCount += 1;
+      } else {
+        map.set(m.sourceGroupKey, {
+          key: m.sourceGroupKey,
+          label: m.sourceGroupLabel,
+          count: 1,
+          activeCount: m.status === 'active' ? 1 : 0,
+        });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.label.localeCompare(b.label));
+  }, [allAdminModels]);
+
+  const groupedAdminModels = useMemo(() => {
+    const q = adminModelSearch.trim().toLowerCase();
+    const filtered = allAdminModels.filter((m) => {
+      if (adminModelGroupFilter !== 'all' && m.sourceGroupKey !== adminModelGroupFilter) {
+        return false;
+      }
+      if (adminModelStatusFilter !== 'all' && m.status !== adminModelStatusFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        m.name.toLowerCase().includes(q) ||
+        m.id.toLowerCase().includes(q) ||
+        m.providerName.toLowerCase().includes(q) ||
+        m.sourceGroupLabel.toLowerCase().includes(q)
+      );
+    });
+
+    const buckets = new Map<
+      string,
+      { key: string; label: string; items: AdminModelRow[]; activeCount: number }
+    >();
+    for (const m of filtered) {
+      const bucket = buckets.get(m.sourceGroupKey);
+      if (bucket) {
+        bucket.items.push(m);
+        if (m.status === 'active') bucket.activeCount += 1;
+      } else {
+        buckets.set(m.sourceGroupKey, {
+          key: m.sourceGroupKey,
+          label: m.sourceGroupLabel,
+          items: [m],
+          activeCount: m.status === 'active' ? 1 : 0,
+        });
+      }
+    }
+    return Array.from(buckets.values()).sort((a, b) => a.label.localeCompare(b.label));
+  }, [allAdminModels, adminModelSearch, adminModelGroupFilter, adminModelStatusFilter]);
 
   const filteredUsers = useMemo(() => {
     const list = overview?.users || [];
@@ -1751,7 +1953,8 @@ export function AdminDashboardView() {
                 {section === 'users' && 'Seluruh pengguna dari database SQL dan kontrol blokir.'}
                 {section === 'gift' && 'Kirim bonus token langsung ke satu user atau semua pengguna.'}
                 {section === 'promos' && 'Buat dan atur masa berlaku kode promo.'}
-                {section === 'models' && 'Tambah provider AI khusus Free atau Paid dengan deteksi fitur otomatis.'}
+                {section === 'providers' && 'Tambah provider AI khusus Free atau Paid dengan deteksi fitur otomatis.'}
+                {section === 'models' && 'Pantau seluruh model per grup provider dan atur status Aktif, Nonaktif, atau Hapus.'}
               </p>
             </div>
             {overview?.timestamp && (
@@ -2407,7 +2610,6 @@ export function AdminDashboardView() {
                       { label: 'Database', ok: Boolean(health?.supabaseConfigured) },
                       { label: 'Google Auth', ok: Boolean(health?.clerkConfigured) },
                       { label: 'Bot Telegram', ok: Boolean(health?.telegramBotConfigured) },
-                      { label: 'OpenRouter', ok: Boolean(health?.openrouterConfigured) },
                       { label: 'QRIS', ok: Boolean(health?.qrisConfigured) },
                     ].map((svc, idx) => (
                       <div
@@ -3321,9 +3523,9 @@ export function AdminDashboardView() {
             </div>
           )}
 
-          {/* MODELS / CUSTOM PROVIDERS */}
-          {section === 'models' && (
-            <div key="section-models" className="cerra-admin-section grid grid-cols-1 gap-5 lg:grid-cols-5">
+          {/* PROVIDERS / CUSTOM PROVIDERS */}
+          {section === 'providers' && (
+            <div key="section-providers" className="cerra-admin-section grid grid-cols-1 gap-5 lg:grid-cols-5">
               <form
                 onSubmit={(e) => void handleAddProvider(e)}
                 style={{ animationDelay: '0ms' }}
@@ -3448,15 +3650,20 @@ export function AdminDashboardView() {
                               >
                                 {prov.tier}
                               </span>
-                              <span
-                                className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                                  prov.enabled
-                                    ? 'bg-[#E6F0EC] text-[#064734]'
-                                    : 'bg-slate-200 text-slate-600'
-                                }`}
-                              >
-                                {prov.enabled ? 'Aktif' : 'Nonaktif'}
-                              </span>
+                              {(() => {
+                                const isActive = (prov.status ?? (prov.enabled ? 'active' : 'nonactive')) === 'active';
+                                return (
+                                  <span
+                                    className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                                      isActive
+                                        ? 'bg-[#E6F0EC] text-[#064734]'
+                                        : 'bg-slate-200 text-slate-600'
+                                    }`}
+                                  >
+                                    {isActive ? 'active' : 'nonactive'}
+                                  </span>
+                                );
+                              })()}
                             </div>
                             <p className="mt-1 truncate font-mono text-[11px] text-[#52605A]">
                               {prov.baseUrl}
@@ -3502,9 +3709,13 @@ export function AdminDashboardView() {
                             <button
                               type="button"
                               disabled={provBusyId === prov.id}
-                              onClick={() =>
-                                void handlePatchProvider(prov, { enabled: !prov.enabled })
-                              }
+                              onClick={() => {
+                                const nextEnabled = !prov.enabled;
+                                void handlePatchProvider(prov, {
+                                  enabled: nextEnabled,
+                                  status: nextEnabled ? 'active' : 'nonactive',
+                                });
+                              }}
                               className="rounded-full border border-[#E2E4EC] bg-white px-3 py-1.5 text-[11px] font-semibold text-[#52605A] hover:border-[#064734]"
                             >
                               {prov.enabled ? 'Matikan' : 'Aktifkan'}
@@ -3631,6 +3842,11 @@ export function AdminDashboardView() {
                                       <p className="truncate font-mono text-[10px] text-[#52605A]">
                                         {m.id}
                                       </p>
+                                      <p className="mt-0.5 truncate font-mono text-[10px] text-[#064734]">
+                                        Konteks {formatTokens(m.contextLength)} · Input{' '}
+                                        {formatPerMillionIdr(m.inputPrice)}/M · Output{' '}
+                                        {formatPerMillionIdr(m.outputPrice)}/M
+                                      </p>
                                     </div>
                                     <span className="shrink-0 font-mono text-[10px] text-[#52605A]">
                                       {m.capabilities.map((c) => CAP_LABELS[c] || c).join(', ')}
@@ -3652,6 +3868,275 @@ export function AdminDashboardView() {
                   )}
                 </div>
               </section>
+            </div>
+          )}
+
+          {/* MODELS MONITOR (GROUPED BY PROVIDER SOURCE WITH AKTIF / NONAKTIF / HAPUS) */}
+          {section === 'models' && (
+            <div key="section-models" className="cerra-admin-section space-y-5">
+              {/* Summary + Filter Card */}
+              <section className="cerra-admin-card rounded-3xl border border-[#E2E4EC] bg-white p-5">
+                <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="rounded-full bg-[#F7F7FF] px-3 py-1.5 font-semibold text-[#0D1F18] ring-1 ring-[#E2E4EC]">
+                      Total: <span className="font-mono">{allAdminModels.length}</span>
+                    </span>
+                    <span className="rounded-full bg-[#E6F0EC] px-3 py-1.5 font-semibold text-[#064734]">
+                      Aktif: <span className="font-mono">{allAdminModels.filter((m) => m.status === 'active').length}</span>
+                    </span>
+                    <span className="rounded-full bg-slate-100 px-3 py-1.5 font-semibold text-slate-600">
+                      Nonaktif: <span className="font-mono">{allAdminModels.filter((m) => m.status === 'nonactive').length}</span>
+                    </span>
+                    <span className="rounded-full bg-emerald-50 px-3 py-1.5 font-semibold text-emerald-700">
+                      Live di Web: <span className="font-mono">{allAdminModels.filter((m) => m.effectivelyLive).length}</span>
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative flex-1 sm:w-64 sm:flex-none">
+                      <Search className="pointer-events-none absolute top-1/2 left-3.5 h-3.5 w-3.5 -translate-y-1/2 text-[#52605A]" />
+                      <input
+                        type="text"
+                        value={adminModelSearch}
+                        onChange={(e) => setAdminModelSearch(e.target.value)}
+                        placeholder="Cari model atau grup..."
+                        className="h-10 w-full rounded-full border border-[#E2E4EC] bg-[#F7F7FF] pr-4 pl-9 text-xs text-[#0D1F18] placeholder:text-[#52605A] focus:border-[#064734] focus:bg-white focus:outline-none"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void fetchOverview(true)}
+                      className="inline-flex h-10 items-center gap-1.5 rounded-full border border-[#E2E4EC] bg-white px-4 text-xs font-semibold text-[#0D1F18] hover:border-[#064734]"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                      <span>Sinkronkan</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Group + Status Filter Pills */}
+                <div className="mt-4 flex flex-col gap-2.5 border-t border-[#ECEEF3] pt-3.5 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setAdminModelGroupFilter('all')}
+                      className={`rounded-full px-3 py-1 text-[11px] font-semibold transition-colors ${
+                        adminModelGroupFilter === 'all'
+                          ? 'bg-[#064734] text-white'
+                          : 'border border-[#E2E4EC] bg-[#F7F7FF] text-[#52605A] hover:border-[#064734]/40'
+                      }`}
+                    >
+                      Semua Grup ({allAdminModels.length})
+                    </button>
+                    {adminModelGroups.map((grp) => (
+                      <button
+                        key={grp.key}
+                        type="button"
+                        onClick={() => setAdminModelGroupFilter(grp.key)}
+                        className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-semibold transition-colors ${
+                          adminModelGroupFilter === grp.key
+                            ? 'bg-[#064734] text-white'
+                            : 'border border-[#E2E4EC] bg-[#F7F7FF] text-[#0D1F18] hover:border-[#064734]/40'
+                        }`}
+                      >
+                        <span>{grp.label}</span>
+                        <span className="font-mono opacity-80">({grp.count})</span>
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    {(['all', 'active', 'nonactive'] as const).map((st) => (
+                      <button
+                        key={st}
+                        type="button"
+                        onClick={() => setAdminModelStatusFilter(st)}
+                        className={`rounded-full px-3 py-1 text-[11px] font-semibold transition-colors ${
+                          adminModelStatusFilter === st
+                            ? 'bg-[#0D1F18] text-white'
+                            : 'border border-[#E2E4EC] bg-white text-[#52605A] hover:border-[#0D1F18]/40'
+                        }`}
+                      >
+                        {st === 'all' ? 'Semua Status' : st === 'active' ? 'active' : 'nonactive'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </section>
+
+              {/* Empty state */}
+              {groupedAdminModels.length === 0 && (
+                <section className="cerra-admin-card rounded-3xl border border-[#E2E4EC] bg-white px-6 py-14 text-center">
+                  <p className="text-sm font-semibold text-[#0D1F18]">
+                    {allAdminModels.length === 0
+                      ? 'Belum ada model yang diimpor'
+                      : 'Tidak ada model yang cocok dengan filter'}
+                  </p>
+                  <p className="mt-1 text-xs text-[#52605A]">
+                    {allAdminModels.length === 0
+                      ? 'Buka menu Provider di sidebar untuk mengimpor model dari provider upstream.'
+                      : 'Ubah kata kunci pencarian atau filter grup/status di atas.'}
+                  </p>
+                  {allAdminModels.length === 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSection('providers')}
+                      className="mt-4 h-10 rounded-full bg-[#064734] px-5 text-xs font-semibold text-white hover:bg-[#043627]"
+                    >
+                      Buka Menu Provider
+                    </button>
+                  )}
+                </section>
+              )}
+
+              {/* Grouped Model Cards (Xkiro, OpenRouter, etc.) */}
+              {groupedAdminModels.map((group) => (
+                <section
+                  key={group.key}
+                  className="cerra-admin-card space-y-4 rounded-3xl border border-[#E2E4EC] bg-white p-5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#ECEEF3] pb-3">
+                    <div className="flex items-center gap-2.5">
+                      <ProviderLogo provider={group.key} size="sm" />
+                      <div>
+                        <h2 className="text-sm font-bold text-[#0D1F18]">{group.label}</h2>
+                        <p className="text-[11px] text-[#52605A]">
+                          {group.items.length} model · {group.activeCount} active
+                        </p>
+                      </div>
+                    </div>
+                    <span className="rounded-full bg-[#F7F7FF] px-3 py-1 font-mono text-[11px] font-semibold text-[#064734] ring-1 ring-[#E2E4EC]">
+                      Grup {group.label}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-3">
+                    {group.items.map((m) => {
+                      const busy = adminModelBusyKey === `${m.providerId}::${m.id}`;
+                      const isActive = m.status === 'active';
+                      return (
+                        <div
+                          key={`${m.providerId}:${m.id}`}
+                          className={`flex flex-col justify-between rounded-2xl border p-4 transition-colors ${
+                            isActive
+                              ? 'border-[#E2E4EC] bg-[#F7F7FF]/55'
+                              : 'border-slate-200 bg-slate-100/75 opacity-90'
+                          }`}
+                        >
+                          <div>
+                            <div className="flex items-start justify-between gap-2.5">
+                              <div className="flex min-w-0 items-start gap-2.5">
+                                <ProviderLogo
+                                  provider={m.group || m.provider}
+                                  modelId={m.id}
+                                  size="md"
+                                />
+                                <div className="min-w-0">
+                                  <p className="truncate text-xs font-bold text-[#0D1F18]">
+                                    {cleanModelName(m.name)}
+                                  </p>
+                                  <p className="truncate font-mono text-[10px] text-[#52605A]">
+                                    {m.id}
+                                  </p>
+                                </div>
+                              </div>
+
+                              <div className="flex shrink-0 flex-col items-end gap-1">
+                                <span
+                                  className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                                    isActive
+                                      ? 'bg-[#E6F0EC] text-[#064734]'
+                                      : 'bg-slate-200 text-slate-600'
+                                  }`}
+                                >
+                                  {isActive ? 'active' : 'nonactive'}
+                                </span>
+                                <span
+                                  className={`rounded-full px-2 py-0.5 text-[9px] font-bold uppercase ${
+                                    m.tier === 'paid'
+                                      ? 'bg-amber-100 text-amber-800'
+                                      : 'bg-emerald-100 text-emerald-800'
+                                  }`}
+                                >
+                                  {m.tier}
+                                </span>
+                              </div>
+                            </div>
+
+                            <div className="mt-3 flex flex-wrap items-center gap-1.5 text-[10px]">
+                              <span className="rounded-md bg-white px-2 py-0.5 font-medium text-[#0D1F18] ring-1 ring-[#E2E4EC]">
+                                {m.providerName}
+                              </span>
+                              {m.providerStatus === 'nonactive' && (
+                                <span className="rounded-md bg-amber-50 px-2 py-0.5 font-semibold text-amber-700 ring-1 ring-amber-200">
+                                  Provider nonactive
+                                </span>
+                              )}
+                              <span className="rounded-md bg-white px-2 py-0.5 font-mono text-[#52605A] ring-1 ring-[#E2E4EC]">
+                                {formatTokens(m.contextLength)} ctx
+                              </span>
+                              {m.tier === 'paid' && (
+                                <span className="rounded-md bg-white px-2 py-0.5 font-mono text-[#064734] ring-1 ring-[#E2E4EC]">
+                                  {formatPerMillionIdr(m.inputPrice)} / {formatPerMillionIdr(m.outputPrice)}
+                                </span>
+                              )}
+                            </div>
+
+                            {m.capabilities.length > 0 && (
+                              <div className="mt-2 flex flex-wrap gap-1">
+                                {m.capabilities.slice(0, 4).map((cap) => (
+                                  <span
+                                    key={cap}
+                                    className="rounded-full bg-white px-2 py-0.5 text-[9px] font-medium text-[#52605A] ring-1 ring-[#ECEEF3]"
+                                  >
+                                    {CAP_LABELS[cap] || cap}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="mt-4 flex items-center gap-1.5 border-t border-[#ECEEF3] pt-3">
+                            <button
+                              type="button"
+                              disabled={busy || isActive}
+                              onClick={() => void handleSetAdminModelStatus(m, 'active')}
+                              className={`flex-1 rounded-full px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
+                                isActive
+                                  ? 'cursor-default bg-[#064734] text-white'
+                                  : 'border border-[#E2E4EC] bg-white text-[#064734] hover:border-[#064734] hover:bg-[#E6F0EC]'
+                              } disabled:opacity-65`}
+                            >
+                              Aktif
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy || !isActive}
+                              onClick={() => void handleSetAdminModelStatus(m, 'nonactive')}
+                              className={`flex-1 rounded-full px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
+                                !isActive
+                                  ? 'cursor-default bg-slate-700 text-white'
+                                  : 'border border-[#E2E4EC] bg-white text-[#52605A] hover:border-slate-400 hover:bg-slate-100'
+                              } disabled:opacity-65`}
+                            >
+                              Nonaktif
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleDeleteAdminModel(m)}
+                              className="inline-flex items-center gap-1 rounded-full border border-red-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-red-700 transition-colors hover:bg-red-50 disabled:opacity-55"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                              <span>Hapus</span>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              ))}
             </div>
           )}
         </div>

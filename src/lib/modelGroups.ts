@@ -81,6 +81,31 @@ export function normalizeGroupSlug(raw: string, modelId?: string): string {
     if (txt.includes('subquadratic')) return 'subquadratic';
     if (txt.includes('sensenova')) return 'sensenova';
     if (txt.includes('fish-audio') || txt.includes('fishaudio')) return 'fish-audio';
+    if (txt.includes('black-forest-labs') || /\b(flux|bfl)\b|flux[-./]/.test(txt)) return 'black-forest-labs';
+    if (txt.includes('midjourney')) return 'midjourney';
+    if (txt.includes('ideogram')) return 'ideogram';
+    if (txt.includes('stability') || /\b(stable-diffusion|sdxl|sd3)\b|sd-\d/.test(txt)) return 'stability';
+    if (txt.includes('recraft')) return 'recraft';
+    if (txt.includes('runway') || /\bgen-[34]\b/.test(txt)) return 'runway';
+    if (txt.includes('kling') || txt.includes('kwaivgi') || txt.includes('kuaishou')) return 'kling';
+    if (txt.includes('luma') || txt.includes('lumalabs')) return 'luma';
+    if (txt.includes('bytedance') || txt.includes('seedream') || txt.includes('seedance') || txt.includes('doubao')) return 'bytedance';
+    if (/\b(wanx|wan-ai|wan2)\b|wan[-_.]\d/.test(txt)) return 'wan';
+    if (txt.includes('hailuo')) return 'hailuo';
+    if (txt.includes('suno') || txt.includes('udio')) return 'suno';
+    if (txt.includes('elevenlabs') || txt.includes('eleven-')) return 'elevenlabs';
+    if (txt.includes('xkiro')) return 'xkiro';
+    if (txt === 'groq' || txt.startsWith('groq/')) return 'groq';
+    if (txt.includes('together')) return 'together';
+    if (txt.includes('perplexity') || /\bsonar\b|sonar-/.test(txt)) return 'perplexity';
+    if (txt.includes('allenai') || /\b(olmo|molmo|tulu)\b/.test(txt)) return 'allenai';
+    if (txt.includes('nous') || /\bhermes\b/.test(txt)) return 'nousresearch';
+    if (txt.includes('arcee') || /\btrinity\b/.test(txt)) return 'arcee-ai';
+    if (txt.includes('ai21') || /\bjamba\b/.test(txt)) return 'ai21';
+    if (txt.includes('stepfun') || txt.includes('01-ai') || txt.includes('baichuan') || txt.includes('baidu') || /\b(ernie|yi-)\b/.test(txt)) return '01-ai';
+    if (txt.includes('huggingface') || txt.startsWith('hf/')) return 'huggingface';
+    if (txt.includes('venice') || txt.includes('dolphin') || txt.includes('cognitivecomputations')) return 'venice';
+    if (txt.includes('sarvam') || txt.includes('inception') || /\bmercury\b/.test(txt)) return 'inception';
     if (txt === 'yuianai') return 'yuianai';
     if (txt === 'openrouter') return 'openrouter';
     return null;
@@ -131,8 +156,33 @@ const GROUP_LABELS: Record<string, string> = {
   subquadratic: 'Subquadratic',
   sensenova: 'SenseNova',
   'fish-audio': 'Fish Audio',
+  'black-forest-labs': 'FLUX (Black Forest)',
+  midjourney: 'Midjourney',
+  ideogram: 'Ideogram',
+  stability: 'Stability AI',
+  recraft: 'Recraft',
+  runway: 'Runway',
+  kling: 'Kling AI',
+  luma: 'Luma AI',
+  bytedance: 'ByteDance Seed',
+  wan: 'Wan AI',
+  hailuo: 'Hailuo AI',
+  suno: 'Suno AI',
+  elevenlabs: 'ElevenLabs',
+  xkiro: 'Xkiro',
+  groq: 'Groq',
+  together: 'Together AI',
+  perplexity: 'Perplexity',
+  allenai: 'AllenAI',
+  nousresearch: 'Nous Research',
+  'arcee-ai': 'Arcee AI',
+  ai21: 'AI21 Labs',
+  '01-ai': '01.AI / StepFun',
+  huggingface: 'HuggingFace',
+  venice: 'Venice / Dolphin',
+  inception: 'Inception / Sarvam',
   yuianai: 'Cerra Special',
-  openrouter: 'Auto Router',
+  openrouter: 'OpenRouter',
   other: 'Lainnya',
 };
 

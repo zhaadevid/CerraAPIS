@@ -43,6 +43,31 @@ const XAI_LOGO_URL = '/assets/logos/xai.svg';
 const XIAOMI_LOGO_URL = '/assets/logos/xiaomi.svg';
 const AMAZON_LOGO_URL = '/assets/logos/amazon.svg';
 const OPENROUTER_LOGO_URL = '/assets/logos/openrouter.svg';
+const FLUX_LOGO_URL = '/assets/logos/flux.svg';
+const MIDJOURNEY_LOGO_URL = '/assets/logos/midjourney.svg';
+const IDEOGRAM_LOGO_URL = '/assets/logos/ideogram.svg';
+const STABILITY_LOGO_URL = '/assets/logos/stability.svg';
+const RECRAFT_LOGO_URL = '/assets/logos/recraft.svg';
+const RUNWAY_LOGO_URL = '/assets/logos/runway.svg';
+const KLING_LOGO_URL = '/assets/logos/kling.svg';
+const LUMA_LOGO_URL = '/assets/logos/luma.svg';
+const BYTEDANCE_LOGO_URL = '/assets/logos/bytedance.svg';
+const WAN_LOGO_URL = '/assets/logos/wan.svg';
+const HAILUO_LOGO_URL = '/assets/logos/hailuo.svg';
+const SUNO_LOGO_URL = '/assets/logos/suno.svg';
+const ELEVENLABS_LOGO_URL = '/assets/logos/elevenlabs.svg';
+const XKIRO_LOGO_URL = '/assets/logos/xkiro.svg';
+const GROQ_LOGO_URL = '/assets/logos/groq.svg';
+const TOGETHER_LOGO_URL = '/assets/logos/together.svg';
+const PERPLEXITY_LOGO_URL = '/assets/logos/perplexity.svg';
+const BAICHUAN_LOGO_URL = '/assets/logos/baichuan.svg';
+const ALLENAI_LOGO_URL = '/assets/logos/allenai.svg';
+const NOUS_LOGO_URL = '/assets/logos/nous.svg';
+const ARCEE_LOGO_URL = '/assets/logos/arcee.svg';
+const AI21_LOGO_URL = '/assets/logos/ai21.svg';
+const HUGGINGFACE_LOGO_URL = '/assets/logos/huggingface.svg';
+const VENICE_LOGO_URL = '/assets/logos/venice.svg';
+const SARVAM_LOGO_URL = '/assets/logos/sarvam.svg';
 
 function normalize(raw?: string): string {
   return (raw || '').toLowerCase().replace(/^~+/, '').trim();
@@ -109,9 +134,11 @@ export function ProviderLogo({
     );
   }
 
-  // Gemini & Google group mark
+  // Gemini & Google group mark (includes Imagen / Veo)
   if (
     id.includes('gemini') ||
+    id.includes('imagen') ||
+    id.includes('veo') ||
     key.includes('gemini') ||
     key === 'google' ||
     id.startsWith('google/') ||
@@ -589,6 +616,231 @@ export function ProviderLogo({
           <path d="M2 8.5 4.8 12 2 15.5" />
           <circle cx="14.8" cy="11.4" r="1" fill="currentColor" stroke="none" />
         </svg>
+      </span>
+    );
+  }
+
+  // Black Forest Labs / FLUX
+  if (key.includes('black-forest') || key === 'bfl' || key.includes('flux') || id.includes('flux') || id.includes('black-forest')) {
+    return (
+      <span className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-[#111113] shadow-sm`} title="FLUX / Black Forest Labs">
+        <img src={FLUX_LOGO_URL} alt="FLUX" draggable={false} className="h-full w-full object-cover" />
+      </span>
+    );
+  }
+
+  // Midjourney
+  if (key.includes('midjourney') || id.includes('midjourney')) {
+    return (
+      <span className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-[#0B1220] shadow-sm`} title="Midjourney">
+        <img src={MIDJOURNEY_LOGO_URL} alt="Midjourney" draggable={false} className="h-full w-full object-cover" />
+      </span>
+    );
+  }
+
+  // Ideogram
+  if (key.includes('ideogram') || id.includes('ideogram')) {
+    return (
+      <span className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-[#16161A] shadow-sm`} title="Ideogram">
+        <img src={IDEOGRAM_LOGO_URL} alt="Ideogram" draggable={false} className="h-full w-full object-cover" />
+      </span>
+    );
+  }
+
+  // Stability AI / Stable Diffusion
+  if (key.includes('stability') || id.includes('stability') || id.includes('stable-diffusion') || id.includes('sdxl') || id.includes('sd3')) {
+    return (
+      <span className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-[#1E1B4B] shadow-sm`} title="Stability AI">
+        <img src={STABILITY_LOGO_URL} alt="Stability AI" draggable={false} className="h-full w-full object-cover" />
+      </span>
+    );
+  }
+
+  // Recraft
+  if (key.includes('recraft') || id.includes('recraft')) {
+    return (
+      <span className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-[#111827] shadow-sm`} title="Recraft">
+        <img src={RECRAFT_LOGO_URL} alt="Recraft" draggable={false} className="h-full w-full object-cover" />
+      </span>
+    );
+  }
+
+  // Runway
+  if (key.includes('runway') || id.includes('runway')) {
+    return (
+      <span className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-[#09090B] shadow-sm`} title="Runway">
+        <img src={RUNWAY_LOGO_URL} alt="Runway" draggable={false} className="h-full w-full object-cover" />
+      </span>
+    );
+  }
+
+  // Kling AI
+  if (key.includes('kling') || key.includes('kwaivgi') || id.includes('kling') || id.includes('kwaivgi')) {
+    return (
+      <span className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-[#071514] shadow-sm`} title="Kling AI">
+        <img src={KLING_LOGO_URL} alt="Kling AI" draggable={false} className="h-full w-full object-cover" />
+      </span>
+    );
+  }
+
+  // Luma AI
+  if (key.includes('luma') || id.includes('luma')) {
+    return (
+      <span className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-[#0B1021] shadow-sm`} title="Luma AI">
+        <img src={LUMA_LOGO_URL} alt="Luma AI" draggable={false} className="h-full w-full object-cover" />
+      </span>
+    );
+  }
+
+  // ByteDance / Seedream / Seedance / Doubao
+  if (key.includes('bytedance') || id.includes('bytedance') || id.includes('seedream') || id.includes('seedance') || id.includes('doubao')) {
+    return (
+      <span className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-white shadow-sm ${lightRing}`} title="ByteDance Seed">
+        <img src={BYTEDANCE_LOGO_URL} alt="ByteDance" draggable={false} className="h-full w-full object-cover" />
+      </span>
+    );
+  }
+
+  // Wan AI
+  if (key === 'wan' || id.includes('wan-ai') || id.includes('wanx') || /wan[-_.]?\d/.test(id)) {
+    return (
+      <span className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-[#0F172A] shadow-sm`} title="Wan AI">
+        <img src={WAN_LOGO_URL} alt="Wan AI" draggable={false} className="h-full w-full object-cover" />
+      </span>
+    );
+  }
+
+  // Hailuo AI
+  if (key.includes('hailuo') || id.includes('hailuo')) {
+    return (
+      <span className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-[#18121E] shadow-sm`} title="Hailuo AI">
+        <img src={HAILUO_LOGO_URL} alt="Hailuo AI" draggable={false} className="h-full w-full object-cover" />
+      </span>
+    );
+  }
+
+  // Suno / Udio Music AI
+  if (key.includes('suno') || key.includes('udio') || id.includes('suno') || id.includes('udio')) {
+    return (
+      <span className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-[#141416] shadow-sm`} title="Suno AI">
+        <img src={SUNO_LOGO_URL} alt="Suno AI" draggable={false} className="h-full w-full object-cover" />
+      </span>
+    );
+  }
+
+  // ElevenLabs
+  if (key.includes('elevenlabs') || id.includes('elevenlabs')) {
+    return (
+      <span className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-white shadow-sm ${lightRing}`} title="ElevenLabs">
+        <img src={ELEVENLABS_LOGO_URL} alt="ElevenLabs" draggable={false} className="h-full w-full object-cover" />
+      </span>
+    );
+  }
+
+  // Xkiro
+  if (key.includes('xkiro') || id.includes('xkiro')) {
+    return (
+      <span className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-[#041E17] shadow-sm`} title="Xkiro">
+        <img src={XKIRO_LOGO_URL} alt="Xkiro" draggable={false} className="h-full w-full object-cover" />
+      </span>
+    );
+  }
+
+  // Groq
+  if (key === 'groq' || id.startsWith('groq/')) {
+    return (
+      <span className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-[#F55036] shadow-sm`} title="Groq">
+        <img src={GROQ_LOGO_URL} alt="Groq" draggable={false} className="h-full w-full object-cover" />
+      </span>
+    );
+  }
+
+  // Together AI
+  if (key.includes('together') || id.includes('together')) {
+    return (
+      <span className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-[#0F172A] shadow-sm`} title="Together AI">
+        <img src={TOGETHER_LOGO_URL} alt="Together AI" draggable={false} className="h-full w-full object-cover" />
+      </span>
+    );
+  }
+
+  // Perplexity / Sonar
+  if (key.includes('perplexity') || id.includes('perplexity') || id.includes('sonar')) {
+    return (
+      <span className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-[#0F1E24] shadow-sm`} title="Perplexity">
+        <img src={PERPLEXITY_LOGO_URL} alt="Perplexity" draggable={false} className="h-full w-full object-cover" />
+      </span>
+    );
+  }
+
+  // 01.AI / StepFun / Baidu Ernie / Baichuan
+  if (key.includes('01-ai') || key.includes('stepfun') || key.includes('baidu') || id.includes('step-') || id.includes('ernie') || id.includes('yi-')) {
+    return (
+      <span className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-[#1E293B] shadow-sm`} title="01.AI / StepFun">
+        <img src={BAICHUAN_LOGO_URL} alt="01.AI" draggable={false} className="h-full w-full object-cover" />
+      </span>
+    );
+  }
+
+  // AllenAI / Olmo
+  if (key.includes('allenai') || id.includes('allenai') || id.includes('olmo') || id.includes('molmo')) {
+    return (
+      <span className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-[#0F4C81] shadow-sm`} title="AllenAI">
+        <img src={ALLENAI_LOGO_URL} alt="AllenAI" draggable={false} className="h-full w-full object-cover" />
+      </span>
+    );
+  }
+
+  // Nous Research / Hermes
+  if (key.includes('nous') || id.includes('nous') || id.includes('hermes')) {
+    return (
+      <span className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-[#18181B] shadow-sm`} title="Nous Research">
+        <img src={NOUS_LOGO_URL} alt="Nous Research" draggable={false} className="h-full w-full object-cover" />
+      </span>
+    );
+  }
+
+  // Arcee AI
+  if (key.includes('arcee') || id.includes('arcee') || id.includes('trinity')) {
+    return (
+      <span className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-[#0B132B] shadow-sm`} title="Arcee AI">
+        <img src={ARCEE_LOGO_URL} alt="Arcee AI" draggable={false} className="h-full w-full object-cover" />
+      </span>
+    );
+  }
+
+  // AI21 Labs / Jamba
+  if (key.includes('ai21') || id.includes('ai21') || id.includes('jamba')) {
+    return (
+      <span className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-[#311042] shadow-sm`} title="AI21 Labs">
+        <img src={AI21_LOGO_URL} alt="AI21" draggable={false} className="h-full w-full object-cover" />
+      </span>
+    );
+  }
+
+  // HuggingFace
+  if (key.includes('huggingface') || id.startsWith('hf/')) {
+    return (
+      <span className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-[#FFFBEB] shadow-sm ${lightRing}`} title="HuggingFace">
+        <img src={HUGGINGFACE_LOGO_URL} alt="HuggingFace" draggable={false} className="h-full w-full object-cover" />
+      </span>
+    );
+  }
+
+  // Venice / Dolphin
+  if (key.includes('venice') || id.includes('venice') || id.includes('dolphin')) {
+    return (
+      <span className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-[#111827] shadow-sm`} title="Venice AI">
+        <img src={VENICE_LOGO_URL} alt="Venice AI" draggable={false} className="h-full w-full object-cover" />
+      </span>
+    );
+  }
+
+  // Inception / Mercury / Sarvam
+  if (key.includes('inception') || key.includes('sarvam') || id.includes('mercury') || id.includes('sarvam')) {
+    return (
+      <span className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden bg-[#0C1427] shadow-sm`} title="Inception / Sarvam">
+        <img src={SARVAM_LOGO_URL} alt="Inception" draggable={false} className="h-full w-full object-cover" />
       </span>
     );
   }
