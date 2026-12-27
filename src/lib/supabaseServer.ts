@@ -1,4 +1,9 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import {
+  UNVERIFIED_FREE_TOKENS_LIMIT,
+  VERIFIED_FREE_TOKENS_LIMIT,
+  TELEGRAM_BONUS_TOKENS_LIMIT,
+} from './constants';
 
 let cachedAdmin: SupabaseClient | null = null;
 let cachedKey = '';
@@ -155,9 +160,8 @@ export async function findSupabaseUserByEmail(
   return (data as SupabaseUserRow | null) ?? null;
 }
 
-export const UNVERIFIED_FREE_TOKENS_LIMIT = 500_000;
-export const VERIFIED_FREE_TOKENS_LIMIT = 1_000_000;
-export const TELEGRAM_BONUS_TOKENS = 20_000_000;
+export { UNVERIFIED_FREE_TOKENS_LIMIT, VERIFIED_FREE_TOKENS_LIMIT };
+export const TELEGRAM_BONUS_TOKENS = TELEGRAM_BONUS_TOKENS_LIMIT;
 export const FREE_TOKEN_RESET_INTERVAL_MS = 12 * 60 * 60 * 1000;
 
 export interface SupabaseWalletRow {

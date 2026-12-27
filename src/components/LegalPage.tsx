@@ -2,6 +2,7 @@ import { useEffect } from 'react';
 import { ArrowLeft, FileText, Shield } from 'lucide-react';
 import type { Language } from '../lib/types';
 import { CERRA_LOGO_URL } from '../lib/assets';
+import { WHATSAPP_CHANNEL_URL, TELEGRAM_CHANNEL_URL } from '../lib/constants';
 
 export type LegalPageType = 'terms' | 'privacy';
 
@@ -11,8 +12,6 @@ interface LegalPageProps {
   onBack: () => void;
 }
 
-const WHATSAPP_CHANNEL_URL = 'https://whatsapp.com/channel/0029VbEa3SEICVfkmJ2Rru2X';
-const TELEGRAM_CHANNEL_URL = 'https://t.me/cerrapi';
 
 export function LegalPage({ type, language, onBack }: LegalPageProps) {
   const isTerms = type === 'terms';

@@ -1,9 +1,16 @@
 import type { CerraState, DailySpendPoint, ActiveSession } from './types';
+import {
+  UNVERIFIED_FREE_TOKENS_LIMIT,
+  VERIFIED_FREE_TOKENS_LIMIT,
+  TELEGRAM_BONUS_TOKENS_LIMIT,
+} from './constants';
 
 export const PAYG_AVG_RATE_PER_1K_IDR = 67.5;
-export const UNVERIFIED_FREE_TOKENS_LIMIT = 500_000;
-export const VERIFIED_FREE_TOKENS_LIMIT = 1_000_000;
-export const TELEGRAM_BONUS_TOKENS_LIMIT = 20_000_000;
+export {
+  UNVERIFIED_FREE_TOKENS_LIMIT,
+  VERIFIED_FREE_TOKENS_LIMIT,
+  TELEGRAM_BONUS_TOKENS_LIMIT,
+};
 
 export interface UiPrefs {
   language: 'id' | 'en';

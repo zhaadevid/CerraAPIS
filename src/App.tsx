@@ -19,6 +19,11 @@ import {
   getTodayDateKey,
   syncDailySpendWindow,
 } from './lib/store';
+import {
+  TELEGRAM_BONUS_TOKENS_LIMIT,
+  UNVERIFIED_FREE_TOKENS_LIMIT,
+  VERIFIED_FREE_TOKENS_LIMIT,
+} from './lib/constants';
 import { ScreenSkeleton } from './components/ScreenSkeleton';
 import { LandingPage } from './components/LandingPage';
 import type { AuthSuccessPayload } from './components/AuthPage';
@@ -692,11 +697,11 @@ export default function App() {
     const nextFreeLimit =
       typeof wallet.freeTokensLimit === 'number' && wallet.freeTokensLimit > 0
         ? nextVerified
-          ? Math.max(wallet.freeTokensLimit, 1_000_000)
+          ? Math.max(wallet.freeTokensLimit, VERIFIED_FREE_TOKENS_LIMIT)
           : wallet.freeTokensLimit
         : nextVerified
-        ? 1_000_000
-        : prev.freeTokensLimit || 500_000;
+        ? VERIFIED_FREE_TOKENS_LIMIT
+        : prev.freeTokensLimit || UNVERIFIED_FREE_TOKENS_LIMIT;
     const nextFreeRemaining =
       typeof wallet.freeTokensRemaining === 'number' && Number.isFinite(wallet.freeTokensRemaining)
         ? Math.max(0, wallet.freeTokensRemaining)
@@ -726,7 +731,7 @@ export default function App() {
       bonusTokensLimit:
         typeof wallet.bonusTokensLimit === 'number'
           ? wallet.bonusTokensLimit
-          : prev.bonusTokensLimit ?? 20_000_000,
+          : prev.bonusTokensLimit ?? TELEGRAM_BONUS_TOKENS_LIMIT,
       bonusTokensClaimed:
         keepVerifiedOnFallback
           ? true

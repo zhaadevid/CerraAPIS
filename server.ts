@@ -63,6 +63,7 @@ import {
   type SupabasePromoCodeRow,
   type SupabaseWalletRow,
 } from './src/lib/supabaseServer.ts';
+import { CERRA_API_BASE_URL } from './src/lib/constants.ts';
 
 dotenv.config();
 
@@ -200,7 +201,7 @@ app.use((req, res, next) => {
       ok: true,
       service: 'Cerra API',
       url: 'https://cerrapi.web.id',
-      baseUrl: 'https://api.cerrapi.web.id/v1',
+      baseUrl: CERRA_API_BASE_URL,
       endpoints: [
         'GET /v1/models',
         'GET /v1/models/:id',

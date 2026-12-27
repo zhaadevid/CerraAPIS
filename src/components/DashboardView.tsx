@@ -18,6 +18,10 @@ import {
   formatRelativeDate,
   formatTokens,
 } from '../lib/store';
+import {
+  WHATSAPP_CHANNEL_URL,
+  TELEGRAM_CHANNEL_URL,
+} from '../lib/constants';
 import { SpendChart } from './SpendChart';
 import { ProviderLogo } from './ProviderLogo';
 
@@ -42,9 +46,6 @@ interface RecentModelActivity {
   timestamp: string | null;
   requests?: number;
 }
-
-const WHATSAPP_CHANNEL_URL = 'https://whatsapp.com/channel/0029VbEa3SEICVfkmJ2Rru2X';
-const TELEGRAM_CHANNEL_URL = 'https://t.me/cerrapi';
 
 function formatResetCountdown(resetAtIso: string | undefined, lang: 'id' | 'en'): string {
   if (!resetAtIso) {

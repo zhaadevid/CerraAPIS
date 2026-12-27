@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import type { Language } from '../lib/types';
 import { CodeBlock } from './CodeBlock';
+import { CERRA_API_BASE_URL as BASE_URL } from '../lib/constants';
 
 interface DocsViewProps {
   language: Language;
@@ -24,7 +25,6 @@ interface DocsViewProps {
 
 type CodeLang = 'curl' | 'node' | 'python' | 'openai' | 'php';
 
-const BASE_URL = 'https://api.cerrapi.web.id/v1';
 const SAMPLE_MODEL = 'qwen/qwen3.8-max';
 
 export function DocsView({ language, onBack }: DocsViewProps) {
