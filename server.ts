@@ -83,7 +83,8 @@ app.use((req, res, next) => {
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
 
   const p = (req.path || '/').toLowerCase();
-  const isGatewayApi = p.startsWith('/api/v1/') || p.startsWith('/v1/') || p === '/v1';
+  const isGatewayApi =
+    p.startsWith('/api/v1/') || p.startsWith('/v1/') || p === '/v1' || p.startsWith('/__clerk');
   if (!isGatewayApi) {
     res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
   }
@@ -214,15 +215,30 @@ app.use(
         '').trim();
 
     const forwardHeaders = new Headers();
+    const STRIP_PROXY_HEADERS = new Set([
+      'host',
+      'connection',
+      'keep-alive',
+      'transfer-encoding',
+      'upgrade',
+      'content-length',
+      'accept-encoding',
+      'cdn-loop',
+      'cf-ray',
+      'cf-visitor',
+      'cf-connecting-ip',
+      'cf-ipcountry',
+      'true-client-ip',
+      'x-forwarded-host',
+      'x-forwarded-proto',
+      'x-forwarded-port',
+      'x-forwarded-for',
+      'x-real-ip',
+    ]);
     for (const [k, v] of Object.entries(req.headers)) {
       if (!v) continue;
       const lower = k.toLowerCase();
-      if (
-        lower === 'host' ||
-        lower === 'connection' ||
-        lower === 'content-length' ||
-        lower === 'accept-encoding'
-      ) {
+      if (STRIP_PROXY_HEADERS.has(lower)) {
         continue;
       }
       forwardHeaders.set(k, Array.isArray(v) ? v.join(', ') : v);
@@ -5915,26 +5931,46 @@ app.post('/api/auth/login', async (req, res) => {
   });
 });
 
-function getExpectedClerkIssuerHostname(): string | null {
-  const explicit = process.env.CLERK_ISSUER?.trim();
-  if (explicit) {
+function getAllowedClerkIssuerHostnames(req: express.Request): Set<string> {
+  const hosts = new Set<string>();
+  const addUrlHost = (raw?: string | null) => {
+    const val = raw?.trim();
+    if (!val) return;
     try {
-      return new URL(explicit).hostname.toLowerCase();
+      const parsed = new URL(val.includes('://') ? val : `https://${val}`);
+      const h = parsed.hostname.toLowerCase();
+      if (h) hosts.add(h);
     } catch {
-      return null;
+      // Ignore invalid host string
+    }
+  };
+
+  addUrlHost(process.env.CLERK_ISSUER);
+  addUrlHost(process.env.VITE_CLERK_PROXY_URL);
+  addUrlHost(process.env.APP_URL);
+
+  const reqHost = (req.header('x-forwarded-host')?.split(',')[0] || req.header('host') || '')
+    .trim()
+    .toLowerCase()
+    .split(':')[0];
+  if (reqHost) hosts.add(reqHost);
+
+  const pubKey = process.env.VITE_CLERK_PUBLISHABLE_KEY?.trim();
+  if (pubKey) {
+    const parts = pubKey.split('_');
+    const encoded = parts.slice(2).join('_');
+    if (encoded) {
+      try {
+        const decoded = Buffer.from(encoded, 'base64').toString('utf8').replace(/\$$/, '').trim().toLowerCase();
+        if (decoded) hosts.add(decoded);
+      } catch {
+        // Ignore malformed publishable key
+      }
     }
   }
-  const pubKey = process.env.VITE_CLERK_PUBLISHABLE_KEY?.trim();
-  if (!pubKey) return null;
-  const parts = pubKey.split('_');
-  const encoded = parts.slice(2).join('_');
-  if (!encoded) return null;
-  try {
-    const decoded = Buffer.from(encoded, 'base64').toString('utf8').replace(/\$$/, '').trim().toLowerCase();
-    return decoded || null;
-  } catch {
-    return null;
-  }
+
+  hosts.add('cerrapi.web.id');
+  return hosts;
 }
 
 const CLERK_JWKS_CACHE_TTL_MS = 10 * 60_000;
@@ -6008,20 +6044,25 @@ async function verifyClerkJwtAndFetchUser(
     return { ok: false, status: 401, error: 'Sesi Clerk tidak valid atau kedaluwarsa.' };
   }
 
-  const expectedIssuerHost = getExpectedClerkIssuerHostname();
+  const allowedIssuerHosts = getAllowedClerkIssuerHostnames(req);
   if (payloadJson.iss) {
     try {
       const issUrl = new URL(payloadJson.iss);
-      if (issUrl.protocol !== 'https:') {
+      if (issUrl.protocol !== 'https:' && issUrl.hostname.toLowerCase() !== 'localhost' && issUrl.hostname !== '127.0.0.1') {
         return { ok: false, status: 401, error: 'Issuer token Clerk tidak valid.' };
       }
-      if (expectedIssuerHost && issUrl.hostname.toLowerCase() !== expectedIssuerHost) {
+      const issHost = issUrl.hostname.toLowerCase();
+      if (
+        allowedIssuerHosts.size > 0 &&
+        !allowedIssuerHosts.has(issHost) &&
+        !issHost.endsWith('.cerrapi.web.id')
+      ) {
         return { ok: false, status: 401, error: 'Issuer token Clerk tidak sesuai.' };
       }
     } catch {
       return { ok: false, status: 401, error: 'Issuer token Clerk tidak valid.' };
     }
-  } else if (expectedIssuerHost) {
+  } else if (allowedIssuerHosts.size > 0) {
     return { ok: false, status: 401, error: 'Issuer token Clerk tidak ditemukan.' };
   }
 
@@ -6031,11 +6072,13 @@ async function verifyClerkJwtAndFetchUser(
       const reqHost = (req.header('x-forwarded-host')?.split(',')[0] || req.header('host') || '').trim().toLowerCase().split(':')[0];
       const azpHost = azpUrl.hostname.toLowerCase();
       const allowedAzp =
+        allowedIssuerHosts.has(azpHost) ||
         azpHost === reqHost ||
         azpHost === 'cerrapi.web.id' ||
         azpHost.endsWith('.cerrapi.web.id') ||
         azpHost === 'localhost' ||
         azpHost === '127.0.0.1' ||
+        azpHost.endsWith('.onrender.com') ||
         azpHost.endsWith('.run.app');
       if (!allowedAzp) {
         return { ok: false, status: 401, error: 'Authorized party token Clerk tidak diizinkan.' };
