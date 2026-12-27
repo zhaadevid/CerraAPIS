@@ -43,7 +43,6 @@ const XAI_LOGO_URL = '/assets/logos/xai.svg';
 const XIAOMI_LOGO_URL = '/assets/logos/xiaomi.svg';
 const AMAZON_LOGO_URL = '/assets/logos/amazon.svg';
 const OPENROUTER_LOGO_URL = '/assets/logos/openrouter.svg';
-const STEALTH_LOGO_URL = '/assets/logos/stealth.svg';
 
 function normalize(raw?: string): string {
   return (raw || '').toLowerCase().replace(/^~+/, '').trim();
@@ -535,10 +534,10 @@ export function ProviderLogo({
         title="Stealth"
       >
         <img
-          src={STEALTH_LOGO_URL}
+          src={OPENROUTER_LOGO_URL}
           alt="Stealth"
           draggable={false}
-          className="h-full w-full object-contain"
+          className="h-full w-full object-contain invert brightness-200"
         />
       </span>
     );
