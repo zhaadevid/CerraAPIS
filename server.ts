@@ -4685,10 +4685,11 @@ async function sendTelegramBotMessage(chatId: number | string, text: string): Pr
       signal: AbortSignal.timeout(8000),
     });
     if (!res.ok) {
-      console.warn('Telegram sendMessage failed:', res.status);
+      const errText = await res.text().catch(() => '');
+      console.warn('Telegram sendMessage failed:', res.status, errText.slice(0, 200));
     }
-  } catch {
-    // Non-fatal Telegram delivery failure
+  } catch (err) {
+    console.warn('Telegram sendMessage error:', err instanceof Error ? err.message : err);
   }
 }
 
@@ -4769,9 +4770,36 @@ async function processTelegramUpdate(update: TelegramUpdatePayload): Promise<voi
   const text = typeof msg?.text === 'string' ? msg.text.trim() : '';
   if (!chatId || !tgUserIdRaw || !text) return;
 
-  // Support both "/start <token>" and "/start@BotName <token>"
+  // Support "/start", "/start <token>", "/start@BotName <token>", and reply helpfully to other messages
   const cmdMatch = /^\/start(?:@[A-Za-z0-9_]+)?(?:\s+([A-Za-z0-9_-]{1,64}))?$/i.exec(text);
-  if (!cmdMatch) return;
+  if (!cmdMatch) {
+    const telegramUserIdCheck = String(tgUserIdRaw).trim();
+    if (isSupabaseConfigured()) {
+      const checkOutcome = await completeSupabaseTelegramVerification({
+        verifyToken: '',
+        telegramUserId: telegramUserIdCheck,
+        telegramUsername: msg?.from?.username ? String(msg.from.username).trim() : null,
+      }).catch(() => null);
+      if (checkOutcome?.status === 'already_verified' || checkOutcome?.status === 'verified') {
+        await sendTelegramBotMessage(
+          chatId,
+          '✅ Akun Telegram Anda sudah terverifikasi dengan Cerra API.\nBuka https://cerrapi.web.id/dashboard untuk melihat saldo token Anda.'
+        );
+        return;
+      }
+    } else if (isLocalTelegramUserVerified(telegramUserIdCheck)) {
+      await sendTelegramBotMessage(
+        chatId,
+        '✅ Akun Telegram Anda sudah terverifikasi dengan Cerra API.\nBuka https://cerrapi.web.id/dashboard untuk melihat saldo token Anda.'
+      );
+      return;
+    }
+    await sendTelegramBotMessage(
+      chatId,
+      'Halo! Saya bot verifikasi Cerra API.\n\nUntuk memverifikasi akun dan klaim bonus 20.000.000 Token:\n1. Masuk ke https://cerrapi.web.id/dashboard\n2. Klik tombol "Verifikasi Telegram"\n3. Tekan Start dari tautan bot yang diberikan.'
+    );
+    return;
+  }
 
   const telegramUserId = String(tgUserIdRaw).trim();
   const telegramUsername = msg?.from?.username ? String(msg.from.username).trim() : null;
@@ -5063,8 +5091,15 @@ app.post('/api/telegram/start-verification', async (req, res) => {
   });
 });
 
+function resolveTelegramWebhookSecret(): string {
+  const raw = process.env.TELEGRAM_WEBHOOK_SECRET?.trim() || '';
+  if (!raw) return '';
+  if (/^[A-Za-z0-9_-]{1,256}$/.test(raw)) return raw;
+  return crypto.createHash('sha256').update(`tg_webhook:${raw}`).digest('base64url');
+}
+
 app.post('/api/telegram/webhook', async (req, res) => {
-  const webhookSecret = process.env.TELEGRAM_WEBHOOK_SECRET?.trim();
+  const webhookSecret = resolveTelegramWebhookSecret();
   if (webhookSecret) {
     const provided = req.header('x-telegram-bot-api-secret-token')?.trim() || '';
     const expectedBuf = Buffer.from(webhookSecret, 'utf8');
@@ -5073,6 +5108,7 @@ app.post('/api/telegram/webhook', async (req, res) => {
       expectedBuf.length !== providedBuf.length ||
       !crypto.timingSafeEqual(expectedBuf, providedBuf)
     ) {
+      console.warn('[Telegram] Rejected webhook call due to mismatched x-telegram-bot-api-secret-token.');
       res.status(401).json({ error: 'Invalid Telegram webhook secret.' });
       return;
     }
@@ -5147,31 +5183,26 @@ async function startTelegramBotPollerIfNeeded(): Promise<void> {
 
     const currentWebhookUrl = (infoJson.result?.url || '').trim();
     if (desiredWebhookUrl) {
-      if (currentWebhookUrl !== desiredWebhookUrl) {
-        const webhookSecret = process.env.TELEGRAM_WEBHOOK_SECRET?.trim();
-        const setRes = await fetch(`https://api.telegram.org/bot${botToken}/setWebhook`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal: AbortSignal.timeout(8000),
-          body: JSON.stringify({
-            url: desiredWebhookUrl,
-            allowed_updates: ['message'],
-            ...(webhookSecret ? { secret_token: webhookSecret } : {}),
-          }),
-        });
-        const setJson = (await setRes.json().catch(() => null)) as {
-          ok?: boolean;
-          description?: string;
-        } | null;
-        if (setJson?.ok) {
-          console.log(`Telegram bot @${username} webhook configured: ${desiredWebhookUrl}`);
-          return;
-        }
-        console.warn('Telegram setWebhook failed:', setJson?.description || setRes.status);
-      } else {
-        console.log(`Telegram bot @${username} using webhook mode.`);
+      const webhookSecret = resolveTelegramWebhookSecret();
+      const setRes = await fetch(`https://api.telegram.org/bot${botToken}/setWebhook`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(8000),
+        body: JSON.stringify({
+          url: desiredWebhookUrl,
+          allowed_updates: ['message'],
+          secret_token: webhookSecret,
+        }),
+      });
+      const setJson = (await setRes.json().catch(() => null)) as {
+        ok?: boolean;
+        description?: string;
+      } | null;
+      if (setJson?.ok) {
+        console.log(`Telegram bot @${username} webhook active: ${desiredWebhookUrl}`);
         return;
       }
+      console.warn('Telegram setWebhook failed:', setJson?.description || setRes.status);
     }
 
     if (currentWebhookUrl) {
