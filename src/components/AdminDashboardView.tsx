@@ -531,7 +531,7 @@ function ClerkAdminAuthGate({
     const dest = '/role/admin';
     return (
       <>
-        <ScreenSkeleton label="Memverifikasi akun Google Admin..." />
+        <ScreenSkeleton page="admin" label="Memverifikasi akun Google Admin..." />
         <HandleSSOCallback
           navigateToApp={() => {
             clearAdminSsoFlagCookie();
@@ -1425,7 +1425,7 @@ export function AdminDashboardView() {
   const activeNav = SIDEBAR_ITEMS.find((i) => i.key === section) ?? SIDEBAR_ITEMS[0];
 
   if (authChecking) {
-    return <ScreenSkeleton />;
+    return <ScreenSkeleton page="admin" />;
   }
 
   if (signingOutClerk) {

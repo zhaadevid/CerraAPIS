@@ -10,11 +10,15 @@ const clerkPublishableKey =
     : '';
 
 if (typeof document !== 'undefined') {
-  const existingCanonical = document.querySelector('link[rel="canonical"]');
-  if (!existingCanonical) {
+  const path = (window.location.pathname || '/').toLowerCase().replace(/\/+$/, '') || '/';
+  const canonicalPath = path === '/terms' || path === '/privacy' ? path : '/';
+  const existingCanonical = document.querySelector<HTMLLinkElement>('link[rel="canonical"]');
+  if (existingCanonical) {
+    existingCanonical.href = `https://cerrapi.web.id${canonicalPath}`;
+  } else {
     const canonical = document.createElement('link');
     canonical.rel = 'canonical';
-    canonical.href = `https://cerrapi.web.id${window.location.pathname || '/'}`;
+    canonical.href = `https://cerrapi.web.id${canonicalPath}`;
     document.head.appendChild(canonical);
   }
 }

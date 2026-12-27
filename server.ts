@@ -633,8 +633,21 @@ function recordInvalidApiKeyAttempt(ip: string): { locked: boolean; retryAfterSe
   return { locked: false, retryAfterSec: 0 };
 }
 
+app.get(['/api/health', '/health', '/healthz'], (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    ok: true,
+    status: 'ok',
+    timestamp: new Date().toISOString(),
+  });
+});
+
 app.use((req, res, next) => {
   const pathOnly = req.path || '/';
+  if (pathOnly === '/api/health' || pathOnly === '/health' || pathOnly === '/healthz') {
+    next();
+    return;
+  }
   if (!pathOnly.startsWith('/api/')) {
     next();
     return;
@@ -4936,6 +4949,28 @@ app.post('/api/telegram/webhook', async (req, res) => {
   res.json({ ok: true });
 });
 
+function getPublicWebhookBaseUrl(): string {
+  const candidates = [process.env.APP_URL, process.env.RENDER_EXTERNAL_URL];
+  for (const raw of candidates) {
+    const trimmed = (raw || '').trim().replace(/\/+$/, '');
+    if (!trimmed) continue;
+    try {
+      const parsed = new URL(trimmed);
+      if (
+        parsed.protocol === 'https:' &&
+        parsed.hostname !== 'localhost' &&
+        parsed.hostname !== '127.0.0.1' &&
+        !parsed.hostname.endsWith('.local')
+      ) {
+        return parsed.origin;
+      }
+    } catch {
+      // Ignore invalid URL
+    }
+  }
+  return '';
+}
+
 async function startTelegramBotPollerIfNeeded(): Promise<void> {
   const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
   if (!botToken) return;
@@ -4947,6 +4982,14 @@ async function startTelegramBotPollerIfNeeded(): Promise<void> {
     );
     return;
   }
+
+  const distIndexExists = fs.existsSync(path.resolve(__dirname, 'dist', 'index.html'));
+  const isProdRuntime =
+    process.env.NODE_ENV === 'production' ||
+    process.env.RENDER === 'true' ||
+    (distIndexExists && process.env.npm_lifecycle_event !== 'dev');
+  const publicOrigin = isProdRuntime ? getPublicWebhookBaseUrl() : '';
+  const desiredWebhookUrl = publicOrigin ? `${publicOrigin}/api/telegram/webhook` : '';
 
   try {
     const infoRes = await fetch(`https://api.telegram.org/bot${botToken}/getWebhookInfo`, {
@@ -4961,7 +5004,37 @@ async function startTelegramBotPollerIfNeeded(): Promise<void> {
       console.warn('Telegram getWebhookInfo failed:', infoJson?.description || infoRes.status);
       return;
     }
-    if (infoJson.result?.url) {
+
+    const currentWebhookUrl = (infoJson.result?.url || '').trim();
+    if (desiredWebhookUrl) {
+      if (currentWebhookUrl !== desiredWebhookUrl) {
+        const webhookSecret = process.env.TELEGRAM_WEBHOOK_SECRET?.trim();
+        const setRes = await fetch(`https://api.telegram.org/bot${botToken}/setWebhook`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(8000),
+          body: JSON.stringify({
+            url: desiredWebhookUrl,
+            allowed_updates: ['message'],
+            ...(webhookSecret ? { secret_token: webhookSecret } : {}),
+          }),
+        });
+        const setJson = (await setRes.json().catch(() => null)) as {
+          ok?: boolean;
+          description?: string;
+        } | null;
+        if (setJson?.ok) {
+          console.log(`Telegram bot @${username} webhook configured: ${desiredWebhookUrl}`);
+          return;
+        }
+        console.warn('Telegram setWebhook failed:', setJson?.description || setRes.status);
+      } else {
+        console.log(`Telegram bot @${username} using webhook mode.`);
+        return;
+      }
+    }
+
+    if (currentWebhookUrl) {
       // Webhook is active on Telegram — do not poll getUpdates to avoid 409 conflict
       console.log(`Telegram bot @${username} using webhook mode.`);
       return;
@@ -4977,6 +5050,7 @@ async function startTelegramBotPollerIfNeeded(): Promise<void> {
   console.log(`Telegram bot @${username} polling mode started.`);
   let offset = 0;
   let lastConflictWarnAt = 0;
+  let conflictStreak = 0;
   const pollLoop = async () => {
     while (true) {
       try {
@@ -4991,6 +5065,7 @@ async function startTelegramBotPollerIfNeeded(): Promise<void> {
           result?: TelegramUpdatePayload[];
         } | null;
         if (data?.ok && Array.isArray(data.result)) {
+          conflictStreak = 0;
           for (const upd of data.result) {
             if (typeof upd.update_id === 'number') {
               offset = Math.max(offset, upd.update_id + 1);
@@ -5001,15 +5076,28 @@ async function startTelegramBotPollerIfNeeded(): Promise<void> {
           }
         } else {
           const code = data?.error_code || res.status;
-          if ((code === 409 || code === 401) && Date.now() - lastConflictWarnAt > 60_000) {
-            lastConflictWarnAt = Date.now();
-            console.warn(
-              'Telegram getUpdates error:',
-              code,
-              data?.description || 'Check bot token or active webhook/instance.'
-            );
+          if (code === 409) {
+            conflictStreak += 1;
+            if (Date.now() - lastConflictWarnAt > 120_000) {
+              lastConflictWarnAt = Date.now();
+              console.warn(
+                'Telegram getUpdates paused (409 Conflict: another bot instance or webhook is active).'
+              );
+            }
+            const backoffMs = Math.min(300_000, 30_000 * Math.pow(2, Math.min(3, conflictStreak - 1)));
+            await new Promise((r) => setTimeout(r, backoffMs));
+          } else {
+            conflictStreak = 0;
+            if (code === 401 && Date.now() - lastConflictWarnAt > 120_000) {
+              lastConflictWarnAt = Date.now();
+              console.warn(
+                'Telegram getUpdates error:',
+                code,
+                data?.description || 'Check TELEGRAM_BOT_TOKEN.'
+              );
+            }
+            await new Promise((r) => setTimeout(r, 5000));
           }
-          await new Promise((r) => setTimeout(r, code === 409 ? 10_000 : 3000));
         }
       } catch {
         await new Promise((r) => setTimeout(r, 5000));
@@ -5019,7 +5107,6 @@ async function startTelegramBotPollerIfNeeded(): Promise<void> {
 
   void pollLoop();
 }
-void startTelegramBotPollerIfNeeded();
 
 // Multi-user server-side store fallback (used only when SUPABASE_URL / service key aren't set yet)
 const USERS_FILE = path.join(DATA_DIR, 'users.json');
@@ -12179,16 +12266,6 @@ app.get('/api/stats/live', async (_req, res) => {
   res.json(payload);
 });
 
-// Minimal health check endpoint for platform uptime monitors
-app.get('/api/health', (_req, res) => {
-  res.setHeader('Cache-Control', 'no-store');
-  res.json({
-    ok: true,
-    status: 'ok',
-    timestamp: new Date().toISOString(),
-  });
-});
-
 // Return JSON 404 for unknown API paths instead of falling through to SPA HTML
 app.all('/api/*', (_req, res) => {
   res.status(404).json({ error: 'Endpoint API tidak ditemukan.' });
@@ -12196,7 +12273,38 @@ app.all('/api/*', (_req, res) => {
 
 // Mount Vite in dev or serve dist in production
 async function startServer() {
-  const isProd = process.env.NODE_ENV === 'production';
+  const distPath = path.resolve(__dirname, 'dist');
+  const hasProdDist = fs.existsSync(path.join(distPath, 'index.html'));
+  const isProd =
+    process.env.NODE_ENV === 'production' ||
+    process.env.RENDER === 'true' ||
+    (hasProdDist && process.env.npm_lifecycle_event !== 'dev');
+
+  // Ensure search engines prioritize the root home page (/) over auth/app/admin routes
+  app.use((req, res, next) => {
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      const reqPath = (req.path || '/').toLowerCase().replace(/\/+$/, '') || '/';
+      if (reqPath === '/' || reqPath === '/terms' || reqPath === '/privacy') {
+        res.setHeader('X-Robots-Tag', 'index, follow');
+      } else if (
+        reqPath === '/login' ||
+        reqPath === '/signup' ||
+        reqPath === '/register' ||
+        reqPath === '/dashboard' ||
+        reqPath === '/models' ||
+        reqPath === '/chat' ||
+        reqPath === '/topup' ||
+        reqPath === '/profile' ||
+        reqPath === '/docs' ||
+        reqPath === '/apikeys' ||
+        reqPath === '/role/admin' ||
+        reqPath === '/sso-callback'
+      ) {
+        res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+      }
+    }
+    next();
+  });
 
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
@@ -12206,7 +12314,6 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(__dirname, 'dist');
     if (fs.existsSync(distPath)) {
       app.use(express.static(distPath));
       app.get('*', (req, res) => {
@@ -12240,6 +12347,9 @@ async function startServer() {
 
   const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Cerra API server listening on http://localhost:${PORT}`);
+    setTimeout(() => {
+      void startTelegramBotPollerIfNeeded();
+    }, 2000);
   });
   // Slowloris / hanging connection timeouts
   httpServer.headersTimeout = 30_000;

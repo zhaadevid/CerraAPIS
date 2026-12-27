@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import type { ApiKeyRecord, Language } from '../lib/types';
 import { formatRelativeDate } from '../lib/store';
+import { ApiKeysListSkeleton } from './ScreenSkeleton';
 
 interface ApiKeysViewProps {
   language: Language;
@@ -370,14 +371,7 @@ export function ApiKeysView({ language, onBack, onSessionExpired }: ApiKeysViewP
           )}
 
           {loading ? (
-            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-              {[0, 1, 2].map((i) => (
-                <div
-                  key={i}
-                  className="h-44 animate-pulse rounded-2xl border border-[#E2E4EC] bg-white"
-                />
-              ))}
-            </div>
+            <ApiKeysListSkeleton count={4} />
           ) : keys.length === 0 ? (
             <div className="flex flex-col items-center justify-center rounded-3xl border border-[#E2E4EC] bg-white px-6 py-20 text-center">
               <span className="flex h-14 w-14 items-center justify-center rounded-2xl bg-[#E6F0EC] text-[#064734]">

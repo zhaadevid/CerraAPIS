@@ -11,7 +11,6 @@ interface NotFoundPageProps {
 
 export function NotFoundPage({
   language,
-  authenticated,
   pathname,
   onGoHome,
 }: NotFoundPageProps) {
@@ -53,13 +52,7 @@ export function NotFoundPage({
           >
             <ArrowLeft className="cerra-back-icon h-4 w-4" />
             <span>
-              {authenticated
-                ? isEn
-                  ? 'Back to Dashboard'
-                  : 'Kembali ke Dashboard'
-                : isEn
-                ? 'Back to Home'
-                : 'Kembali ke Beranda'}
+              {isEn ? 'Back to Home' : 'Kembali ke Halaman Utama'}
             </span>
           </button>
         </div>

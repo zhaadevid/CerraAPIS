@@ -27,6 +27,7 @@ import {
   Cpu,
   BarChart3,
 } from 'lucide-react';
+import { ModelsGridSkeleton } from './ScreenSkeleton';
 import {
   ResponsiveContainer,
   AreaChart,
@@ -529,16 +530,7 @@ export function ModelsView({
       )}
 
       {/* Loading Skeleton Grid */}
-      {loading && (
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          {Array.from({ length: 8 }).map((_, i) => (
-            <div
-              key={i}
-              className="h-[252px] animate-pulse rounded-2xl bg-[#064734]/12"
-            />
-          ))}
-        </div>
-      )}
+      {loading && <ModelsGridSkeleton count={8} />}
 
       {/* Empty State */}
       {!loading && !error && data && data.items.length === 0 && (

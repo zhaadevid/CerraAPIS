@@ -19,19 +19,30 @@ import {
   getTodayDateKey,
   syncDailySpendWindow,
 } from './lib/store';
-import { SidebarNav } from './components/SidebarNav';
 import { ScreenSkeleton } from './components/ScreenSkeleton';
-import { DashboardView } from './components/DashboardView';
 import { LandingPage } from './components/LandingPage';
-import {
-  AuthPage,
-  ClerkAutoSessionSync,
-  ClerkSignOutListener,
-  isClerkEnabled,
-  type AuthSuccessPayload,
-} from './components/AuthPage';
+import type { AuthSuccessPayload } from './components/AuthPage';
 import type { LegalPageType } from './components/LegalPage';
 
+const isClerkEnabled =
+  typeof import.meta.env.VITE_CLERK_PUBLISHABLE_KEY === 'string' &&
+  import.meta.env.VITE_CLERK_PUBLISHABLE_KEY.trim().length > 0;
+
+const SidebarNav = lazy(() =>
+  import('./components/SidebarNav').then((m) => ({ default: m.SidebarNav }))
+);
+const DashboardView = lazy(() =>
+  import('./components/DashboardView').then((m) => ({ default: m.DashboardView }))
+);
+const AuthPage = lazy(() =>
+  import('./components/AuthPage').then((m) => ({ default: m.AuthPage }))
+);
+const ClerkAutoSessionSync = lazy(() =>
+  import('./components/AuthPage').then((m) => ({ default: m.ClerkAutoSessionSync }))
+);
+const ClerkSignOutListener = lazy(() =>
+  import('./components/AuthPage').then((m) => ({ default: m.ClerkSignOutListener }))
+);
 const ModelsView = lazy(() =>
   import('./components/ModelsView').then((m) => ({ default: m.ModelsView }))
 );
@@ -1158,10 +1169,10 @@ export default function App() {
       loggedOut: true,
     }));
     setFocusModel(null);
-    setAppView('auth');
+    setAppView('landing');
     setAuthMode('login');
     try {
-      window.history.replaceState(null, '', '/login');
+      window.history.replaceState(null, '', '/');
     } catch {
       // Ignore history restriction
     }
@@ -1375,7 +1386,58 @@ export default function App() {
       ? 'animate-cerra-left'
       : 'animate-cerra-up';
 
-  const routeFallback = <ScreenSkeleton />;
+  const routeFallback = (
+    <ScreenSkeleton
+      page={
+        appView === 'auth'
+          ? 'auth'
+          : appView === 'terms' || appView === 'privacy'
+          ? 'legal'
+          : activeTab
+      }
+    />
+  );
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || isAdminPortalLocation()) return;
+    if (appView === 'terms' || appView === 'privacy') return;
+    if (resetFlow) {
+      document.title = 'Reset Password — Cerra API';
+      return;
+    }
+    if (notFoundPath) {
+      document.title =
+        state.profile.language === 'en'
+          ? 'Page Not Found — Cerra API'
+          : 'Halaman Tidak Ditemukan — Cerra API';
+      return;
+    }
+    if (appView === 'landing') {
+      document.title = 'Cerra API';
+      return;
+    }
+    if (appView === 'auth') {
+      document.title =
+        authMode === 'signup'
+          ? state.profile.language === 'en'
+            ? 'Sign Up — Cerra API'
+            : 'Daftar — Cerra API'
+          : state.profile.language === 'en'
+          ? 'Sign In — Cerra API'
+          : 'Masuk — Cerra API';
+      return;
+    }
+    const tabTitleMap: Record<TabKey, string> = {
+      dashboard: 'Dashboard — Cerra API',
+      models: 'Models — Cerra API',
+      chat: 'Cerra AI — Cerra API',
+      topup: 'Topup — Cerra API',
+      profile: 'Profile — Cerra API',
+      docs: state.profile.language === 'en' ? 'Documentation — Cerra API' : 'Dokumentasi — Cerra API',
+      apikeys: 'API Keys — Cerra API',
+    };
+    document.title = tabTitleMap[activeTab] || 'Cerra API';
+  }, [appView, authMode, activeTab, resetFlow, notFoundPath, state.profile.language]);
 
   const shouldMountAutoSync =
     isClerkEnabled &&
@@ -1388,30 +1450,34 @@ export default function App() {
 
   const clerkSignOutBridge =
     isClerkEnabled && clerkSignOutPending ? (
-      <ClerkSignOutListener
-        pending={clerkSignOutPending}
-        onHandled={() => setClerkSignOutPending(false)}
-      />
+      <Suspense fallback={null}>
+        <ClerkSignOutListener
+          pending={clerkSignOutPending}
+          onHandled={() => setClerkSignOutPending(false)}
+        />
+      </Suspense>
     ) : null;
 
   const clerkSessionBridge = shouldMountAutoSync ? (
-    <ClerkAutoSessionSync
-      disabled={false}
-      onSessionRestored={(payload) =>
-        handleAuthSuccess(payload, { redirect: false })
-      }
-      onNotSignedIn={() => {
-        if (stateAuthenticatedRef.current) {
-          handleSessionExpired();
+    <Suspense fallback={null}>
+      <ClerkAutoSessionSync
+        disabled={false}
+        onSessionRestored={(payload) =>
+          handleAuthSuccess(payload, { redirect: false })
         }
-      }}
-    />
+        onNotSignedIn={() => {
+          if (stateAuthenticatedRef.current) {
+            handleSessionExpired();
+          }
+        }}
+      />
+    </Suspense>
   ) : null;
 
   // Full-screen password reset page accessed via 20-char slug URL from Resend email
   if (resetFlow) {
     return (
-      <Suspense fallback={routeFallback}>
+      <Suspense fallback={<ScreenSkeleton page="reset" />}>
         <ResetPasswordPage
           token={resetFlow.token}
           email={resetFlow.email}
@@ -1428,7 +1494,7 @@ export default function App() {
   // Dedicated Admin Portal (/role/admin)
   if (isAdminPortalLocation()) {
     return (
-      <Suspense fallback={routeFallback}>
+      <Suspense fallback={<ScreenSkeleton page="admin" />}>
         <AdminDashboardView />
       </Suspense>
     );
@@ -1437,7 +1503,7 @@ export default function App() {
   // Dedicated 404 Not Found page for unknown routes
   if (notFoundPath) {
     return (
-      <Suspense fallback={routeFallback}>
+      <Suspense fallback={<ScreenSkeleton page="notfound" />}>
         <NotFoundPage
           language={state.profile.language}
           authenticated={Boolean(state.authenticated)}
@@ -1445,20 +1511,11 @@ export default function App() {
           onGoHome={() => {
             setNotFoundPath(null);
             try {
-              window.history.replaceState(
-                {},
-                '',
-                state.authenticated ? '/dashboard' : '/'
-              );
+              window.history.replaceState({}, '', '/');
             } catch {
               // Ignore history restriction
             }
-            if (state.authenticated) {
-              setAppView('app');
-              setActiveTab('dashboard');
-            } else {
-              setAppView('landing');
-            }
+            setAppView('landing');
           }}
         />
       </Suspense>
@@ -1468,23 +1525,25 @@ export default function App() {
   // Dedicated /sso-callback handler always runs to completion and transitions straight into /dashboard
   if (ssoCallbackPending) {
     return (
-      <AuthPage
-        initialMode="login"
-        signingOut={clerkSignOutPending}
-        onSuccess={handleAuthSuccess}
-        onOpenLegal={(type) => navigateView(type)}
-        onBackToLanding={() => {
-          setSsoCallbackPending(false);
-          navigateView('landing');
-        }}
-      />
+      <Suspense fallback={<ScreenSkeleton page="auth" />}>
+        <AuthPage
+          initialMode="login"
+          signingOut={clerkSignOutPending}
+          onSuccess={handleAuthSuccess}
+          onOpenLegal={(type) => navigateView(type)}
+          onBackToLanding={() => {
+            setSsoCallbackPending(false);
+            navigateView('landing');
+          }}
+        />
+      </Suspense>
     );
   }
 
   // Full-screen separate standalone Terms of Service / Privacy Policy pages
   if (appView === 'terms' || appView === 'privacy') {
     return (
-      <Suspense fallback={routeFallback}>
+      <Suspense fallback={<ScreenSkeleton page="legal" />}>
         <LegalPage
           type={appView as LegalPageType}
           language={state.profile.language}
@@ -1523,13 +1582,15 @@ export default function App() {
     return (
       <>
         {clerkSignOutBridge}
-        <AuthPage
-          initialMode={authMode}
-          signingOut={clerkSignOutPending}
-          onSuccess={handleAuthSuccess}
-          onOpenLegal={(type) => navigateView(type)}
-          onBackToLanding={() => navigateView('landing')}
-        />
+        <Suspense fallback={<ScreenSkeleton page="auth" />}>
+          <AuthPage
+            initialMode={authMode}
+            signingOut={clerkSignOutPending}
+            onSuccess={handleAuthSuccess}
+            onOpenLegal={(type) => navigateView(type)}
+            onBackToLanding={() => navigateView('landing')}
+          />
+        </Suspense>
       </>
     );
   }
@@ -1539,13 +1600,15 @@ export default function App() {
     return (
       <>
         {clerkSignOutBridge}
-        <AuthPage
-          initialMode={authMode}
-          signingOut={clerkSignOutPending}
-          onSuccess={handleAuthSuccess}
-          onOpenLegal={(type) => navigateView(type)}
-          onBackToLanding={() => navigateView('landing')}
-        />
+        <Suspense fallback={<ScreenSkeleton page="auth" />}>
+          <AuthPage
+            initialMode={authMode}
+            signingOut={clerkSignOutPending}
+            onSuccess={handleAuthSuccess}
+            onOpenLegal={(type) => navigateView(type)}
+            onBackToLanding={() => navigateView('landing')}
+          />
+        </Suspense>
       </>
     );
   }
@@ -1556,7 +1619,7 @@ export default function App() {
       <>
         {clerkSignOutBridge}
         {clerkSessionBridge}
-        <Suspense fallback={routeFallback}>
+        <Suspense fallback={<ScreenSkeleton page="chat" />}>
           <CerraAIView
             key={state.profile.email || 'auth-chat'}
             language={state.profile.language}
@@ -1590,7 +1653,7 @@ export default function App() {
       <>
         {clerkSignOutBridge}
         {clerkSessionBridge}
-        <Suspense fallback={routeFallback}>
+        <Suspense fallback={<ScreenSkeleton page="apikeys" />}>
           <ApiKeysView
             language={state.profile.language}
             onBack={() => {
@@ -1611,21 +1674,24 @@ export default function App() {
       {clerkSignOutBridge}
       {clerkSessionBridge}
       {/* Smooth Sidebar Navigation (Desktop persistent rail + Mobile drawer) */}
-      <SidebarNav
-        activeTab={activeTab}
-        modelsFilter={modelsFilter}
-        language={state.profile.language}
-        profileName={state.profile.name}
-        profileEmail={state.profile.email}
-        profileAvatar={state.profile.avatarUrl}
-        mobileOpen={sidebarOpen}
-        onCloseMobile={() => setSidebarOpen(false)}
-        onSelectTab={(tab) => {
-          setResetFlow(null);
-          handleTabChange(tab);
-        }}
-        onSelectModelsFilter={handleSelectModelsFilter}
-      />
+      <Suspense fallback={null}>
+        <SidebarNav
+          activeTab={activeTab}
+          modelsFilter={modelsFilter}
+          language={state.profile.language}
+          profileName={state.profile.name}
+          profileEmail={state.profile.email}
+          profileAvatar={state.profile.avatarUrl}
+          mobileOpen={sidebarOpen}
+          onCloseMobile={() => setSidebarOpen(false)}
+          onSelectTab={(tab) => {
+            setResetFlow(null);
+            handleTabChange(tab);
+          }}
+          onSelectModelsFilter={handleSelectModelsFilter}
+          onGoLanding={() => navigateView('landing')}
+        />
+      </Suspense>
 
       {/* Right Shell offset for desktop sidebar */}
       <div className="min-h-screen lg:pl-64">
@@ -1690,23 +1756,23 @@ export default function App() {
         {/* Main Content with Fixed Header Offset & Smooth Page Transition */}
         <main className="mx-auto max-w-6xl overflow-x-clip px-4 pt-22 pb-12 sm:px-6 sm:pt-24 lg:px-8">
           <div key={`${activeTab}-${activeTab === 'models' ? modelsFilter : 'main'}`} className={pageAnimClass}>
-            {activeTab === 'dashboard' && (
-              <DashboardView
-                state={state}
-                onWalletSynced={handleWalletSynced}
-                onSessionExpired={handleChildSessionExpired}
-                onGoTopup={openTopupAdd}
-                onGoModels={() => handleSelectModelsFilter('all')}
-                onGoChat={() => handleTabChange('chat')}
-                onGoApiKeys={openApiKeysPage}
-                onGoDocs={() => {
-                  setPageDir('up');
-                  setActiveTab('docs');
-                  window.scrollTo({ top: 0, behavior: 'smooth' });
-                }}
-              />
-            )}
-            <Suspense fallback={<ScreenSkeleton variant="content" />}>
+            <Suspense fallback={<ScreenSkeleton variant="content" page={activeTab} />}>
+              {activeTab === 'dashboard' && (
+                <DashboardView
+                  state={state}
+                  onWalletSynced={handleWalletSynced}
+                  onSessionExpired={handleChildSessionExpired}
+                  onGoTopup={openTopupAdd}
+                  onGoModels={() => handleSelectModelsFilter('all')}
+                  onGoChat={() => handleTabChange('chat')}
+                  onGoApiKeys={openApiKeysPage}
+                  onGoDocs={() => {
+                    setPageDir('up');
+                    setActiveTab('docs');
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                  }}
+                />
+              )}
               {activeTab === 'docs' && (
                 <DocsView
                   language={state.profile.language}

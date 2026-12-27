@@ -1,6 +1,19 @@
 User-agent: *
-Allow: /
+Allow: /$
+Allow: /terms
+Allow: /privacy
 Disallow: /api/
 Disallow: /sso-callback
+Disallow: /role/
+Disallow: /login
+Disallow: /signup
+Disallow: /register
+Disallow: /dashboard
+Disallow: /models
+Disallow: /chat
+Disallow: /topup
+Disallow: /profile
+Disallow: /apikeys
+Disallow: /docs
 
 Sitemap: https://cerrapi.web.id/sitemap.xml

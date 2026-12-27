@@ -1007,7 +1007,7 @@ function ClerkAuthFlow({
   if (isSsoCallback) {
     return (
       <>
-        <ScreenSkeleton label="Menyelesaikan login Google & masuk ke Dashboard..." />
+        <ScreenSkeleton page="auth" label="Menyelesaikan login Google & masuk ke Dashboard..." />
         <HandleSSOCallback
           navigateToApp={() => {
             setUserClerkOwner();
