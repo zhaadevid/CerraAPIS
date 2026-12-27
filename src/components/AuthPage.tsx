@@ -11,6 +11,14 @@ import {
 } from '@clerk/react';
 import authCloudscape from '../assets/images/cerra_auth_cloudscape_1798232687850.jpg';
 import { ScreenSkeleton } from './ScreenSkeleton';
+import {
+  extractClerkErrorMessage,
+  isAdminClerkOwner,
+  isExistingSessionClerkError,
+  resolveClerkGoogleTransfer,
+  setUserClerkOwner,
+  waitForClerkToken,
+} from '../lib/clerkSso';
 
 const CLERK_PUBLISHABLE_KEY =
   typeof import.meta.env.VITE_CLERK_PUBLISHABLE_KEY === 'string'
@@ -102,6 +110,7 @@ interface AuthShellProps {
   onSubmit: (e: FormEvent) => void;
   onForgotPassword?: () => void;
   onBackToLanding?: () => void;
+  extraContent?: React.ReactNode;
 }
 
 function AuthShell({
@@ -126,6 +135,7 @@ function AuthShell({
   onSubmit,
   onForgotPassword,
   onBackToLanding,
+  extraContent,
 }: AuthShellProps) {
   const isSignup = mode === 'signup';
 
@@ -171,204 +181,211 @@ function AuthShell({
               </p>
             </motion.div>
 
-            {!verificationPending && (
+            {extraContent ? (
+              extraContent
+            ) : (
               <>
-                {/* Google Login Button */}
-                <motion.div variants={itemVariants} className="mb-4">
-                  <button
-                    type="button"
-                    disabled={loading}
-                    onClick={onGoogleLogin}
-                    className="flex w-full items-center justify-center gap-3 rounded-full border border-neutral-200 bg-white px-6 py-3 text-sm font-medium text-neutral-700 transition-colors hover:bg-neutral-50 active:bg-neutral-100 disabled:opacity-60"
-                  >
-                    <GoogleIcon className="text-lg" />
-                    <span>Login with Google</span>
-                  </button>
-                </motion.div>
-
-                {/* Divider */}
-                <motion.div
-                  variants={itemVariants}
-                  className="relative mb-6 flex items-center"
-                >
-                  <div className="grow border-t border-neutral-200"></div>
-                  <span className="px-4 text-sm text-neutral-400">or</span>
-                  <div className="grow border-t border-neutral-200"></div>
-                </motion.div>
-              </>
-            )}
-
-            {/* Form */}
-            <form onSubmit={onSubmit} className="flex flex-col gap-4">
-              {verificationPending ? (
-                <motion.div variants={itemVariants} className="flex flex-col gap-2">
-                  <label
-                    htmlFor="verification-code"
-                    className="text-sm font-medium text-neutral-800"
-                  >
-                    Verification Code
-                  </label>
-                  <input
-                    id="verification-code"
-                    type="text"
-                    required
-                    value={verificationCode}
-                    onChange={(e) => onVerificationCodeChange?.(e.target.value)}
-                    placeholder="Enter 6-digit code"
-                    className="w-full rounded-full border border-neutral-200 bg-white px-5 py-3 text-sm tracking-widest text-neutral-900 placeholder:text-neutral-300 placeholder:tracking-normal focus:border-neutral-900 focus:ring-1 focus:ring-neutral-900 focus:outline-none"
-                  />
-                </motion.div>
-              ) : (
-                <>
-                  {isSignup && (
-                    <motion.div variants={itemVariants} className="flex flex-col gap-2">
-                      <label htmlFor="name" className="text-sm font-medium text-neutral-800">
-                        Name
-                      </label>
-                      <input
-                        id="name"
-                        type="text"
-                        required
-                        value={name}
-                        onChange={(e) => onNameChange(e.target.value)}
-                        placeholder="Enter your name"
-                        className="w-full rounded-full border border-neutral-200 bg-white px-5 py-3 text-sm text-neutral-900 placeholder:text-neutral-300 focus:border-neutral-900 focus:ring-1 focus:ring-neutral-900 focus:outline-none"
-                      />
+                {!verificationPending && (
+                  <>
+                    {/* Google Login Button */}
+                    <motion.div variants={itemVariants} className="mb-4">
+                      <button
+                        type="button"
+                        disabled={loading}
+                        onClick={onGoogleLogin}
+                        className="flex w-full items-center justify-center gap-3 rounded-full border border-neutral-200 bg-white px-6 py-3 text-sm font-medium text-neutral-700 transition-colors hover:bg-neutral-50 active:bg-neutral-100 disabled:opacity-60"
+                      >
+                        <GoogleIcon className="text-lg" />
+                        <span>Login with Google</span>
+                      </button>
                     </motion.div>
-                  )}
 
-                  <motion.div variants={itemVariants} className="flex flex-col gap-2">
-                    <label htmlFor="email" className="text-sm font-medium text-neutral-800">
-                      Email
-                    </label>
-                    <input
-                      id="email"
-                      type="email"
-                      required
-                      value={email}
-                      onChange={(e) => onEmailChange(e.target.value)}
-                      placeholder="Enter your email"
-                      className="w-full rounded-full border border-neutral-200 bg-white px-5 py-3 text-sm text-neutral-900 placeholder:text-neutral-300 focus:border-neutral-900 focus:ring-1 focus:ring-neutral-900 focus:outline-none"
-                    />
-                  </motion.div>
+                    {/* Divider */}
+                    <motion.div
+                      variants={itemVariants}
+                      className="relative mb-6 flex items-center"
+                    >
+                      <div className="grow border-t border-neutral-200"></div>
+                      <span className="px-4 text-sm text-neutral-400">or</span>
+                      <div className="grow border-t border-neutral-200"></div>
+                    </motion.div>
+                  </>
+                )}
 
-                  <motion.div variants={itemVariants} className="flex flex-col gap-2">
-                    <div className="flex items-center justify-between gap-2">
+                {/* Form */}
+                <form onSubmit={onSubmit} className="flex flex-col gap-4">
+                  {verificationPending ? (
+                    <motion.div variants={itemVariants} className="flex flex-col gap-2">
                       <label
-                        htmlFor="password"
+                        htmlFor="verification-code"
                         className="text-sm font-medium text-neutral-800"
                       >
-                        Password
+                        Verification Code
                       </label>
-                      {!isSignup && onForgotPassword && (
-                        <button
-                          type="button"
-                          disabled={loading}
-                          onClick={onForgotPassword}
-                          className="text-xs font-medium text-neutral-600 transition-colors hover:text-neutral-950 hover:underline disabled:opacity-50"
-                        >
-                          Forgot password?
-                        </button>
-                      )}
-                    </div>
-                    <input
-                      id="password"
-                      type="password"
-                      required
-                      minLength={8}
-                      value={password}
-                      onChange={(e) => onPasswordChange(e.target.value)}
-                      placeholder="Enter your password"
-                      className="w-full rounded-full border border-neutral-200 bg-white px-5 py-3 text-sm text-neutral-900 placeholder:text-neutral-300 focus:border-neutral-900 focus:ring-1 focus:ring-neutral-900 focus:outline-none"
-                    />
-                  </motion.div>
-
-                  {/* Checkbox */}
-                  {isSignup && (
-                    <motion.div variants={itemVariants} className="flex items-start gap-3">
-                      <div className="flex h-5 items-center">
-                        <input
-                          id="terms"
-                          type="checkbox"
-                          checked={termsAccepted}
-                          onChange={(e) => onTermsChange(e.target.checked)}
-                          className="h-4 w-4 rounded border-neutral-300 text-neutral-900 focus:ring-neutral-900"
-                        />
-                      </div>
-                      <label htmlFor="terms" className="text-sm text-neutral-600">
-                        I agree to all{' '}
-                        <button
-                          type="button"
-                          onClick={() => onOpenLegal('terms')}
-                          className="font-medium text-neutral-900 underline underline-offset-2"
-                        >
-                          Terms
-                        </button>
-                        ,{' '}
-                        <button
-                          type="button"
-                          onClick={() => onOpenLegal('privacy')}
-                          className="font-medium text-neutral-900 underline underline-offset-2"
-                        >
-                          Privacy Policy
-                        </button>{' '}
-                        and Fees
-                      </label>
+                      <input
+                        id="verification-code"
+                        type="text"
+                        required
+                        value={verificationCode}
+                        onChange={(e) => onVerificationCodeChange?.(e.target.value)}
+                        placeholder="Enter 6-digit code"
+                        className="w-full rounded-full border border-neutral-200 bg-white px-5 py-3 text-sm tracking-widest text-neutral-900 placeholder:text-neutral-300 placeholder:tracking-normal focus:border-neutral-900 focus:ring-1 focus:ring-neutral-900 focus:outline-none"
+                      />
                     </motion.div>
+                  ) : (
+                    <>
+                      {isSignup && (
+                        <motion.div variants={itemVariants} className="flex flex-col gap-2">
+                          <label htmlFor="name" className="text-sm font-medium text-neutral-800">
+                            Name
+                          </label>
+                          <input
+                            id="name"
+                            type="text"
+                            required
+                            value={name}
+                            onChange={(e) => onNameChange(e.target.value)}
+                            placeholder="Enter your name"
+                            className="w-full rounded-full border border-neutral-200 bg-white px-5 py-3 text-sm text-neutral-900 placeholder:text-neutral-300 focus:border-neutral-900 focus:ring-1 focus:ring-neutral-900 focus:outline-none"
+                          />
+                        </motion.div>
+                      )}
+
+                      <motion.div variants={itemVariants} className="flex flex-col gap-2">
+                        <label htmlFor="email" className="text-sm font-medium text-neutral-800">
+                          Email
+                        </label>
+                        <input
+                          id="email"
+                          type="email"
+                          required
+                          value={email}
+                          onChange={(e) => onEmailChange(e.target.value)}
+                          placeholder="Enter your email"
+                          className="w-full rounded-full border border-neutral-200 bg-white px-5 py-3 text-sm text-neutral-900 placeholder:text-neutral-300 focus:border-neutral-900 focus:ring-1 focus:ring-neutral-900 focus:outline-none"
+                        />
+                      </motion.div>
+
+                      <motion.div variants={itemVariants} className="flex flex-col gap-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <label
+                            htmlFor="password"
+                            className="text-sm font-medium text-neutral-800"
+                          >
+                            Password
+                          </label>
+                          {!isSignup && onForgotPassword && (
+                            <button
+                              type="button"
+                              disabled={loading}
+                              onClick={onForgotPassword}
+                              className="text-xs font-medium text-neutral-600 transition-colors hover:text-neutral-950 hover:underline disabled:opacity-50"
+                            >
+                              Forgot password?
+                            </button>
+                          )}
+                        </div>
+                        <input
+                          id="password"
+                          type="password"
+                          required
+                          minLength={8}
+                          value={password}
+                          onChange={(e) => onPasswordChange(e.target.value)}
+                          placeholder="Enter your password"
+                          className="w-full rounded-full border border-neutral-200 bg-white px-5 py-3 text-sm text-neutral-900 placeholder:text-neutral-300 focus:border-neutral-900 focus:ring-1 focus:ring-neutral-900 focus:outline-none"
+                        />
+                      </motion.div>
+
+                      {/* Checkbox */}
+                      {isSignup && (
+                        <motion.div variants={itemVariants} className="flex items-start gap-3">
+                          <div className="flex h-5 items-center">
+                            <input
+                              id="terms"
+                              type="checkbox"
+                              checked={termsAccepted}
+                              onChange={(e) => onTermsChange(e.target.checked)}
+                              className="h-4 w-4 rounded border-neutral-300 text-neutral-900 focus:ring-neutral-900"
+                            />
+                          </div>
+                          <label htmlFor="terms" className="text-sm text-neutral-600">
+                            I agree to all{' '}
+                            <button
+                              type="button"
+                              onClick={() => onOpenLegal('terms')}
+                              className="font-medium text-neutral-900 underline underline-offset-2"
+                            >
+                              Terms
+                            </button>
+                            ,{' '}
+                            <button
+                              type="button"
+                              onClick={() => onOpenLegal('privacy')}
+                              className="font-medium text-neutral-900 underline underline-offset-2"
+                            >
+                              Privacy Policy
+                            </button>{' '}
+                            and Fees
+                          </label>
+                        </motion.div>
+                      )}
+                    </>
                   )}
-                </>
-              )}
 
-              {error && (
-                <p className="rounded-2xl border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-700">
-                  {error}
-                </p>
-              )}
+                  {error && (
+                    <p className="rounded-2xl border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-700">
+                      {error}
+                    </p>
+                  )}
 
-              {notice && (
-                <p className="rounded-2xl border border-neutral-200 bg-neutral-50 px-4 py-2.5 text-xs text-neutral-700">
-                  {notice}
-                </p>
-              )}
+                  {notice && (
+                    <p className="rounded-2xl border border-neutral-200 bg-neutral-50 px-4 py-2.5 text-xs text-neutral-700">
+                      {notice}
+                    </p>
+                  )}
 
-              {/* Submit Button */}
-              <motion.div variants={itemVariants} className="mt-1">
-                <button
-                  type="submit"
-                  disabled={loading}
-                  className="w-full rounded-full bg-linear-to-b from-[#3a3a3a] to-[#121212] px-6 py-3.5 text-sm font-medium text-white shadow-sm transition-all hover:opacity-90 active:scale-[0.98] disabled:opacity-60"
-                >
-                  {loading
-                    ? verificationPending
-                      ? 'Verifying...'
-                      : isSignup
-                      ? 'Creating Account...'
-                      : 'Signing In...'
-                    : verificationPending
-                    ? 'Verify & Continue'
-                    : isSignup
-                    ? 'Sign Up'
-                    : 'Log In'}
-                </button>
-              </motion.div>
-            </form>
+                  {/* Submit Button */}
+                  <motion.div variants={itemVariants} className="mt-1">
+                    <button
+                      type="submit"
+                      disabled={loading}
+                      className="w-full rounded-full bg-linear-to-b from-[#3a3a3a] to-[#121212] px-6 py-3.5 text-sm font-medium text-white shadow-sm transition-all hover:opacity-90 active:scale-[0.98] disabled:opacity-60"
+                    >
+                      {loading
+                        ? verificationPending
+                          ? 'Verifying...'
+                          : isSignup
+                          ? 'Creating Account...'
+                          : 'Signing In...'
+                        : verificationPending
+                        ? 'Verify & Continue'
+                        : isSignup
+                        ? 'Sign Up'
+                        : 'Log In'}
+                    </button>
+                  </motion.div>
+                </form>
 
-            {/* Footer */}
-            {!verificationPending && (
-              <motion.div
-                variants={itemVariants}
-                className="mt-5 text-sm text-neutral-500"
-              >
-                {isSignup ? 'Already have an account? ' : "Don't have an account? "}
-                <button
-                  type="button"
-                  onClick={onToggleMode}
-                  className="font-semibold text-neutral-900 hover:underline"
-                >
-                  {isSignup ? 'Log in' : 'Sign up'}
-                </button>
-              </motion.div>
+                {/* Footer */}
+                {!verificationPending && (
+                  <motion.div
+                    variants={itemVariants}
+                    className="mt-5 text-sm text-neutral-500"
+                  >
+                    {isSignup ? 'Already have an account? ' : "Don't have an account? "}
+                    <button
+                      type="button"
+                      onClick={onToggleMode}
+                      className="font-semibold text-neutral-900 hover:underline"
+                    >
+                      {isSignup ? 'Log in' : 'Sign up'}
+                    </button>
+                  </motion.div>
+                )}
+              </>
             )}
+            <div id="clerk-captcha" className="mt-3 flex justify-center" />
           </motion.div>
         </div>
       </div>
@@ -387,41 +404,6 @@ function AuthShell({
   );
 }
 
-type ClerkErrorItem = { longMessage?: string; message?: string };
-
-function extractClerkError(err: unknown, fallback: string): string {
-  if (!err || typeof err !== 'object') return fallback;
-  const candidate = err as {
-    errors?: ClerkErrorItem[];
-    longMessage?: string;
-    message?: string;
-  };
-  if (Array.isArray(candidate.errors) && candidate.errors.length > 0) {
-    return candidate.errors[0]?.longMessage || candidate.errors[0]?.message || fallback;
-  }
-  return candidate.longMessage || candidate.message || (err instanceof Error ? err.message : fallback);
-}
-
-function isAdminClerkOwner(): boolean {
-  try {
-    return localStorage.getItem('cerra_clerk_owner') === 'admin';
-  } catch {
-    return false;
-  }
-}
-
-function setUserClerkOwner(): void {
-  try {
-    localStorage.setItem('cerra_clerk_owner', 'user');
-    const securePart =
-      typeof window !== 'undefined' && window.location.protocol === 'https:'
-        ? '; SameSite=None; Secure'
-        : '; SameSite=Lax';
-    document.cookie = `cerra_admin_sso=; Path=/; Max-Age=0${securePart}`;
-  } catch {
-    // Ignore storage/cookie restrictions
-  }
-}
 
 /** Automatically restores session if user already has an active Clerk login in this browser */
 export function ClerkAutoSessionSync({
@@ -479,11 +461,7 @@ export function ClerkAutoSessionSync({
 
     void (async () => {
       try {
-        let token = await getToken();
-        if (!token) {
-          await new Promise((r) => setTimeout(r, 200));
-          token = await getToken({ skipCache: true });
-        }
+        const token = await waitForClerkToken(getToken);
         if (!token) {
           onNotSignedInRef.current?.();
           return;
@@ -521,10 +499,13 @@ export function ClerkAutoSessionSync({
           onNotSignedInRef.current?.();
           return;
         }
+        const json = (await res.json().catch(() => ({}))) as {
+          user?: { email?: string; name?: string; avatarUrl?: string | null };
+        };
         onRestoredRef.current({
-          email: primaryEmail,
-          name: fullName,
-          avatarUrl: user.imageUrl || undefined,
+          email: json.user?.email || primaryEmail,
+          name: json.user?.name || fullName,
+          avatarUrl: json.user?.avatarUrl || user.imageUrl || undefined,
         });
       } catch {
         onNotSignedInRef.current?.();
@@ -591,35 +572,40 @@ function ClerkAuthFlow({
     }
   });
   const [ssoCompletedInClerk, setSsoCompletedInClerk] = useState(false);
-  const [ssoTick, setSsoTick] = useState(0);
-  const syncedUserRef = useRef<string | null>(null);
-  const isSignedInRef = useRef(Boolean(isSignedIn));
+  const [pendingSsoInput, setPendingSsoInput] = useState<{
+    missingFields: string[];
+    unverifiedFields: string[];
+    email?: string;
+  } | null>(null);
+  const [ssoUsername, setSsoUsername] = useState('');
+  const [ssoPassword, setSsoPassword] = useState('');
+  const [ssoPhone, setSsoPhone] = useState('');
+  const [ssoCode, setSsoCode] = useState('');
+  const [ssoCodeSent, setSsoCodeSent] = useState(false);
+  const syncedRef = useRef<string | null>(null);
   const onSuccessRef = useRef(onSuccess);
-
-  useEffect(() => {
-    isSignedInRef.current = Boolean(isSignedIn || clerk.session);
-  }, [isSignedIn, clerk.session]);
+  const resolvingSsoRef = useRef(false);
 
   useEffect(() => {
     onSuccessRef.current = onSuccess;
   }, [onSuccess]);
 
   async function syncWithBackend(
-    userEmail: string,
+    userEmail?: string,
     userName?: string
-  ): Promise<{ ok: boolean; error?: string }> {
+  ): Promise<{ ok: boolean; error?: string; user?: AuthSuccessPayload }> {
     try {
-      let token = await getToken();
-      for (let i = 0; i < 4 && !token; i += 1) {
-        await new Promise((r) => setTimeout(r, 250));
-        token = await getToken({ skipCache: true });
-      }
+      const token = await waitForClerkToken(getToken);
       if (!token) {
         return {
           ok: false,
           error: 'Token sesi Clerk belum tersedia. Silakan coba login kembali.',
         };
       }
+
+      const payload: Record<string, string> = {};
+      if (userEmail) payload.email = userEmail;
+      if (userName) payload.name = userName;
 
       let res = await fetch('/api/auth/clerk-sync', {
         method: 'POST',
@@ -629,10 +615,7 @@ function ClerkAuthFlow({
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({
-          email: userEmail,
-          name: userName,
-        }),
+        body: JSON.stringify(payload),
       });
 
       if (res.status === 401) {
@@ -646,23 +629,34 @@ function ClerkAuthFlow({
               'Content-Type': 'application/json',
               Authorization: `Bearer ${freshToken}`,
             },
-            body: JSON.stringify({
-              email: userEmail,
-              name: userName,
-            }),
+            body: JSON.stringify(payload),
           });
         }
       }
 
+      const json = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        user?: { email?: string; name?: string; avatarUrl?: string | null };
+      };
+
       if (!res.ok) {
-        const json = (await res.json().catch(() => ({}))) as { error?: string };
         return {
           ok: false,
           error: json.error || `Gagal menyinkronkan sesi dengan server (HTTP ${res.status}).`,
         };
       }
 
-      return { ok: true };
+      const resolvedEmail = (json.user?.email || userEmail || '').trim().toLowerCase();
+      return {
+        ok: true,
+        user: resolvedEmail
+          ? {
+              email: resolvedEmail,
+              name: json.user?.name || userName || undefined,
+              avatarUrl: json.user?.avatarUrl || undefined,
+            }
+          : undefined,
+      };
     } catch {
       return {
         ok: false,
@@ -671,69 +665,42 @@ function ClerkAuthFlow({
     }
   }
 
-  // If HandleSSOCallback finished activating session, wait briefly for clerk.user hydration before giving up
-  useEffect(() => {
-    if (!isSsoCallback || !ssoCompletedInClerk) return;
-    const activeUser = user || clerk.user;
-    if (activeUser) return;
-
-    let attempts = 0;
-    const timer = window.setInterval(() => {
-      attempts += 1;
-      if (clerk.user) {
-        window.clearInterval(timer);
-        setSsoTick((t) => t + 1);
-        return;
-      }
-      if (attempts >= 35) {
-        window.clearInterval(timer);
-        try {
-          window.history.replaceState({}, '', '/login');
-        } catch {
-          // Ignore history restriction
-        }
-        setIsSsoCallback(false);
-        setSsoCompletedInClerk(false);
-        setError('Sesi Google selesai diverifikasi, silakan muat ulang atau klik Login with Google kembali.');
-      }
-    }, 150);
-
-    return () => window.clearInterval(timer);
-  }, [isSsoCallback, ssoCompletedInClerk, user, clerk]);
-
-  // Complete session handoff automatically after Google SSO redirect or existing Clerk sign-in
+  // Complete session handoff immediately after Google SSO redirect (without stalling on clerk.user hydration) or existing Clerk sign-in
   useEffect(() => {
     if (signingOut) {
-      syncedUserRef.current = null;
+      syncedRef.current = null;
       return;
     }
     // Never auto-log the main web in using an Admin-portal Clerk session unless user explicitly completed main-app SSO
     if (!isSsoCallback && !ssoCompletedInClerk && isAdminClerkOwner()) {
       return;
     }
+
     const activeUser = user || clerk.user;
-    const signedInReady = Boolean(isSignedIn || (ssoCompletedInClerk && clerk.session));
-    if (!isLoaded || !signedInReady || !activeUser) return;
+    const readyViaSso = ssoCompletedInClerk;
+    const readyViaExisting = isLoaded && isSignedIn && Boolean(activeUser);
+    if (!readyViaSso && !readyViaExisting) return;
 
     const primaryEmail = (
-      activeUser.primaryEmailAddress?.emailAddress ||
-      activeUser.emailAddresses?.[0]?.emailAddress ||
+      activeUser?.primaryEmailAddress?.emailAddress ||
+      activeUser?.emailAddresses?.[0]?.emailAddress ||
       ''
     )
       .trim()
       .toLowerCase();
-    if (!primaryEmail || syncedUserRef.current === activeUser.id) return;
-    syncedUserRef.current = activeUser.id;
+    const syncKey = activeUser?.id || (ssoCompletedInClerk ? 'sso-active' : '');
+    if (!syncKey || syncedRef.current === syncKey) return;
+    syncedRef.current = syncKey;
 
     const fullName =
-      activeUser.fullName?.trim() ||
-      [activeUser.firstName, activeUser.lastName].filter(Boolean).join(' ').trim() ||
+      activeUser?.fullName?.trim() ||
+      [activeUser?.firstName, activeUser?.lastName].filter(Boolean).join(' ').trim() ||
       undefined;
 
     void (async () => {
-      const result = await syncWithBackend(primaryEmail, fullName);
-      if (!result.ok) {
-        syncedUserRef.current = null;
+      const result = await syncWithBackend(primaryEmail || undefined, fullName);
+      if (!result.ok || (!result.user?.email && !primaryEmail)) {
+        syncedRef.current = null;
         if (isSsoCallback) {
           try {
             window.history.replaceState({}, '', '/login');
@@ -749,38 +716,59 @@ function ClerkAuthFlow({
       }
 
       setUserClerkOwner();
+      setPendingSsoInput(null);
       onSuccessRef.current({
-        email: primaryEmail,
-        name: fullName,
-        avatarUrl: activeUser.imageUrl || undefined,
+        email: result.user?.email || primaryEmail,
+        name: result.user?.name || fullName,
+        avatarUrl: result.user?.avatarUrl || activeUser?.imageUrl || undefined,
       });
     })();
-  }, [signingOut, isLoaded, isSignedIn, user, clerk, ssoCompletedInClerk, ssoTick, isSsoCallback]);
+  }, [signingOut, isLoaded, isSignedIn, user, clerk, ssoCompletedInClerk, isSsoCallback]);
 
   async function handleGoogleLogin() {
     setError('');
+    setPendingSsoInput(null);
     setUserClerkOwner();
 
-    if (!signIn) return;
+    const canUseSignUpSso = mode === 'signup' && Boolean(signUp);
+    if (!canUseSignUpSso && !signIn) return;
     setLoading(true);
-    syncedUserRef.current = null;
+    syncedRef.current = null;
     try {
-      // Always terminate any lingering Clerk session before starting fresh Google OAuth so it never auto-re-enters the logged-out account
+      // Terminate any lingering Clerk session before starting fresh Google OAuth
       if (isSignedIn || clerk.session || clerk.user || signingOut) {
         await clerk.signOut().catch(() => {});
       }
-      const { error: ssoErr } = await signIn.sso({
-        strategy: 'oauth_google',
-        oidcPrompt: 'select_account',
-        redirectUrl: `${window.location.origin}/dashboard`,
-        redirectCallbackUrl: `${window.location.origin}/sso-callback`,
-      });
+      const redirectUrl = `${window.location.origin}/dashboard`;
+      const redirectCallbackUrl = `${window.location.origin}/sso-callback`;
+      const { error: ssoErr } = canUseSignUpSso
+        ? await signUp!.sso({
+            strategy: 'oauth_google',
+            oidcPrompt: 'select_account',
+            legalAccepted: true,
+            redirectUrl,
+            redirectCallbackUrl,
+          })
+        : await signIn!.sso({
+            strategy: 'oauth_google',
+            oidcPrompt: 'select_account',
+            redirectUrl,
+            redirectCallbackUrl,
+          });
       if (ssoErr) {
-        setError(extractClerkError(ssoErr, 'Unable to start Google login with Clerk.'));
+        if (isExistingSessionClerkError(ssoErr)) {
+          setSsoCompletedInClerk(true);
+          return;
+        }
+        setError(extractClerkErrorMessage(ssoErr, 'Unable to start Google login with Clerk.'));
         setLoading(false);
       }
     } catch (err: unknown) {
-      setError(extractClerkError(err, 'Unable to start Google login with Clerk.'));
+      if (isExistingSessionClerkError(err)) {
+        setSsoCompletedInClerk(true);
+        return;
+      }
+      setError(extractClerkErrorMessage(err, 'Unable to start Google login with Clerk.'));
       setLoading(false);
     }
   }
@@ -799,13 +787,13 @@ function ClerkAuthFlow({
           code: verificationCode.trim(),
         });
         if (verifyErr) {
-          setError(extractClerkError(verifyErr, 'Invalid verification code.'));
+          setError(extractClerkErrorMessage(verifyErr, 'Invalid verification code.'));
           return;
         }
         if (signUp.status === 'complete') {
           const { error: finErr } = await signUp.finalize();
           if (finErr) {
-            setError(extractClerkError(finErr, 'Unable to activate session.'));
+            setError(extractClerkErrorMessage(finErr, 'Unable to activate session.'));
             return;
           }
           const syncRes = await syncWithBackend(cleanedEmail, name.trim());
@@ -813,12 +801,12 @@ function ClerkAuthFlow({
             setError(syncRes.error || 'Gagal menyinkronkan sesi dengan server.');
             return;
           }
-          onSuccess({ email: cleanedEmail, name: name.trim() });
+          onSuccess(syncRes.user || { email: cleanedEmail, name: name.trim() });
         } else {
           setError('Verification could not be completed. Please check your code.');
         }
       } catch (err: unknown) {
-        setError(extractClerkError(err, 'Invalid verification code.'));
+        setError(extractClerkErrorMessage(err, 'Invalid verification code.'));
       } finally {
         setLoading(false);
       }
@@ -842,13 +830,13 @@ function ClerkAuthFlow({
           lastName,
         });
         if (createErr) {
-          setError(extractClerkError(createErr, 'Unable to create account.'));
+          setError(extractClerkErrorMessage(createErr, 'Unable to create account.'));
           return;
         }
         if (signUp.status === 'complete') {
           const { error: finErr } = await signUp.finalize();
           if (finErr) {
-            setError(extractClerkError(finErr, 'Unable to activate session.'));
+            setError(extractClerkErrorMessage(finErr, 'Unable to activate session.'));
             return;
           }
           const syncRes = await syncWithBackend(cleanedEmail, name.trim());
@@ -856,17 +844,17 @@ function ClerkAuthFlow({
             setError(syncRes.error || 'Gagal menyinkronkan sesi dengan server.');
             return;
           }
-          onSuccess({ email: cleanedEmail, name: name.trim() });
+          onSuccess(syncRes.user || { email: cleanedEmail, name: name.trim() });
           return;
         }
         const { error: sendErr } = await signUp.verifications.sendEmailCode();
         if (sendErr) {
-          setError(extractClerkError(sendErr, 'Unable to send verification code.'));
+          setError(extractClerkErrorMessage(sendErr, 'Unable to send verification code.'));
           return;
         }
         setVerificationPending(true);
       } catch (err: unknown) {
-        setError(extractClerkError(err, 'Unable to create account.'));
+        setError(extractClerkErrorMessage(err, 'Unable to create account.'));
       } finally {
         setLoading(false);
       }
@@ -882,13 +870,13 @@ function ClerkAuthFlow({
         password,
       });
       if (pwErr) {
-        setError(extractClerkError(pwErr, 'Invalid email or password.'));
+        setError(extractClerkErrorMessage(pwErr, 'Invalid email or password.'));
         return;
       }
       if (signIn.status === 'complete') {
         const { error: finErr } = await signIn.finalize();
         if (finErr) {
-          setError(extractClerkError(finErr, 'Unable to activate session.'));
+          setError(extractClerkErrorMessage(finErr, 'Unable to activate session.'));
           return;
         }
         const syncRes = await syncWithBackend(cleanedEmail);
@@ -896,112 +884,165 @@ function ClerkAuthFlow({
           setError(syncRes.error || 'Gagal menyinkronkan sesi dengan server.');
           return;
         }
-        onSuccess({ email: cleanedEmail });
+        onSuccess(syncRes.user || { email: cleanedEmail });
       } else {
         setError('Additional sign-in verification is required.');
       }
     } catch (err: unknown) {
-      setError(extractClerkError(err, 'Invalid email or password.'));
+      setError(extractClerkErrorMessage(err, 'Invalid email or password.'));
     } finally {
       setLoading(false);
     }
   }
 
-  async function completeGoogleSsoOrFallback(fallbackMode: 'login' | 'signup') {
+  async function completeGoogleSsoOrFallback() {
+    if (resolvingSsoRef.current) return;
+    resolvingSsoRef.current = true;
     setUserClerkOwner();
-    const enterDashboard = () => {
-      try {
-        window.history.replaceState({}, '', '/dashboard');
-      } catch {
-        // Ignore history restriction
-      }
-      setSsoCompletedInClerk(true);
-    };
-
-    if (isSignedInRef.current || clerk.session) {
-      enterDashboard();
-      return;
-    }
-
     try {
-      const existingSessionId = signIn?.existingSession?.sessionId || signUp?.existingSession?.sessionId;
-      if (existingSessionId) {
-        await clerk.setActive({ session: existingSessionId });
-        enterDashboard();
+      const result = await resolveClerkGoogleTransfer({ clerk, signIn, signUp });
+      if (result.status === 'complete') {
+        try {
+          window.history.replaceState({}, '', '/dashboard');
+        } catch {
+          // Ignore history restriction
+        }
+        setSsoCompletedInClerk(true);
         return;
       }
 
-      if (signIn?.status === 'complete') {
-        const { error: finErr } = await signIn.finalize();
-        if (!finErr) {
-          enterDashboard();
-          return;
+      if (result.status === 'needs_input') {
+        try {
+          window.history.replaceState({}, '', '/signup');
+        } catch {
+          // Ignore history restriction
         }
+        setIsSsoCallback(false);
+        setSsoCompletedInClerk(false);
+        setMode('signup');
+        setPendingSsoInput({
+          missingFields: result.missingFields || [],
+          unverifiedFields: result.unverifiedFields || [],
+          email: result.email,
+        });
+        setError(result.error || '');
+        setLoading(false);
+        return;
       }
 
-      if (signUp) {
-        if (signIn?.isTransferable && !signUp.id) {
-          await signUp.create({ transfer: true });
+      try {
+        window.history.replaceState({}, '', '/login');
+      } catch {
+        // Ignore history restriction
+      }
+      setIsSsoCallback(false);
+      setSsoCompletedInClerk(false);
+      setMode('login');
+      setError(result.error || 'Sesi Google belum berhasil diaktifkan. Silakan coba lagi.');
+      setLoading(false);
+    } finally {
+      resolvingSsoRef.current = false;
+    }
+  }
+
+  async function handleCompletePendingSso(e: FormEvent) {
+    e.preventDefault();
+    if (!pendingSsoInput || !signUp) return;
+    setError('');
+    setLoading(true);
+    try {
+      const needsEmailVerify = pendingSsoInput.unverifiedFields.includes('email_address');
+      const needsPhoneVerify = pendingSsoInput.unverifiedFields.includes('phone_number');
+
+      if (ssoCodeSent && ssoCode.trim()) {
+        if (needsEmailVerify) {
+          const { error: vErr } = await signUp.verifications.verifyEmailCode({ code: ssoCode.trim() });
+          if (vErr) {
+            setError(extractClerkErrorMessage(vErr, 'Kode verifikasi email tidak valid.'));
+            return;
+          }
+        } else if (needsPhoneVerify) {
+          const { error: vErr } = await signUp.verifications.verifyPhoneCode({ code: ssoCode.trim() });
+          if (vErr) {
+            setError(extractClerkErrorMessage(vErr, 'Kode verifikasi telepon tidak valid.'));
+            return;
+          }
         }
-        if (signUp.status === 'missing_requirements') {
-          const missing = Array.isArray(signUp.missingFields) ? signUp.missingFields : [];
-          const patch: {
-            legalAccepted?: boolean;
-            username?: string;
-            firstName?: string;
-            lastName?: string;
-          } = {};
-          if (missing.includes('legal_accepted')) {
-            patch.legalAccepted = true;
-          }
-          if (missing.includes('username')) {
-            const rawLocal = (signUp.emailAddress || 'cerra')
-              .split('@')[0]
-              .toLowerCase()
-              .replace(/[^a-z0-9_]/g, '');
-            const suffix = Math.random().toString(36).slice(2, 6);
-            patch.username = `${rawLocal.slice(0, 14) || 'user'}_${suffix}`;
-          }
-          if (missing.includes('first_name')) {
-            patch.firstName = (signUp.emailAddress || 'Cerra').split('@')[0].slice(0, 32) || 'Cerra';
-          }
-          if (missing.includes('last_name')) {
-            patch.lastName = 'User';
-          }
-          if (Object.keys(patch).length > 0) {
-            await signUp.update(patch);
-          }
+      } else {
+        const patch: {
+          username?: string;
+          password?: string;
+          phoneNumber?: string;
+          legalAccepted?: boolean;
+        } = { legalAccepted: true };
+        if (pendingSsoInput.missingFields.includes('username') && ssoUsername.trim()) {
+          patch.username = ssoUsername.trim();
         }
-        if (signUp.status === 'complete') {
-          const { error: finErr } = await signUp.finalize();
-          if (!finErr) {
-            enterDashboard();
+        if (pendingSsoInput.missingFields.includes('password') && ssoPassword) {
+          patch.password = ssoPassword;
+        }
+        if (pendingSsoInput.missingFields.includes('phone_number') && ssoPhone.trim()) {
+          patch.phoneNumber = ssoPhone.trim();
+        }
+        const { error: uErr } = await signUp.update(patch);
+        if (uErr) {
+          setError(extractClerkErrorMessage(uErr, 'Gagal melengkapi data akun Google.'));
+          return;
+        }
+        if (
+          signUp.status !== 'complete' &&
+          (needsEmailVerify || needsPhoneVerify || signUp.unverifiedFields?.length)
+        ) {
+          const unv = signUp.unverifiedFields || pendingSsoInput.unverifiedFields;
+          if (unv.includes('email_address')) {
+            const { error: sendErr } = await signUp.verifications.sendEmailCode();
+            if (sendErr) {
+              setError(extractClerkErrorMessage(sendErr, 'Gagal mengirim kode verifikasi email.'));
+              return;
+            }
+            setSsoCodeSent(true);
+            setPendingSsoInput((prev) =>
+              prev ? { ...prev, unverifiedFields: ['email_address'] } : prev
+            );
+            return;
+          }
+          if (unv.includes('phone_number')) {
+            const { error: sendErr } = await signUp.verifications.sendPhoneCode();
+            if (sendErr) {
+              setError(extractClerkErrorMessage(sendErr, 'Gagal mengirim kode verifikasi telepon.'));
+              return;
+            }
+            setSsoCodeSent(true);
+            setPendingSsoInput((prev) =>
+              prev ? { ...prev, unverifiedFields: ['phone_number'] } : prev
+            );
             return;
           }
         }
       }
-    } catch {
-      // Fall through cleanly below
-    }
 
-    if (clerk.session) {
-      enterDashboard();
-      return;
+      const resolved = await resolveClerkGoogleTransfer({ clerk, signIn, signUp });
+      if (resolved.status === 'complete') {
+        setPendingSsoInput(null);
+        setSsoCodeSent(false);
+        setSsoCompletedInClerk(true);
+        return;
+      }
+      if (resolved.status === 'needs_input') {
+        setPendingSsoInput({
+          missingFields: resolved.missingFields || [],
+          unverifiedFields: resolved.unverifiedFields || [],
+          email: resolved.email || pendingSsoInput.email,
+        });
+        setError(resolved.error || 'Lengkapi data yang tersisa untuk menyelesaikan pendaftaran.');
+        return;
+      }
+      setError(resolved.error || 'Gagal menyelesaikan pendaftaran akun Google.');
+    } catch (err: unknown) {
+      setError(extractClerkErrorMessage(err, 'Gagal menyelesaikan pendaftaran akun Google.'));
+    } finally {
+      setLoading(false);
     }
-
-    try {
-      window.history.replaceState({}, '', '/login');
-    } catch {
-      // Ignore history restriction
-    }
-    setIsSsoCallback(false);
-    setSsoCompletedInClerk(false);
-    setMode('login');
-    setError(
-      fallbackMode === 'signup'
-        ? 'Akun Google perlu diselesaikan sekali lagi. Silakan klik Login with Google.'
-        : 'Sesi Google belum aktif. Silakan klik Login with Google kembali.'
-    );
   }
 
   if (isSsoCallback) {
@@ -1019,15 +1060,119 @@ function ClerkAuthFlow({
             setSsoCompletedInClerk(true);
           }}
           navigateToSignIn={() => {
-            void completeGoogleSsoOrFallback('login');
+            void completeGoogleSsoOrFallback();
           }}
           navigateToSignUp={() => {
-            void completeGoogleSsoOrFallback('signup');
+            void completeGoogleSsoOrFallback();
           }}
         />
       </>
     );
   }
+
+  const pendingSsoContent = pendingSsoInput ? (
+    <form onSubmit={(e) => void handleCompletePendingSso(e)} className="flex flex-col gap-4">
+      <div className="rounded-2xl border border-neutral-200 bg-neutral-50 px-4 py-3 text-xs text-neutral-700">
+        Akun Google{pendingSsoInput.email ? ` (${pendingSsoInput.email})` : ''} sudah terhubung. Lengkapi langkah terakhir ini untuk langsung masuk ke Dashboard.
+      </div>
+
+      {!ssoCodeSent && pendingSsoInput.missingFields.includes('username') && (
+        <div className="flex flex-col gap-2">
+          <label htmlFor="sso-username" className="text-sm font-medium text-neutral-800">
+            Username
+          </label>
+          <input
+            id="sso-username"
+            type="text"
+            required
+            value={ssoUsername}
+            onChange={(e) => setSsoUsername(e.target.value)}
+            placeholder="Pilih username"
+            className="w-full rounded-full border border-neutral-200 bg-white px-5 py-3 text-sm text-neutral-900 placeholder:text-neutral-300 focus:border-neutral-900 focus:ring-1 focus:ring-neutral-900 focus:outline-none"
+          />
+        </div>
+      )}
+
+      {!ssoCodeSent && pendingSsoInput.missingFields.includes('password') && (
+        <div className="flex flex-col gap-2">
+          <label htmlFor="sso-password" className="text-sm font-medium text-neutral-800">
+            Password
+          </label>
+          <input
+            id="sso-password"
+            type="password"
+            required
+            minLength={8}
+            value={ssoPassword}
+            onChange={(e) => setSsoPassword(e.target.value)}
+            placeholder="Buat password (min. 8 karakter)"
+            className="w-full rounded-full border border-neutral-200 bg-white px-5 py-3 text-sm text-neutral-900 placeholder:text-neutral-300 focus:border-neutral-900 focus:ring-1 focus:ring-neutral-900 focus:outline-none"
+          />
+        </div>
+      )}
+
+      {!ssoCodeSent && pendingSsoInput.missingFields.includes('phone_number') && (
+        <div className="flex flex-col gap-2">
+          <label htmlFor="sso-phone" className="text-sm font-medium text-neutral-800">
+            Nomor Telepon
+          </label>
+          <input
+            id="sso-phone"
+            type="tel"
+            required
+            value={ssoPhone}
+            onChange={(e) => setSsoPhone(e.target.value)}
+            placeholder="+6281234567890"
+            className="w-full rounded-full border border-neutral-200 bg-white px-5 py-3 text-sm text-neutral-900 placeholder:text-neutral-300 focus:border-neutral-900 focus:ring-1 focus:ring-neutral-900 focus:outline-none"
+          />
+        </div>
+      )}
+
+      {ssoCodeSent && (
+        <div className="flex flex-col gap-2">
+          <label htmlFor="sso-code" className="text-sm font-medium text-neutral-800">
+            Kode Verifikasi
+          </label>
+          <input
+            id="sso-code"
+            type="text"
+            required
+            value={ssoCode}
+            onChange={(e) => setSsoCode(e.target.value)}
+            placeholder="Masukkan kode verifikasi"
+            className="w-full rounded-full border border-neutral-200 bg-white px-5 py-3 text-sm tracking-widest text-neutral-900 placeholder:tracking-normal placeholder:text-neutral-300 focus:border-neutral-900 focus:ring-1 focus:ring-neutral-900 focus:outline-none"
+          />
+        </div>
+      )}
+
+      {error && (
+        <p className="rounded-2xl border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-700">
+          {error}
+        </p>
+      )}
+
+      <button
+        type="submit"
+        disabled={loading}
+        className="w-full rounded-full bg-linear-to-b from-[#3a3a3a] to-[#121212] px-6 py-3.5 text-sm font-medium text-white shadow-sm transition-all hover:opacity-90 active:scale-[0.98] disabled:opacity-60"
+      >
+        {loading ? 'Menyelesaikan...' : ssoCodeSent ? 'Verifikasi & Masuk Dashboard' : 'Selesaikan & Masuk Dashboard'}
+      </button>
+
+      <button
+        type="button"
+        disabled={loading}
+        onClick={() => {
+          setPendingSsoInput(null);
+          setSsoCodeSent(false);
+          setError('');
+        }}
+        className="text-xs font-medium text-neutral-500 hover:text-neutral-900 hover:underline"
+      >
+        Batal dan kembali ke form login
+      </button>
+    </form>
+  ) : undefined;
 
   return (
     <AuthShell
@@ -1035,6 +1180,7 @@ function ClerkAuthFlow({
       onToggleMode={() => {
         setError('');
         setVerificationPending(false);
+        setPendingSsoInput(null);
         const nextMode = mode === 'signup' ? 'login' : 'signup';
         setMode(nextMode);
         try {
@@ -1060,6 +1206,7 @@ function ClerkAuthFlow({
       onGoogleLogin={() => void handleGoogleLogin()}
       onSubmit={(e) => void handleSubmit(e)}
       onBackToLanding={onBackToLanding}
+      extraContent={pendingSsoContent}
     />
   );
 }

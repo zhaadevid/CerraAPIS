@@ -5904,7 +5904,7 @@ async function verifyClerkJwtAndFetchUser(
   if (typeof payloadJson.azp === 'string' && payloadJson.azp.trim()) {
     try {
       const azpUrl = new URL(payloadJson.azp);
-      const reqHost = (req.header('x-forwarded-host') || req.header('host') || '').toLowerCase().split(':')[0];
+      const reqHost = (req.header('x-forwarded-host')?.split(',')[0] || req.header('host') || '').trim().toLowerCase().split(':')[0];
       const azpHost = azpUrl.hostname.toLowerCase();
       const allowedAzp =
         azpHost === reqHost ||
@@ -6095,6 +6095,11 @@ app.post('/api/auth/clerk-sync', async (req, res) => {
     ok: true,
     synced: false,
     storage: 'local',
+    user: {
+      email: verifiedEmail,
+      name: verifiedName || verifiedEmail.split('@')[0],
+      avatarUrl: verifiedAvatar,
+    },
     message: 'Supabase belum dikonfigurasi. Tambahkan SUPABASE_URL dan SUPABASE_SERVICE_ROLE_KEY di Settings -> Secrets.',
   });
 });
@@ -6532,12 +6537,18 @@ app.delete('/api/conversations', async (req, res) => {
 // Enforce real Pay-As-You-Go balance verification on gateway and chat endpoints
 const ENFORCE_BALANCE_402 = true;
 
-const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'azhapranaja17@gmail.com').trim().toLowerCase();
+const ADMIN_EMAILS = new Set(
+  (process.env.ADMIN_EMAIL || 'azhapranaja17@gmail.com')
+    .split(/[\s,;]+/)
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean)
+);
+const ADMIN_EMAIL = Array.from(ADMIN_EMAILS)[0] || 'azhapranaja17@gmail.com';
 const MIN_TOPUP_IDR = 10000;
 const MAX_TOPUP_IDR = 1000000;
 
 function isAdminEmail(email: unknown): boolean {
-  return Boolean(ADMIN_EMAIL) && typeof email === 'string' && email.trim().toLowerCase() === ADMIN_EMAIL;
+  return ADMIN_EMAILS.size > 0 && typeof email === 'string' && ADMIN_EMAILS.has(email.trim().toLowerCase());
 }
 
 function normalizeIpToken(raw: string | undefined | null): string {

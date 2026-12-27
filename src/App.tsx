@@ -23,6 +23,7 @@ import { ScreenSkeleton } from './components/ScreenSkeleton';
 import { LandingPage } from './components/LandingPage';
 import type { AuthSuccessPayload } from './components/AuthPage';
 import type { LegalPageType } from './components/LegalPage';
+import { isAdminSsoCallbackContext, setUserClerkOwner } from './lib/clerkSso';
 
 const isClerkEnabled =
   typeof import.meta.env.VITE_CLERK_PUBLISHABLE_KEY === 'string' &&
@@ -81,12 +82,7 @@ function isAdminPortalLocation(): boolean {
   try {
     const path = window.location.pathname.toLowerCase().replace(/\/+$/, '') || '/';
     if (path === '/role/admin') return true;
-    const hasAdminSsoCookie = document.cookie
-      .split(';')
-      .some((part) => part.trim() === 'cerra_admin_sso=1');
-    if (path === '/sso-callback' && hasAdminSsoCookie) {
-      return true;
-    }
+    if (isAdminSsoCallbackContext()) return true;
   } catch {
     // Ignore URL errors
   }
@@ -1047,16 +1043,7 @@ export default function App() {
     const shouldRedirect = opts?.redirect !== false;
     const cleanEmail = payload.email.trim().toLowerCase();
     const derived = deriveProfileFromEmail(cleanEmail);
-    try {
-      localStorage.setItem('cerra_clerk_owner', 'user');
-      const securePart =
-        typeof window !== 'undefined' && window.location.protocol === 'https:'
-          ? '; SameSite=None; Secure'
-          : '; SameSite=Lax';
-      document.cookie = `cerra_admin_sso=; Path=/; Max-Age=0${securePart}`;
-    } catch {
-      // Ignore storage/cookie restrictions
-    }
+    setUserClerkOwner();
     setSsoCallbackPending(false);
     setServerSessionChecked(true);
     setServerSessionValid(true);

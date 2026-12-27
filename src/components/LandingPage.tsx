@@ -15,7 +15,6 @@ import {
 } from 'lucide-react';
 import type { Language } from '../lib/types';
 import { CERRA_LOGO_URL } from '../lib/assets';
-import { ParticleMeshBg } from './ParticleMeshBg';
 
 interface LandingPageProps {
   language: Language;
@@ -540,26 +539,26 @@ export function LandingPage({
               </motion.div>
             </div>
 
-            {/* Interactive Base URL Card with Green <-> White Alternating Particle Mesh */}
+            {/* Base URL Card with Emerald Green Shimmer Background */}
             <motion.div {...fadeUpHero(0.14)} className="lg:col-span-6">
-              <div className="group relative h-full min-h-[260px] overflow-hidden rounded-3xl border border-[#0B3A2A] bg-[#031711] shadow-[0_20px_50px_-24px_rgba(6,71,52,0.5)] sm:min-h-[340px]">
-                <ParticleMeshBg
-                  seed="cerra-landing-base-url"
-                  colorMode="emerald-white"
-                  nodeCount={36}
-                  maxLinkDist={118}
-                  interactive
+              <div className="cerra-green-shimmer-card group relative h-full min-h-[260px] overflow-hidden rounded-3xl border border-[#147A5B]/55 shadow-[0_20px_50px_-24px_rgba(6,71,52,0.55)] sm:min-h-[340px]">
+                {/* Smooth animated shimmer sweep */}
+                <div
+                  aria-hidden="true"
+                  className="cerra-green-shimmer-sweep pointer-events-none absolute inset-y-0 -left-1/4 w-3/4 will-change-transform"
                 />
-
-                {/* Bottom contrast overlay + Base URL readout */}
-                <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#02110C]/90 via-[#031711]/15 to-transparent" />
+                {/* Soft bottom contrast scrim */}
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#022017]/55 via-transparent to-transparent"
+                />
 
                 <div className="relative z-10 flex h-full flex-col justify-between p-5 sm:p-7">
                   <div className="flex items-center justify-between gap-3">
-                    <span className="font-mono text-xs font-medium text-[#A7F3D0]/85">
+                    <span className="font-mono text-xs font-medium text-white/90">
                       cerrapi.web.id
                     </span>
-                    <span className="font-mono text-xs text-white/75">
+                    <span className="font-mono text-xs text-white/85">
                       JSON · SSE
                     </span>
                   </div>

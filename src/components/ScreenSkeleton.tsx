@@ -19,14 +19,16 @@ interface ScreenSkeletonProps {
 }
 
 function StatusBadge({ label }: { label?: string }) {
-  return (
-    <div className="flex items-center gap-2 rounded-full border border-[#E2E4EC] bg-[#F7F7FF] px-3 py-1.5">
-      <span className="h-4 w-4 shrink-0 animate-spin rounded-full border-2 border-[#064734]/20 border-t-[#064734]" />
-      {label ? (
-        <span className="text-xs font-medium text-[#0D1F18]">{label}</span>
-      ) : (
+  if (!label) {
+    return (
+      <div className="flex items-center rounded-full border border-[#E2E4EC] bg-[#F7F7FF] px-3 py-1.5">
         <div className="cerra-skeleton-shimmer h-2.5 w-16 rounded-full" />
-      )}
+      </div>
+    );
+  }
+  return (
+    <div className="flex items-center rounded-full border border-[#E2E4EC] bg-[#F7F7FF] px-3 py-1.5">
+      <span className="text-xs font-medium text-[#0D1F18]">{label}</span>
     </div>
   );
 }
@@ -666,7 +668,7 @@ function LegalScreenSkeleton() {
   );
 }
 
-/** Matches centered card pages (ResetPasswordPage & NotFoundPage) */
+/** Matches centered card pages (ResetPasswordPage) */
 function CenteredCardScreenSkeleton({ label }: { label?: string }) {
   return (
     <div className="flex min-h-screen items-center justify-center bg-[#F7F7FF] px-4 py-12 text-[#0D1F18]" aria-busy="true" aria-live="polite">
@@ -685,6 +687,29 @@ function CenteredCardScreenSkeleton({ label }: { label?: string }) {
         </div>
         <div className="cerra-skeleton-shimmer h-11 w-full rounded-full" />
       </div>
+    </div>
+  );
+}
+
+/** Matches full-screen NotFoundPage with sticky header and centered 404 stage */
+function NotFoundScreenSkeleton() {
+  return (
+    <div className="flex min-h-screen flex-col bg-[#F7F7FF] text-[#0D1F18]" aria-busy="true" aria-live="polite">
+      <header className="sticky top-0 z-10 h-16 shrink-0 border-b border-[#E2E4EC]/80 bg-[#F7F7FF]/90">
+        <div className="mx-auto flex h-full max-w-6xl items-center justify-between px-4 sm:px-6 lg:px-8">
+          <div className="flex items-center gap-2.5">
+            <div className="cerra-skeleton-shimmer h-8 w-8 rounded-lg" />
+            <div className="cerra-skeleton-shimmer h-4 w-24 rounded-full" />
+          </div>
+          <div className="cerra-skeleton-shimmer h-9 w-24 rounded-full" />
+        </div>
+      </header>
+      <main className="flex flex-1 flex-col items-center justify-center px-6 py-16 text-center">
+        <div className="cerra-skeleton-shimmer h-32 w-72 rounded-3xl sm:h-44 sm:w-[440px]" />
+        <div className="cerra-skeleton-shimmer mt-7 h-7 w-60 rounded-xl" />
+        <div className="cerra-skeleton-shimmer mt-3 h-4 w-80 max-w-full rounded-full" />
+        <div className="cerra-skeleton-shimmer mt-8 h-11 w-32 rounded-full" />
+      </main>
     </div>
   );
 }
@@ -729,7 +754,10 @@ export function ScreenSkeleton({
   if (page === 'legal') {
     return <LegalScreenSkeleton />;
   }
-  if (page === 'reset' || page === 'notfound') {
+  if (page === 'notfound') {
+    return <NotFoundScreenSkeleton />;
+  }
+  if (page === 'reset') {
     return <CenteredCardScreenSkeleton label={label} />;
   }
 

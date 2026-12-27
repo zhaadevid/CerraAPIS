@@ -50,10 +50,22 @@ import {
   useAuth,
   useClerk,
   useSignIn,
+  useSignUp,
   useUser,
 } from '@clerk/react';
 import { CERRA_LOGO_URL } from '../lib/assets';
 import { formatCompactNumber, formatIDR } from '../lib/store';
+import {
+  clearAdminClerkOwnerIfSet,
+  clearAdminSsoFlags,
+  extractClerkErrorMessage,
+  isAdminClerkOwner,
+  isExistingSessionClerkError,
+  markAdminClerkOwner,
+  resolveClerkGoogleTransfer,
+  setAdminSsoFlags,
+  waitForClerkToken,
+} from '../lib/clerkSso';
 
 const CLERK_ENABLED = Boolean(
   typeof import.meta.env.VITE_CLERK_PUBLISHABLE_KEY === 'string' &&
@@ -61,26 +73,6 @@ const CLERK_ENABLED = Boolean(
 );
 
 const ADMIN_SECTION_STORAGE_KEY = 'cerra_admin_section';
-
-function clearAdminSsoFlagCookie(): void {
-  try {
-    const securePart =
-      typeof window !== 'undefined' && window.location.protocol === 'https:'
-        ? '; SameSite=None; Secure'
-        : '; SameSite=Lax';
-    document.cookie = `cerra_admin_sso=; Path=/; Max-Age=0${securePart}`;
-  } catch {
-    // Ignore cookie restrictions
-  }
-}
-
-function markAdminClerkOwner(): void {
-  try {
-    localStorage.setItem('cerra_clerk_owner', 'admin');
-  } catch {
-    // Ignore storage restrictions
-  }
-}
 
 interface AdminKpis {
   totalUsers: number;
@@ -416,9 +408,10 @@ function ClerkAdminAuthGate({
 }: {
   onAuthorized: (user: { email: string; name?: string; avatarUrl?: string | null }) => void;
 }) {
+  const clerk = useClerk();
   const { signIn } = useSignIn();
-  const { signOut } = useClerk();
-  const { isSignedIn, getToken } = useAuth();
+  const { signUp } = useSignUp();
+  const { isLoaded, isSignedIn, getToken } = useAuth();
   const { user } = useUser();
 
   const [loading, setLoading] = useState(false);
@@ -426,39 +419,75 @@ function ClerkAdminAuthGate({
   const [unauthorizedGoogle, setUnauthorizedGoogle] = useState(false);
   const [isSsoCallback, setIsSsoCallback] = useState<boolean>(() => {
     try {
-      return window.location.pathname === '/sso-callback';
+      return window.location.pathname.toLowerCase().replace(/\/+$/, '') === '/sso-callback';
     } catch {
       return false;
     }
   });
+  const [ssoCompleted, setSsoCompleted] = useState(false);
   const syncedIdRef = useRef<string | null>(null);
+  const resolvingRef = useRef(false);
 
   useEffect(() => {
-    if (!isSignedIn || !user) {
+    if (!isLoaded) return;
+    // Do not auto-submit a regular main-site user's Clerk session into /role/admin before they click Login with Google
+    if (!isAdminClerkOwner() && !ssoCompleted) {
+      return;
+    }
+    const signedInReady = Boolean(ssoCompleted || isSignedIn);
+    if (!signedInReady) {
       setUnauthorizedGoogle(false);
       return;
     }
-    const primaryEmail = user.primaryEmailAddress?.emailAddress?.trim().toLowerCase() || '';
-    if (!primaryEmail) return;
-    if (syncedIdRef.current === `${user.id}:${primaryEmail}`) return;
-    syncedIdRef.current = `${user.id}:${primaryEmail}`;
+
+    const activeUser = user || clerk.user;
+    const primaryEmail = (
+      activeUser?.primaryEmailAddress?.emailAddress ||
+      activeUser?.emailAddresses?.[0]?.emailAddress ||
+      ''
+    )
+      .trim()
+      .toLowerCase();
+    const syncKey = activeUser?.id ? `${activeUser.id}:${primaryEmail}` : ssoCompleted ? 'admin-sso-active' : '';
+    if (!syncKey || syncedIdRef.current === syncKey) return;
+    syncedIdRef.current = syncKey;
 
     setLoading(true);
     setError('');
     setUnauthorizedGoogle(false);
     void (async () => {
       try {
-        const token = await getToken();
-        const res = await fetch('/api/admin/auth/clerk-sync', {
+        const token = await waitForClerkToken(getToken);
+        if (!token) {
+          syncedIdRef.current = null;
+          setError('Token sesi Google belum siap. Silakan coba klik Login with Google kembali.');
+          return;
+        }
+        let res = await fetch('/api/admin/auth/clerk-sync', {
           method: 'POST',
           credentials: 'include',
           cache: 'no-store',
           headers: {
             'Content-Type': 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            Authorization: `Bearer ${token}`,
           },
           body: JSON.stringify({}),
         });
+        if (res.status === 401) {
+          const freshToken = await getToken({ skipCache: true });
+          if (freshToken) {
+            res = await fetch('/api/admin/auth/clerk-sync', {
+              method: 'POST',
+              credentials: 'include',
+              cache: 'no-store',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${freshToken}`,
+              },
+              body: JSON.stringify({}),
+            });
+          }
+        }
         const json = (await res.json().catch(() => ({}))) as {
           ok?: boolean;
           error?: string;
@@ -467,36 +496,36 @@ function ClerkAdminAuthGate({
         if (!res.ok || !json.ok || !json.user) {
           if (res.status === 403) {
             setUnauthorizedGoogle(true);
+          } else {
+            // Allow retry on transient failures (401/5xx)
+            syncedIdRef.current = null;
           }
           setError(json.error || 'Akses admin ditolak oleh server.');
           return;
         }
         markAdminClerkOwner();
-        clearAdminSsoFlagCookie();
+        clearAdminSsoFlags();
         onAuthorized(json.user);
       } catch {
+        syncedIdRef.current = null;
         setError('Gagal memverifikasi sesi Google dengan server.');
       } finally {
         setLoading(false);
       }
     })();
-  }, [isSignedIn, user, getToken, onAuthorized]);
+  }, [isLoaded, isSignedIn, user, clerk, getToken, onAuthorized, ssoCompleted]);
 
   async function handleGoogleAdminLogin() {
     setError('');
+    setUnauthorizedGoogle(false);
     if (!signIn) return;
     setLoading(true);
     syncedIdRef.current = null;
     try {
-      markAdminClerkOwner();
-      if (isSignedIn || user) {
-        await signOut().catch(() => {});
+      setAdminSsoFlags();
+      if (isSignedIn || user || clerk.session || clerk.user) {
+        await clerk.signOut().catch(() => {});
       }
-      const securePart =
-        typeof window !== 'undefined' && window.location.protocol === 'https:'
-          ? '; SameSite=None; Secure'
-          : '; SameSite=Lax';
-      document.cookie = `cerra_admin_sso=1; Path=/; Max-Age=300${securePart}`;
       const targetRedirect = `${window.location.origin}/role/admin`;
       const { error: ssoErr } = await signIn.sso({
         strategy: 'oauth_google',
@@ -505,25 +534,70 @@ function ClerkAdminAuthGate({
         redirectCallbackUrl: `${window.location.origin}/sso-callback`,
       });
       if (ssoErr) {
-        setError('Gagal memulai login Google.');
+        if (isExistingSessionClerkError(ssoErr)) {
+          setSsoCompleted(true);
+          return;
+        }
+        setError(extractClerkErrorMessage(ssoErr, 'Gagal memulai login Google Admin.'));
         setLoading(false);
       }
-    } catch {
-      setError('Gagal memulai login Google.');
+    } catch (err: unknown) {
+      if (isExistingSessionClerkError(err)) {
+        setSsoCompleted(true);
+        return;
+      }
+      setError(extractClerkErrorMessage(err, 'Gagal memulai login Google Admin.'));
       setLoading(false);
     }
   }
 
   async function handleSwitchGoogleAccount() {
     setError('');
+    setUnauthorizedGoogle(false);
     syncedIdRef.current = null;
+    setSsoCompleted(false);
     try {
-      markAdminClerkOwner();
-      clearAdminSsoFlagCookie();
-      await signOut();
+      clearAdminSsoFlags();
+      clearAdminClerkOwnerIfSet();
+      await clerk.signOut().catch(() => {});
       await fetch('/api/admin/auth/logout', { method: 'POST', credentials: 'include' });
     } catch {
       // Ignore cleanup errors
+    }
+  }
+
+  async function handleAdminSsoTransfer() {
+    if (resolvingRef.current) return;
+    resolvingRef.current = true;
+    const dest = '/role/admin';
+    try {
+      const result = await resolveClerkGoogleTransfer({ clerk, signIn, signUp });
+      if (result.status === 'complete') {
+        markAdminClerkOwner();
+        clearAdminSsoFlags();
+        try {
+          window.history.replaceState({}, '', dest);
+        } catch {
+          // Ignore history restriction
+        }
+        setSsoCompleted(true);
+        setIsSsoCallback(false);
+        return;
+      }
+      clearAdminSsoFlags();
+      try {
+        window.history.replaceState({}, '', dest);
+      } catch {
+        // Ignore history restriction
+      }
+      setIsSsoCallback(false);
+      setError(
+        result.error ||
+          'Akun Google admin perlu diverifikasi ulang. Pastikan email admin sudah terdaftar dan coba lagi.'
+      );
+      setLoading(false);
+    } finally {
+      resolvingRef.current = false;
     }
   }
 
@@ -534,20 +608,21 @@ function ClerkAdminAuthGate({
         <ScreenSkeleton page="admin" label="Memverifikasi akun Google Admin..." />
         <HandleSSOCallback
           navigateToApp={() => {
-            clearAdminSsoFlagCookie();
             markAdminClerkOwner();
-            window.history.replaceState({}, '', dest);
+            clearAdminSsoFlags();
+            try {
+              window.history.replaceState({}, '', dest);
+            } catch {
+              // Ignore history restriction
+            }
+            setSsoCompleted(true);
             setIsSsoCallback(false);
           }}
           navigateToSignIn={() => {
-            clearAdminSsoFlagCookie();
-            window.history.replaceState({}, '', dest);
-            setIsSsoCallback(false);
+            void handleAdminSsoTransfer();
           }}
           navigateToSignUp={() => {
-            clearAdminSsoFlagCookie();
-            window.history.replaceState({}, '', dest);
-            setIsSsoCallback(false);
+            void handleAdminSsoTransfer();
           }}
         />
       </>
@@ -559,7 +634,7 @@ function ClerkAdminAuthGate({
       loading={loading}
       error={error}
       clerkConfigured={true}
-      showSwitchAccount={Boolean(isSignedIn && unauthorizedGoogle)}
+      showSwitchAccount={Boolean((isSignedIn || clerk.session) && unauthorizedGoogle)}
       onGoogleLogin={() => void handleGoogleAdminLogin()}
       onSwitchAccount={() => void handleSwitchGoogleAccount()}
     />
@@ -632,6 +707,8 @@ function AdminLoginShell({
             Ganti Akun Google
           </button>
         )}
+
+        <div id="clerk-captcha" className="mt-3 flex justify-center" />
 
         <div className="mt-6 flex items-center gap-2 border-t border-[#ECEEF3] pt-4 text-[11px] text-[#52605A]">
           <ShieldCheck className="h-3.5 w-3.5 text-[#064734]" />
@@ -826,7 +903,8 @@ export function AdminDashboardView() {
 
   async function handleLogout() {
     try {
-      clearAdminSsoFlagCookie();
+      clearAdminSsoFlags();
+      clearAdminClerkOwnerIfSet();
       await fetch('/api/admin/auth/logout', { method: 'POST', credentials: 'include' });
     } catch {
       // Ignore error

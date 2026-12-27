@@ -736,3 +736,163 @@ html[data-theme="dark"] .cerra-admin-card-lift:hover {
   box-shadow: 0 12px 28px -18px rgba(0, 0, 0, 0.7);
 }
 
+/* Full-screen 404 Liquid Glass visual treatment */
+@keyframes cerraLiquidDriftA {
+  0%, 100% {
+    transform: translate3d(-6%, -4%, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(5%, 6%, 0) scale(1.06);
+  }
+}
+
+@keyframes cerraLiquidDriftB {
+  0%, 100% {
+    transform: translate3d(6%, 4%, 0) scale(1.03);
+  }
+  50% {
+    transform: translate3d(-5%, -5%, 0) scale(0.96);
+  }
+}
+
+.cerra-404-orb-a {
+  background: radial-gradient(
+    circle at 35% 35%,
+    rgba(16, 185, 129, 0.32),
+    rgba(6, 71, 52, 0.14) 55%,
+    transparent 74%
+  );
+  animation: cerraLiquidDriftA 12s ease-in-out infinite;
+}
+
+.cerra-404-orb-b {
+  background: radial-gradient(
+    circle at 60% 45%,
+    rgba(56, 189, 248, 0.24),
+    rgba(122, 217, 179, 0.2) 52%,
+    transparent 75%
+  );
+  animation: cerraLiquidDriftB 15s ease-in-out infinite;
+}
+
+.cerra-404-orb-c {
+  background: radial-gradient(
+    circle at 50% 50%,
+    rgba(255, 255, 255, 0.85),
+    rgba(230, 240, 236, 0.45) 55%,
+    transparent 78%
+  );
+}
+
+.cerra-liquid-404-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  isolation: isolate;
+}
+
+.cerra-liquid-404-svg {
+  filter:
+    drop-shadow(0 28px 42px rgba(6, 71, 52, 0.18))
+    drop-shadow(0 8px 14px rgba(13, 31, 24, 0.08));
+}
+
+html[data-theme="dark"] .cerra-404-orb-a {
+  background: radial-gradient(
+    circle at 35% 35%,
+    rgba(52, 211, 153, 0.34),
+    rgba(6, 71, 52, 0.24) 55%,
+    transparent 74%
+  );
+}
+
+html[data-theme="dark"] .cerra-404-orb-b {
+  background: radial-gradient(
+    circle at 60% 45%,
+    rgba(56, 189, 248, 0.22),
+    rgba(16, 185, 129, 0.18) 52%,
+    transparent 75%
+  );
+}
+
+html[data-theme="dark"] .cerra-404-orb-c {
+  background: radial-gradient(
+    circle at 50% 50%,
+    rgba(122, 217, 179, 0.16),
+    rgba(16, 29, 24, 0.35) 55%,
+    transparent 78%
+  );
+}
+
+html[data-theme="dark"] .cerra-liquid-404-svg {
+  filter:
+    drop-shadow(0 30px 48px rgba(0, 0, 0, 0.55))
+    drop-shadow(0 6px 20px rgba(52, 211, 153, 0.14));
+}
+
+.cerra-404-glass-stop-1 { stop-color: #ffffff; stop-opacity: 0.92; }
+.cerra-404-glass-stop-2 { stop-color: #dff5ec; stop-opacity: 0.56; }
+.cerra-404-glass-stop-3 { stop-color: #9ed8c2; stop-opacity: 0.34; }
+.cerra-404-glass-stop-4 { stop-color: #f4faf7; stop-opacity: 0.78; }
+
+.cerra-404-rim-stop-1 { stop-color: #ffffff; stop-opacity: 0.98; }
+.cerra-404-rim-stop-2 { stop-color: #8fd7bc; stop-opacity: 0.68; }
+.cerra-404-rim-stop-3 { stop-color: #064734; stop-opacity: 0.38; }
+.cerra-404-rim-stop-4 { stop-color: #ffffff; stop-opacity: 0.88; }
+
+.cerra-404-caustic-stop-1 { stop-color: #064734; stop-opacity: 0.24; }
+.cerra-404-caustic-stop-2 { stop-color: #0ea5e9; stop-opacity: 0.18; }
+.cerra-404-caustic-stop-3 { stop-color: #10b981; stop-opacity: 0.22; }
+
+html[data-theme="dark"] .cerra-404-glass-stop-1 { stop-color: #f3fff9; stop-opacity: 0.72; }
+html[data-theme="dark"] .cerra-404-glass-stop-2 { stop-color: #8ae2c0; stop-opacity: 0.28; }
+html[data-theme="dark"] .cerra-404-glass-stop-3 { stop-color: #164e3c; stop-opacity: 0.34; }
+html[data-theme="dark"] .cerra-404-glass-stop-4 { stop-color: #d6f7ea; stop-opacity: 0.52; }
+
+html[data-theme="dark"] .cerra-404-rim-stop-1 { stop-color: #ffffff; stop-opacity: 0.9; }
+html[data-theme="dark"] .cerra-404-rim-stop-2 { stop-color: #7ad9b3; stop-opacity: 0.55; }
+html[data-theme="dark"] .cerra-404-rim-stop-3 { stop-color: #0c3527; stop-opacity: 0.72; }
+html[data-theme="dark"] .cerra-404-rim-stop-4 { stop-color: #b7f2da; stop-opacity: 0.7; }
+
+html[data-theme="dark"] .cerra-404-caustic-stop-1 { stop-color: #34d399; stop-opacity: 0.28; }
+html[data-theme="dark"] .cerra-404-caustic-stop-2 { stop-color: #38bdf8; stop-opacity: 0.22; }
+html[data-theme="dark"] .cerra-404-caustic-stop-3 { stop-color: #10b981; stop-opacity: 0.26; }
+
+@media (prefers-reduced-motion: reduce) {
+  .cerra-404-orb-a,
+  .cerra-404-orb-b,
+  .cerra-green-shimmer-sweep {
+    animation: none;
+  }
+}
+
+/* Emerald green shimmer background for LandingPage Base URL card */
+@keyframes cerraGreenShimmerSweep {
+  0% {
+    transform: translate3d(-135%, 0, 0) skewX(-18deg);
+  }
+  100% {
+    transform: translate3d(235%, 0, 0) skewX(-18deg);
+  }
+}
+
+.cerra-green-shimmer-card {
+  background:
+    radial-gradient(circle at 82% 18%, rgba(52, 211, 153, 0.28), transparent 46%),
+    radial-gradient(circle at 14% 88%, rgba(16, 185, 129, 0.2), transparent 50%),
+    linear-gradient(135deg, #043224 0%, #064734 45%, #0A6349 78%, #043526 100%);
+}
+
+.cerra-green-shimmer-sweep {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(167, 243, 208, 0.06) 28%,
+    rgba(236, 253, 245, 0.24) 50%,
+    rgba(167, 243, 208, 0.06) 72%,
+    transparent 100%
+  );
+  animation: cerraGreenShimmerSweep 4.2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
