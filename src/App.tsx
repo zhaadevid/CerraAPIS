@@ -266,6 +266,13 @@ export default function App() {
     }
   }, []);
 
+  const handleChildSessionExpired = useCallback(() => {
+    setServerSessionValid(false);
+    if (!isClerkEnabled) {
+      handleSessionExpired();
+    }
+  }, [handleSessionExpired]);
+
   const fetchServerConversations = useCallback(async (signal?: AbortSignal) => {
     try {
       const res = await fetch('/api/conversations', {
@@ -1029,6 +1036,16 @@ export default function App() {
     const shouldRedirect = opts?.redirect !== false;
     const cleanEmail = payload.email.trim().toLowerCase();
     const derived = deriveProfileFromEmail(cleanEmail);
+    try {
+      localStorage.setItem('cerra_clerk_owner', 'user');
+      const securePart =
+        typeof window !== 'undefined' && window.location.protocol === 'https:'
+          ? '; SameSite=None; Secure'
+          : '; SameSite=Lax';
+      document.cookie = `cerra_admin_sso=; Path=/; Max-Age=0${securePart}`;
+    } catch {
+      // Ignore storage/cookie restrictions
+    }
     setSsoCallbackPending(false);
     setServerSessionChecked(true);
     setServerSessionValid(true);
@@ -1560,12 +1577,7 @@ export default function App() {
             onExit={() => handleTabChange('dashboard')}
             onGoTopupAdd={openTopupAdd}
             onLogout={handleLogout}
-            onSessionExpired={() => {
-              setServerSessionValid(false);
-              if (!isClerkEnabled) {
-                handleSessionExpired();
-              }
-            }}
+            onSessionExpired={handleChildSessionExpired}
           />
         </Suspense>
       </>
@@ -1587,12 +1599,7 @@ export default function App() {
               syncTabPath('profile');
               window.scrollTo({ top: 0, behavior: 'smooth' });
             }}
-            onSessionExpired={() => {
-              setServerSessionValid(false);
-              if (!isClerkEnabled) {
-                handleSessionExpired();
-              }
-            }}
+            onSessionExpired={handleChildSessionExpired}
           />
         </Suspense>
       </>
@@ -1687,12 +1694,7 @@ export default function App() {
               <DashboardView
                 state={state}
                 onWalletSynced={handleWalletSynced}
-                onSessionExpired={() => {
-                  setServerSessionValid(false);
-                  if (!isClerkEnabled) {
-                    handleSessionExpired();
-                  }
-                }}
+                onSessionExpired={handleChildSessionExpired}
                 onGoTopup={openTopupAdd}
                 onGoModels={() => handleSelectModelsFilter('all')}
                 onGoChat={() => handleTabChange('chat')}
@@ -1725,12 +1727,7 @@ export default function App() {
                   state={state}
                   initialTab={topupInitialTab}
                   onWalletSynced={handleWalletSynced}
-                  onSessionExpired={() => {
-                    setServerSessionValid(false);
-                    if (!isClerkEnabled) {
-                      handleSessionExpired();
-                    }
-                  }}
+                  onSessionExpired={handleChildSessionExpired}
                 />
               )}
               {activeTab === 'profile' && (
@@ -1740,12 +1737,7 @@ export default function App() {
                   onRevokeSession={handleRevokeSession}
                   onOpenApiKeys={openApiKeysPage}
                   onLogout={handleLogout}
-                  onSessionExpired={() => {
-                    setServerSessionValid(false);
-                    if (!isClerkEnabled) {
-                      handleSessionExpired();
-                    }
-                  }}
+                  onSessionExpired={handleChildSessionExpired}
                 />
               )}
             </Suspense>

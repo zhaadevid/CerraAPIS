@@ -20,6 +20,7 @@ import {
   createSupabaseResetSlug,
   deleteSupabaseApiKey,
   deleteSupabaseConversation,
+  deleteSupabaseCustomProvider,
   deleteSupabaseMemory,
   deleteSupabasePromoCode,
   deleteSupabaseResetSlug,
@@ -41,6 +42,7 @@ import {
   listAllSupabaseApiKeys,
   listSupabaseApiKeysByEmail,
   listSupabaseConversations,
+  listSupabaseCustomProviders,
   listSupabaseMemories,
   listSupabasePromoCodes,
   markSupabaseApiKeyExpired,
@@ -52,9 +54,11 @@ import {
   updateSupabaseUserProfile,
   updateSupabaseWalletRow,
   upsertSupabaseConversation,
+  upsertSupabaseCustomProvider,
   upsertSupabasePromoCode,
   upsertSupabaseUser,
   type SupabaseApiKeyRow,
+  type SupabaseCustomProviderRow,
   type SupabaseDepositRow,
   type SupabasePromoCodeRow,
   type SupabaseWalletRow,
@@ -638,6 +642,7 @@ app.use((req, res, next) => {
   const skipTrafficMetrics =
     pathOnly === '/api/admin/overview' ||
     pathOnly === '/api/admin/auth/session' ||
+    pathOnly === '/api/admin/auth/logout' ||
     pathOnly.startsWith('/api/admin/traffic/');
 
   const nowMs = Date.now();
@@ -940,38 +945,92 @@ function cleanDisplayName(raw: string): string {
 }
 
 function normalizeGroupSlug(raw: string, modelId?: string): string {
-  const combined = `${raw || ''} ${modelId || ''}`.toLowerCase().replace(/^~+/, '').trim();
+  const idLower = (modelId || '').toLowerCase().replace(/^~+/, '').trim();
   const base = (raw || '').toLowerCase().replace(/^~+/, '').trim();
 
-  if (base.includes('qwen') || combined.includes('qwen/')) return 'qwen';
-  if (base.includes('meta') || base.includes('llama') || combined.includes('meta-llama/')) return 'meta';
-  if (base.includes('google') || base.includes('gemini') || combined.startsWith('google/') || combined.startsWith('gemini/')) return 'google';
-  if (base.includes('nvidia') || combined.includes('nvidia/')) return 'nvidia';
-  if (base.includes('cohere') || combined.includes('cohere/')) return 'cohere';
-  if (base.includes('deepseek') || combined.includes('deepseek')) return 'deepseek';
-  if (base.includes('mistral') || combined.includes('mistral')) return 'mistral';
-  if (base.includes('z-ai') || base.includes('zai') || base.includes('zhipu') || base.includes('glm') || combined.includes('glm')) return 'z-ai';
-  if (base.includes('openai') || combined.includes('openai/')) return 'openai';
-  if (base.includes('anthropic') || combined.includes('anthropic/')) return 'anthropic';
-  if (base.includes('microsoft') || combined.includes('microsoft/')) return 'microsoft';
-  if (base.includes('amazon') || combined.includes('amazon/')) return 'amazon';
-  if (base.includes('minimax') || combined.includes('minimax/')) return 'minimax';
-  if (base.includes('moonshot') || base.includes('kimi') || combined.includes('moonshot')) return 'moonshot';
-  if (base.includes('tencent') || combined.includes('tencent/')) return 'tencent';
-  if (base === 'x-ai' || base === 'xai' || combined.includes('x-ai/') || combined.includes('grok')) return 'x-ai';
-  if (base.includes('xiaomi') || combined.includes('xiaomi/')) return 'xiaomi';
-  if (base.includes('prime-intellect') || base.includes('prime')) return 'prime-intellect';
-  if (base.includes('particle')) return 'particle-ai';
-  if (base.includes('recursive')) return 'recursive';
-  if (base.includes('liquid')) return 'liquid';
-  if (base.includes('scaledown')) return 'scaledown';
-  if (base.includes('stealth')) return 'stealth';
-  if (base.includes('reflection')) return 'reflection';
-  if (base.includes('subquadratic')) return 'subquadratic';
-  if (base.includes('sensenova')) return 'sensenova';
-  if (base.includes('openrouter')) return 'openrouter';
+  const slashIdx = idLower.indexOf('/');
+  const idPrefix = slashIdx > 0 ? idLower.slice(0, slashIdx).trim() : '';
+  const idSlug = slashIdx > 0 ? idLower.slice(slashIdx + 1).trim() : idLower;
+
+  const detectFromText = (txt: string, strictPrefix: boolean): string | null => {
+    if (!txt) return null;
+    if (txt.includes('deepseek')) return 'deepseek';
+    if (txt.includes('qwen') || /\bqwq\b|qwq-/.test(txt)) return 'qwen';
+    if (txt.includes('nvidia') || /\bnemotron\b|nemotron-/.test(txt)) return 'nvidia';
+    if (
+      txt === 'google' ||
+      txt === 'gemini' ||
+      txt === 'gemma' ||
+      (strictPrefix
+        ? txt.startsWith('google') || txt.startsWith('gemini')
+        : /\b(gemini|gemma|imagen|veo|lyria|learnlm)\b|gemini-|gemma-/.test(txt))
+    ) {
+      return 'google';
+    }
+    if (
+      txt === 'openai' ||
+      (strictPrefix
+        ? txt.startsWith('openai')
+        : /\b(gpt|chatgpt|dall-e|whisper|tts-1|codex)\b|gpt[-_.]?\d|^o[134](?:-|$)|\/o[134](?:-|$)/.test(txt))
+    ) {
+      return 'openai';
+    }
+    if (
+      txt === 'anthropic' ||
+      txt === 'claude' ||
+      (strictPrefix ? txt.startsWith('anthropic') : /\bclaude\b|claude-/.test(txt))
+    ) {
+      return 'anthropic';
+    }
+    if (txt === 'x-ai' || txt === 'xai' || /\bgrok\b|grok-/.test(txt)) return 'x-ai';
+    if (/\b(mistral|mixtral|codestral|pixtral|ministral|devstral|magistral)\b|mistral|mixtral/.test(txt)) {
+      return 'mistral';
+    }
+    if (txt === 'z-ai' || txt === 'zai' || txt === 'zhipu' || /\b(glm|chatglm)\b|glm-/.test(txt)) {
+      return 'z-ai';
+    }
+    if (txt.includes('moonshot') || /\bkimi\b|kimi-/.test(txt)) return 'moonshot';
+    if (txt.includes('minimax') || /\bminimax\b/.test(txt)) return 'minimax';
+    if (txt === 'meta' || txt === 'meta-llama' || txt.includes('meta-llama') || txt.includes('llama')) {
+      return 'meta';
+    }
+    if (txt === 'cohere' || /\b(command-r|command-a)\b|cohere\//.test(txt)) return 'cohere';
+    if (txt === 'microsoft' || /\bphi-[234]|wizardlm/.test(txt)) return 'microsoft';
+    if (txt === 'amazon' || /\bnova-(pro|lite|micro|premier)\b/.test(txt)) return 'amazon';
+    if (txt === 'tencent' || txt.includes('hunyuan')) return 'tencent';
+    if (txt.includes('xiaomi') || /\bmimo\b/.test(txt)) return 'xiaomi';
+    if (txt.includes('prime-intellect') || /\bintellect\b/.test(txt)) return 'prime-intellect';
+    if (txt.includes('particle')) return 'particle-ai';
+    if (txt.includes('recursive')) return 'recursive';
+    if (txt.includes('liquid') || /\blfm-/.test(txt)) return 'liquid';
+    if (txt.includes('scaledown')) return 'scaledown';
+    if (txt.includes('stealth')) return 'stealth';
+    if (txt.includes('reflection')) return 'reflection';
+    if (txt.includes('subquadratic')) return 'subquadratic';
+    if (txt.includes('sensenova')) return 'sensenova';
+    if (txt.includes('fish-audio') || txt.includes('fishaudio')) return 'fish-audio';
+    if (txt === 'yuianai') return 'yuianai';
+    if (txt === 'openrouter') return 'openrouter';
+    return null;
+  };
+
+  // Priority 1: identify model's own family name (prevents e.g. Gemini inside an "OpenAI" aggregator from grouping under OpenAI)
+  const fromSlugFamily = detectFromText(idSlug, false);
+  if (fromSlugFamily) return fromSlugFamily;
+
+  // Priority 2: explicit vendor slash prefix on modelId (e.g. "anthropic/custom-1")
+  const fromIdPrefix = detectFromText(idPrefix, true);
+  if (fromIdPrefix) return fromIdPrefix;
+
+  // Priority 3: full modelId fallback
+  const fromFullId = detectFromText(idLower, false);
+  if (fromFullId) return fromFullId;
+
+  // Priority 4: owned_by / custom provider label only when modelId has no recognizable lab
+  const fromRaw = detectFromText(base, false);
+  if (fromRaw) return fromRaw;
+
   if (base.includes('inferway')) return 'qwen';
-  if (base.includes('yuianai') || combined.startsWith('yuianai/')) return 'yuianai';
   return base || 'other';
 }
 
@@ -1662,7 +1721,19 @@ interface ResolvedWalletContext {
 function getSessionPayloadFromReq(req: express.Request): SessionTokenPayload | null {
   try {
     const cookies = parseCookiesMap(req.header('cookie'));
-    const session = verifySignedSessionToken(cookies[SESSION_COOKIE_NAME]);
+    const session = verifySignedSessionToken(cookies[SESSION_COOKIE_NAME], 'user');
+    if (!session) return null;
+    if (isSessionRevoked(session.email, session.sid)) return null;
+    return session;
+  } catch {
+    return null;
+  }
+}
+
+function getAdminSessionPayloadFromReq(req: express.Request): SessionTokenPayload | null {
+  try {
+    const cookies = parseCookiesMap(req.header('cookie'));
+    const session = verifySignedSessionToken(cookies[ADMIN_SESSION_COOKIE_NAME], 'admin');
     if (!session) return null;
     if (isSessionRevoked(session.email, session.sid)) return null;
     return session;
@@ -2829,6 +2900,7 @@ function isDisallowedNonXKiroQwen(m: CerraModel): boolean {
 }
 
 async function fetchAllFreeModels(): Promise<CerraModel[]> {
+  await hydrateCustomProvidersFromSupabase();
   const now = Date.now();
   if (cachedModels.length > 0 && now - cachedAt < CACHE_TTL_MS) {
     // Keep runtime maintenance flags live and enforce strict free/paid tiers only
@@ -4985,6 +5057,7 @@ function saveLocalUsers(list: StoredUserRecord[]) {
 }
 
 const SESSION_COOKIE_NAME = 'cerra_session';
+const ADMIN_SESSION_COOKIE_NAME = 'cerra_admin_session';
 const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
 const SESSION_SECRET_FILE = path.resolve(DATA_DIR, 'session-secret.key');
 let cachedSessionSecret: string | null = null;
@@ -5021,6 +5094,7 @@ function getSessionSecret(): string {
 
 interface SessionTokenPayload {
   email: string;
+  scope?: 'user' | 'admin';
   sid?: string;
   name?: string;
   avatarUrl?: string;
@@ -5029,16 +5103,20 @@ interface SessionTokenPayload {
   exp: number;
 }
 
-function createSignedSessionToken(user: {
-  email: string;
-  sid?: string;
-  name?: string;
-  avatarUrl?: string;
-  passwordUpdatedAt?: string;
-  authProvider?: 'clerk_google' | 'password';
-}): string {
+function createSignedSessionToken(
+  user: {
+    email: string;
+    sid?: string;
+    name?: string;
+    avatarUrl?: string;
+    passwordUpdatedAt?: string;
+    authProvider?: 'clerk_google' | 'password';
+  },
+  scope: 'user' | 'admin' = 'user'
+): string {
   const payload: SessionTokenPayload = {
     email: user.email.trim().toLowerCase(),
+    scope,
     sid: user.sid?.trim() || undefined,
     name: user.name?.trim() || undefined,
     avatarUrl: user.avatarUrl?.trim() || undefined,
@@ -5072,7 +5150,10 @@ function parseCookiesMap(cookieHeader: string | undefined): Record<string, strin
   return out;
 }
 
-function verifySignedSessionToken(token: string | undefined): SessionTokenPayload | null {
+function verifySignedSessionToken(
+  token: string | undefined,
+  expectedScope: 'user' | 'admin' = 'user'
+): SessionTokenPayload | null {
   if (!token || typeof token !== 'string') return null;
   const parts = token.split('.');
   if (parts.length !== 2) return null;
@@ -5096,6 +5177,11 @@ function verifySignedSessionToken(token: string | undefined): SessionTokenPayloa
   try {
     const decoded = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as SessionTokenPayload;
     if (!decoded || typeof decoded.email !== 'string' || !isStrictEmail(decoded.email)) return null;
+    if (expectedScope === 'admin') {
+      if (decoded.scope !== 'admin') return null;
+    } else if (decoded.scope === 'admin') {
+      return null;
+    }
     const nowSec = Math.floor(Date.now() / 1000);
     if (
       typeof decoded.exp !== 'number' ||
@@ -5188,7 +5274,7 @@ function setSessionCookie(
     authProvider?: 'clerk_google' | 'password';
   }
 ): void {
-  const token = createSignedSessionToken(user);
+  const token = createSignedSessionToken(user, 'user');
   res.append(
     'Set-Cookie',
     buildServerCookieString(req, SESSION_COOKIE_NAME, token, SESSION_TTL_SECONDS, true)
@@ -5199,6 +5285,31 @@ function clearSessionCookie(req: express.Request, res: express.Response): void {
   res.append(
     'Set-Cookie',
     buildServerCookieString(req, SESSION_COOKIE_NAME, '', 0, true)
+  );
+}
+
+function setAdminSessionCookie(
+  req: express.Request,
+  res: express.Response,
+  user: {
+    email: string;
+    sid?: string;
+    name?: string;
+    avatarUrl?: string;
+    authProvider?: 'clerk_google' | 'password';
+  }
+): void {
+  const token = createSignedSessionToken(user, 'admin');
+  res.append(
+    'Set-Cookie',
+    buildServerCookieString(req, ADMIN_SESSION_COOKIE_NAME, token, SESSION_TTL_SECONDS, true)
+  );
+}
+
+function clearAdminSessionCookie(req: express.Request, res: express.Response): void {
+  res.append(
+    'Set-Cookie',
+    buildServerCookieString(req, ADMIN_SESSION_COOKIE_NAME, '', 0, true)
   );
 }
 
@@ -6394,7 +6505,7 @@ function requireAdminSession(req: express.Request, res: express.Response): Sessi
     });
     return null;
   }
-  const session = getSessionPayloadFromReq(req);
+  const session = getAdminSessionPayloadFromReq(req);
   if (!session) {
     res.status(401).json({ ok: false, error: 'Autentikasi Google Admin diperlukan.' });
     return null;
@@ -6465,7 +6576,7 @@ app.post('/api/admin/auth/clerk-sync', async (req, res) => {
   }
 
   if (!hasVerifiedGoogleAccount) {
-    clearSessionCookie(req, res);
+    clearAdminSessionCookie(req, res);
     res.status(403).json({
       ok: false,
       error: 'Akses Admin Dashboard wajib menggunakan akun Google (OAuth Google).',
@@ -6474,7 +6585,7 @@ app.post('/api/admin/auth/clerk-sync', async (req, res) => {
   }
 
   if (!isAdminEmail(verifiedEmail)) {
-    clearSessionCookie(req, res);
+    clearAdminSessionCookie(req, res);
     res.status(403).json({
       ok: false,
       error: 'Akses ditolak. Akun Google Anda tidak memiliki izin Admin Dashboard.',
@@ -6496,7 +6607,7 @@ app.post('/api/admin/auth/clerk-sync', async (req, res) => {
   }
 
   const adminSid = recordUserAuthEvent(req, verifiedEmail, 'Admin Google SSO', 'success');
-  setSessionCookie(req, res, {
+  setAdminSessionCookie(req, res, {
     email: verifiedEmail,
     sid: adminSid,
     name: verifiedName || 'Admin Cerra',
@@ -6513,6 +6624,20 @@ app.post('/api/admin/auth/clerk-sync', async (req, res) => {
       avatarUrl: verifiedAvatar,
     },
   });
+});
+
+app.post('/api/admin/auth/logout', (req, res) => {
+  if (!assertSameOriginAdminRequest(req, res)) return;
+  const adminSession = getAdminSessionPayloadFromReq(req);
+  if (adminSession?.email && adminSession.sid) {
+    updateUserMeta(adminSession.email, (prev) => ({
+      ...prev,
+      sessions: prev.sessions.filter((s) => s.id !== adminSession.sid),
+      revokedSessionIds: [adminSession.sid!, ...prev.revokedSessionIds].slice(0, 50),
+    }));
+  }
+  clearAdminSessionCookie(req, res);
+  res.json({ ok: true });
 });
 
 app.get('/api/admin/me', (req, res) => {
@@ -6535,8 +6660,7 @@ app.get('/api/admin/auth/session', (req, res) => {
     res.status(403).json({ ok: false, authenticated: false, user: null });
     return;
   }
-  const cookies = parseCookiesMap(req.header('cookie'));
-  const session = verifySignedSessionToken(cookies[SESSION_COOKIE_NAME]);
+  const session = getAdminSessionPayloadFromReq(req);
   if (!session || !isAdminEmail(session.email) || session.authProvider !== 'clerk_google') {
     res.json({ ok: true, authenticated: false, user: null });
     return;
@@ -7312,6 +7436,60 @@ async function validateProviderBaseUrl(
   return { ok: true, normalizedUrl };
 }
 
+function normalizeStoredCustomProvider(item: StoredCustomProvider): StoredCustomProvider {
+  const strictTier: 'paid' | 'free' = item.tier === 'paid' ? 'paid' : 'free';
+  const normalizedModels: CerraModel[] = Array.isArray(item.importedModels)
+    ? item.importedModels
+        .filter((m) => Boolean(m) && typeof m.id === 'string')
+        .map((m) => {
+          const rawUpstream =
+            typeof m.upstreamId === 'string' && m.upstreamId.trim() ? m.upstreamId.trim() : m.id.trim();
+          const cleanId = strictTier === 'free' ? stripFreeSuffix(rawUpstream) : m.id.trim();
+          const cleanName = cleanDisplayName(m.name || cleanId).replace(/:free\b/gi, '').trim() || cleanId;
+          const resolvedGroup = normalizeGroupSlug(m.group || m.provider || item.name, rawUpstream);
+          return {
+            ...m,
+            id: cleanId,
+            name: cleanName,
+            provider: resolvedGroup,
+            group: resolvedGroup,
+            upstreamId: rawUpstream,
+            source: 'custom' as const,
+            customProviderId: item.id,
+            tier: strictTier,
+            inputPrice: strictTier === 'free' ? '0' : m.inputPrice || '0',
+            outputPrice: strictTier === 'free' ? '0' : m.outputPrice || '0',
+          };
+        })
+    : [];
+  return {
+    ...item,
+    tier: strictTier,
+    modelCount: normalizedModels.length,
+    importedModels: normalizedModels,
+  };
+}
+
+function mapSupabaseCustomProviderToStored(row: SupabaseCustomProviderRow): StoredCustomProvider {
+  const authScheme: CustomProviderAuthScheme =
+    row.auth_scheme === 'x-api-key' || row.auth_scheme === 'api-key' ? row.auth_scheme : 'bearer';
+  return normalizeStoredCustomProvider({
+    id: row.id,
+    name: row.name,
+    baseUrl: row.base_url,
+    tier: row.tier === 'paid' ? 'paid' : 'free',
+    authScheme,
+    apiKeyEncrypted: row.api_key_encrypted,
+    apiKeyMask: row.api_key_mask,
+    enabled: Boolean(row.enabled),
+    modelCount: Number(row.model_count) || 0,
+    lastSyncedAt: row.last_synced_at || null,
+    lastError: row.last_error || null,
+    createdAt: row.created_at || new Date().toISOString(),
+    importedModels: Array.isArray(row.imported_models) ? (row.imported_models as CerraModel[]) : [],
+  });
+}
+
 function loadCustomProviders(): StoredCustomProvider[] {
   try {
     if (!fs.existsSync(CUSTOM_PROVIDERS_FILE)) return [];
@@ -7327,35 +7505,7 @@ function loadCustomProviders(): StoredCustomProvider[] {
           typeof (item as StoredCustomProvider).baseUrl === 'string' &&
           typeof (item as StoredCustomProvider).apiKeyEncrypted === 'string'
       )
-      .map((item) => {
-        const strictTier: 'paid' | 'free' = item.tier === 'paid' ? 'paid' : 'free';
-        const normalizedModels = Array.isArray(item.importedModels)
-          ? item.importedModels
-              .filter((m) => Boolean(m) && typeof m.id === 'string')
-              .map((m) => {
-                const rawUpstream = typeof m.upstreamId === 'string' && m.upstreamId.trim() ? m.upstreamId.trim() : m.id.trim();
-                const cleanId = strictTier === 'free' ? stripFreeSuffix(rawUpstream) : m.id.trim();
-                const cleanName = cleanDisplayName(m.name || cleanId).replace(/:free\b/gi, '').trim() || cleanId;
-                return {
-                  ...m,
-                  id: cleanId,
-                  name: cleanName,
-                  upstreamId: rawUpstream,
-                  source: 'custom' as const,
-                  customProviderId: item.id,
-                  tier: strictTier,
-                  inputPrice: strictTier === 'free' ? '0' : m.inputPrice || '0',
-                  outputPrice: strictTier === 'free' ? '0' : m.outputPrice || '0',
-                };
-              })
-          : [];
-        return {
-          ...item,
-          tier: strictTier,
-          modelCount: normalizedModels.length,
-          importedModels: normalizedModels,
-        };
-      });
+      .map(normalizeStoredCustomProvider);
   } catch {
     return [];
   }
@@ -7412,6 +7562,52 @@ function saveCustomProviders(items: StoredCustomProvider[]): void {
 }
 
 let customProvidersStore: StoredCustomProvider[] = loadCustomProviders();
+let customProvidersHydrated = false;
+let customProvidersHydrationPromise: Promise<void> | null = null;
+const deletedCustomProviderIds = new Set<string>();
+
+async function hydrateCustomProvidersFromSupabase(): Promise<void> {
+  if (customProvidersHydrated || !isSupabaseConfigured()) return;
+  if (customProvidersHydrationPromise) {
+    await customProvidersHydrationPromise;
+    return;
+  }
+  customProvidersHydrationPromise = (async () => {
+    try {
+      const rows = await listSupabaseCustomProviders();
+      if (rows === null) {
+        // Table missing or transient error; retain local file store
+        return;
+      }
+      customProvidersHydrated = true;
+      const mapped = rows
+        .map(mapSupabaseCustomProviderToStored)
+        .filter((p) => !deletedCustomProviderIds.has(p.id));
+      const mappedIds = new Set(mapped.map((m) => m.id));
+      const localOnly = customProvidersStore.filter(
+        (p) => !mappedIds.has(p.id) && !deletedCustomProviderIds.has(p.id)
+      );
+      if (localOnly.length > 0) {
+        await Promise.allSettled(localOnly.map((p) => upsertSupabaseCustomProvider(p)));
+      }
+      customProvidersStore = [...mapped, ...localOnly].sort(
+        (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)
+      );
+      try {
+        saveCustomProviders(customProvidersStore);
+      } catch {
+        // Non-fatal mirror write
+      }
+    } catch {
+      // Keep local file store if Supabase is temporarily unreachable
+    } finally {
+      customProvidersHydrationPromise = null;
+    }
+  })();
+  await customProvidersHydrationPromise;
+}
+
+void hydrateCustomProvidersFromSupabase();
 
 function getEnabledCustomProviderModels(): CerraModel[] {
   const out: CerraModel[] = [];
@@ -7420,9 +7616,12 @@ function getEnabledCustomProviderModels(): CerraModel[] {
     for (const m of prov.importedModels) {
       const rawUpstream = typeof m.upstreamId === 'string' && m.upstreamId.trim() ? m.upstreamId.trim() : m.id.trim();
       const cleanId = prov.tier === 'free' ? stripFreeSuffix(m.id) : m.id;
+      const resolvedGroup = normalizeGroupSlug(m.group || m.provider || prov.name, rawUpstream);
       out.push({
         ...m,
         id: cleanId,
+        provider: resolvedGroup,
+        group: resolvedGroup,
         upstreamId: rawUpstream,
         source: 'custom',
         customProviderId: prov.id,
@@ -8201,9 +8400,10 @@ app.delete('/api/admin/keys/:id', async (req, res) => {
 });
 
 // GET /api/admin/providers — List custom model providers (masked keys only)
-app.get('/api/admin/providers', (req, res) => {
+app.get('/api/admin/providers', async (req, res) => {
   const session = requireAdminSession(req, res);
   if (!session) return;
+  await hydrateCustomProvidersFromSupabase();
   res.json({
     ok: true,
     items: customProvidersStore.map(toPublicCustomProvider),
@@ -8215,6 +8415,7 @@ app.post('/api/admin/providers', async (req, res) => {
   const session = requireAdminSession(req, res);
   if (!session) return;
   if (!assertSameOriginAdminRequest(req, res)) return;
+  await hydrateCustomProvidersFromSupabase();
 
   const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
   const rawBaseUrl = typeof req.body?.baseUrl === 'string' ? req.body.baseUrl.trim() : '';
@@ -8264,9 +8465,15 @@ app.post('/api/admin/providers', async (req, res) => {
 
   const syncRes = await syncCustomProviderModels(prov);
   customProvidersStore = [prov, ...customProvidersStore];
+  let savedLocal = false;
   try {
     saveCustomProviders(customProvidersStore);
+    savedLocal = true;
   } catch {
+    // Fallback check via Supabase below
+  }
+  const savedSupabase = await upsertSupabaseCustomProvider(prov).catch(() => false);
+  if (!savedLocal && !savedSupabase) {
     res.status(500).json({ ok: false, error: 'Gagal menyimpan provider.' });
     return;
   }
@@ -8288,6 +8495,7 @@ app.patch('/api/admin/providers/:id', async (req, res) => {
   const session = requireAdminSession(req, res);
   if (!session) return;
   if (!assertSameOriginAdminRequest(req, res)) return;
+  await hydrateCustomProvidersFromSupabase();
 
   const id = typeof req.params?.id === 'string' ? req.params.id.trim() : '';
   const target = customProvidersStore.find((p) => p.id === id);
@@ -8351,9 +8559,15 @@ app.patch('/api/admin/providers/:id', async (req, res) => {
     }
   }
 
+  let savedLocal = false;
   try {
     saveCustomProviders(customProvidersStore);
+    savedLocal = true;
   } catch {
+    // Fallback check via Supabase below
+  }
+  const savedSupabase = await upsertSupabaseCustomProvider(target).catch(() => false);
+  if (!savedLocal && !savedSupabase) {
     res.status(500).json({ ok: false, error: 'Gagal memperbarui provider.' });
     return;
   }
@@ -8374,6 +8588,7 @@ app.post('/api/admin/providers/:id/sync', async (req, res) => {
   const session = requireAdminSession(req, res);
   if (!session) return;
   if (!assertSameOriginAdminRequest(req, res)) return;
+  await hydrateCustomProvidersFromSupabase();
 
   const id = typeof req.params?.id === 'string' ? req.params.id.trim() : '';
   const target = customProvidersStore.find((p) => p.id === id);
@@ -8383,9 +8598,15 @@ app.post('/api/admin/providers/:id/sync', async (req, res) => {
   }
 
   const syncRes = await syncCustomProviderModels(target);
+  let savedLocal = false;
   try {
     saveCustomProviders(customProvidersStore);
+    savedLocal = true;
   } catch {
+    // Fallback check via Supabase below
+  }
+  const savedSupabase = await upsertSupabaseCustomProvider(target).catch(() => false);
+  if (!savedLocal && !savedSupabase) {
     res.status(500).json({ ok: false, error: 'Gagal menyimpan hasil sinkronisasi.' });
     return;
   }
@@ -8405,6 +8626,7 @@ app.delete('/api/admin/providers/:id', async (req, res) => {
   const session = requireAdminSession(req, res);
   if (!session) return;
   if (!assertSameOriginAdminRequest(req, res)) return;
+  await hydrateCustomProvidersFromSupabase();
 
   const id = typeof req.params?.id === 'string' ? req.params.id.trim() : '';
   const exists = customProvidersStore.some((p) => p.id === id);
@@ -8412,10 +8634,17 @@ app.delete('/api/admin/providers/:id', async (req, res) => {
     res.status(404).json({ ok: false, error: 'Provider tidak ditemukan.' });
     return;
   }
+  deletedCustomProviderIds.add(id);
   customProvidersStore = customProvidersStore.filter((p) => p.id !== id);
+  let savedLocal = false;
   try {
     saveCustomProviders(customProvidersStore);
+    savedLocal = true;
   } catch {
+    // Non-fatal if Supabase delete succeeds
+  }
+  const deletedSupabase = await deleteSupabaseCustomProvider(id).catch(() => false);
+  if (!savedLocal && !deletedSupabase) {
     res.status(500).json({ ok: false, error: 'Gagal menghapus provider.' });
     return;
   }
@@ -8428,6 +8657,7 @@ app.get('/api/admin/overview', async (req, res) => {
   const session = requireAdminSession(req, res);
   if (!session) return;
 
+  await hydrateCustomProvidersFromSupabase();
   await hydrateApiKeysFromSupabase();
   sweepExpiredApiKeys();
   const promoMap = await getAllServerPromoRules();

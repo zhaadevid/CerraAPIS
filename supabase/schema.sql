@@ -194,6 +194,26 @@ create table if not exists public.usage_logs (
 
 create index if not exists idx_usage_logs_user_created on public.usage_logs (user_id, created_at desc);
 
+-- 10. Custom Providers (provider AI kustom dari Admin Dashboard agar tersimpan permanen)
+create table if not exists public.custom_providers (
+  id text primary key,
+  name text not null,
+  base_url text not null,
+  tier text not null check (tier in ('paid', 'free')),
+  auth_scheme text not null default 'bearer',
+  api_key_encrypted text not null,
+  api_key_mask text not null,
+  enabled boolean not null default true,
+  model_count integer not null default 0 check (model_count >= 0),
+  last_synced_at timestamptz,
+  last_error text,
+  imported_models jsonb not null default '[]'::jsonb,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_custom_providers_created on public.custom_providers (created_at desc);
+
 -- Aktifkan Row Level Security (RLS) pada seluruh tabel
 alter table public.users enable row level security;
 alter table public.password_reset_tokens enable row level security;
@@ -205,6 +225,7 @@ alter table public.api_keys enable row level security;
 alter table public.conversations enable row level security;
 alter table public.memories enable row level security;
 alter table public.usage_logs enable row level security;
+alter table public.custom_providers enable row level security;
 
 -- Kunci akses langsung dari browser (anon / authenticated) agar semua mutasi & query sensitif
 -- hanya diproses melalui backend Express dengan SUPABASE_SERVICE_ROLE_KEY yang terparameterisasi.
@@ -218,6 +239,7 @@ revoke all on table public.api_keys from anon, authenticated;
 revoke all on table public.conversations from anon, authenticated;
 revoke all on table public.memories from anon, authenticated;
 revoke all on table public.usage_logs from anon, authenticated;
+revoke all on table public.custom_providers from anon, authenticated;
 
 -- Pastikan role server (service_role) selalu memiliki akses penuh ke seluruh tabel meski RLS aktif
 grant usage on schema public to service_role;

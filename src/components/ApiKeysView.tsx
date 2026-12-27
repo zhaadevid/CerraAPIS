@@ -68,6 +68,8 @@ export function ApiKeysView({ language, onBack, onSessionExpired }: ApiKeysViewP
 
   const rateDropdownRef = useRef<HTMLDivElement>(null);
   const expiryDropdownRef = useRef<HTMLDivElement>(null);
+  const onSessionExpiredRef = useRef(onSessionExpired);
+  onSessionExpiredRef.current = onSessionExpired;
 
   // Newly created key reveal modal (shown once)
   const [createdSecret, setCreatedSecret] = useState<{
@@ -88,7 +90,7 @@ export function ApiKeysView({ language, onBack, onSessionExpired }: ApiKeysViewP
         cache: 'no-store',
       });
       if (res.status === 401) {
-        onSessionExpired?.();
+        onSessionExpiredRef.current?.();
         return;
       }
       const json = (await res.json().catch(() => ({}))) as {
@@ -102,7 +104,7 @@ export function ApiKeysView({ language, onBack, onSessionExpired }: ApiKeysViewP
     } finally {
       setLoading(false);
     }
-  }, [onSessionExpired]);
+  }, []);
 
   useEffect(() => {
     void loadKeys();

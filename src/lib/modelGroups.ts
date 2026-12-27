@@ -17,40 +17,89 @@ export function stripFreeSuffix(rawId: string): string {
 }
 
 export function normalizeGroupSlug(raw: string, modelId?: string): string {
-  const combined = `${raw || ''} ${modelId || ''}`.toLowerCase().replace(/^~+/, '').trim();
+  const idLower = (modelId || '').toLowerCase().replace(/^~+/, '').trim();
   const base = (raw || '').toLowerCase().replace(/^~+/, '').trim();
 
-  if (base.includes('qwen') || combined.includes('qwen/')) return 'qwen';
-  if (base.includes('meta') || base.includes('llama') || combined.includes('meta-llama/')) return 'meta';
-  if (base.includes('google') || base.includes('gemini') || combined.startsWith('google/') || combined.startsWith('gemini/')) return 'google';
-  if (base.includes('nvidia') || combined.includes('nvidia/')) return 'nvidia';
-  if (base.includes('cohere') || combined.includes('cohere/')) return 'cohere';
-  if (base.includes('deepseek') || combined.includes('deepseek')) return 'deepseek';
-  if (base.includes('mistral') || combined.includes('mistral')) return 'mistral';
-  if (base.includes('z-ai') || base.includes('zai') || base.includes('zhipu') || base.includes('glm') || combined.includes('glm')) return 'z-ai';
-  if (base.includes('openai') || combined.includes('openai/')) return 'openai';
-  if (base.includes('anthropic') || combined.includes('anthropic/')) return 'anthropic';
-  if (base.includes('microsoft') || combined.includes('microsoft/')) return 'microsoft';
-  if (base.includes('amazon') || combined.includes('amazon/')) return 'amazon';
-  if (base.includes('minimax') || combined.includes('minimax/')) return 'minimax';
-  if (base.includes('moonshot') || base.includes('kimi') || combined.includes('moonshot')) return 'moonshot';
-  if (base.includes('tencent') || combined.includes('tencent/')) return 'tencent';
-  if (base === 'x-ai' || base === 'xai' || combined.includes('x-ai/') || combined.includes('grok')) return 'x-ai';
-  if (base.includes('xiaomi') || combined.includes('xiaomi/')) return 'xiaomi';
-  if (base.includes('prime-intellect') || base.includes('prime')) return 'prime-intellect';
-  if (base.includes('particle')) return 'particle-ai';
-  if (base.includes('recursive')) return 'recursive';
-  if (base.includes('liquid')) return 'liquid';
-  if (base.includes('scaledown')) return 'scaledown';
-  if (base.includes('stealth')) return 'stealth';
-  if (base.includes('reflection')) return 'reflection';
-  if (base.includes('subquadratic')) return 'subquadratic';
-  if (base.includes('sensenova')) return 'sensenova';
-  if (base.includes('fish-audio') || base.includes('fishaudio') || combined.includes('fish-audio/')) return 'fish-audio';
-  if (base.includes('openrouter')) return 'openrouter';
+  const slashIdx = idLower.indexOf('/');
+  const idPrefix = slashIdx > 0 ? idLower.slice(0, slashIdx).trim() : '';
+  const idSlug = slashIdx > 0 ? idLower.slice(slashIdx + 1).trim() : idLower;
+
+  const detectFromText = (txt: string, strictPrefix: boolean): string | null => {
+    if (!txt) return null;
+    if (txt.includes('deepseek')) return 'deepseek';
+    if (txt.includes('qwen') || /\bqwq\b|qwq-/.test(txt)) return 'qwen';
+    if (txt.includes('nvidia') || /\bnemotron\b|nemotron-/.test(txt)) return 'nvidia';
+    if (
+      txt === 'google' ||
+      txt === 'gemini' ||
+      txt === 'gemma' ||
+      (strictPrefix
+        ? txt.startsWith('google') || txt.startsWith('gemini')
+        : /\b(gemini|gemma|imagen|veo|lyria|learnlm)\b|gemini-|gemma-/.test(txt))
+    ) {
+      return 'google';
+    }
+    if (
+      txt === 'openai' ||
+      (strictPrefix
+        ? txt.startsWith('openai')
+        : /\b(gpt|chatgpt|dall-e|whisper|tts-1|codex)\b|gpt[-_.]?\d|^o[134](?:-|$)|\/o[134](?:-|$)/.test(txt))
+    ) {
+      return 'openai';
+    }
+    if (
+      txt === 'anthropic' ||
+      txt === 'claude' ||
+      (strictPrefix ? txt.startsWith('anthropic') : /\bclaude\b|claude-/.test(txt))
+    ) {
+      return 'anthropic';
+    }
+    if (txt === 'x-ai' || txt === 'xai' || /\bgrok\b|grok-/.test(txt)) return 'x-ai';
+    if (/\b(mistral|mixtral|codestral|pixtral|ministral|devstral|magistral)\b|mistral|mixtral/.test(txt)) {
+      return 'mistral';
+    }
+    if (txt === 'z-ai' || txt === 'zai' || txt === 'zhipu' || /\b(glm|chatglm)\b|glm-/.test(txt)) {
+      return 'z-ai';
+    }
+    if (txt.includes('moonshot') || /\bkimi\b|kimi-/.test(txt)) return 'moonshot';
+    if (txt.includes('minimax') || /\bminimax\b/.test(txt)) return 'minimax';
+    if (txt === 'meta' || txt === 'meta-llama' || txt.includes('meta-llama') || txt.includes('llama')) {
+      return 'meta';
+    }
+    if (txt === 'cohere' || /\b(command-r|command-a)\b|cohere\//.test(txt)) return 'cohere';
+    if (txt === 'microsoft' || /\bphi-[234]|wizardlm/.test(txt)) return 'microsoft';
+    if (txt === 'amazon' || /\bnova-(pro|lite|micro|premier)\b/.test(txt)) return 'amazon';
+    if (txt === 'tencent' || txt.includes('hunyuan')) return 'tencent';
+    if (txt.includes('xiaomi') || /\bmimo\b/.test(txt)) return 'xiaomi';
+    if (txt.includes('prime-intellect') || /\bintellect\b/.test(txt)) return 'prime-intellect';
+    if (txt.includes('particle')) return 'particle-ai';
+    if (txt.includes('recursive')) return 'recursive';
+    if (txt.includes('liquid') || /\blfm-/.test(txt)) return 'liquid';
+    if (txt.includes('scaledown')) return 'scaledown';
+    if (txt.includes('stealth')) return 'stealth';
+    if (txt.includes('reflection')) return 'reflection';
+    if (txt.includes('subquadratic')) return 'subquadratic';
+    if (txt.includes('sensenova')) return 'sensenova';
+    if (txt.includes('fish-audio') || txt.includes('fishaudio')) return 'fish-audio';
+    if (txt === 'yuianai') return 'yuianai';
+    if (txt === 'openrouter') return 'openrouter';
+    return null;
+  };
+
+  const fromSlugFamily = detectFromText(idSlug, false);
+  if (fromSlugFamily) return fromSlugFamily;
+
+  const fromIdPrefix = detectFromText(idPrefix, true);
+  if (fromIdPrefix) return fromIdPrefix;
+
+  const fromFullId = detectFromText(idLower, false);
+  if (fromFullId) return fromFullId;
+
+  const fromRaw = detectFromText(base, false);
+  if (fromRaw) return fromRaw;
+
   if (base.includes('inferway')) return 'qwen';
-  if (base.includes('yuianai') || combined.startsWith('yuianai/')) return 'yuianai';
-  if (base.includes('cerra') || base.includes('gemini-helium')) return 'google';
+  if (base.includes('cerra')) return 'google';
   return base || 'other';
 }
 

@@ -60,6 +60,28 @@ const CLERK_ENABLED = Boolean(
     import.meta.env.VITE_CLERK_PUBLISHABLE_KEY.trim()
 );
 
+const ADMIN_SECTION_STORAGE_KEY = 'cerra_admin_section';
+
+function clearAdminSsoFlagCookie(): void {
+  try {
+    const securePart =
+      typeof window !== 'undefined' && window.location.protocol === 'https:'
+        ? '; SameSite=None; Secure'
+        : '; SameSite=Lax';
+    document.cookie = `cerra_admin_sso=; Path=/; Max-Age=0${securePart}`;
+  } catch {
+    // Ignore cookie restrictions
+  }
+}
+
+function markAdminClerkOwner(): void {
+  try {
+    localStorage.setItem('cerra_clerk_owner', 'admin');
+  } catch {
+    // Ignore storage restrictions
+  }
+}
+
 interface AdminKpis {
   totalUsers: number;
   telegramVerifiedCount: number;
@@ -449,6 +471,8 @@ function ClerkAdminAuthGate({
           setError(json.error || 'Akses admin ditolak oleh server.');
           return;
         }
+        markAdminClerkOwner();
+        clearAdminSsoFlagCookie();
         onAuthorized(json.user);
       } catch {
         setError('Gagal memverifikasi sesi Google dengan server.');
@@ -464,6 +488,7 @@ function ClerkAdminAuthGate({
     setLoading(true);
     syncedIdRef.current = null;
     try {
+      markAdminClerkOwner();
       if (isSignedIn || user) {
         await signOut().catch(() => {});
       }
@@ -493,8 +518,10 @@ function ClerkAdminAuthGate({
     setError('');
     syncedIdRef.current = null;
     try {
+      markAdminClerkOwner();
+      clearAdminSsoFlagCookie();
       await signOut();
-      await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' });
+      await fetch('/api/admin/auth/logout', { method: 'POST', credentials: 'include' });
     } catch {
       // Ignore cleanup errors
     }
@@ -507,14 +534,18 @@ function ClerkAdminAuthGate({
         <ScreenSkeleton label="Memverifikasi akun Google Admin..." />
         <HandleSSOCallback
           navigateToApp={() => {
+            clearAdminSsoFlagCookie();
+            markAdminClerkOwner();
             window.history.replaceState({}, '', dest);
             setIsSsoCallback(false);
           }}
           navigateToSignIn={() => {
+            clearAdminSsoFlagCookie();
             window.history.replaceState({}, '', dest);
             setIsSsoCallback(false);
           }}
           navigateToSignUp={() => {
+            clearAdminSsoFlagCookie();
             window.history.replaceState({}, '', dest);
             setIsSsoCallback(false);
           }}
@@ -628,13 +659,38 @@ export function AdminDashboardView() {
   } | null>(null);
   const [signingOutClerk, setSigningOutClerk] = useState(false);
 
-  const [section, setSection] = useState<AdminSection>('overview');
+  const [section, setSection] = useState<AdminSection>(() => {
+    try {
+      const saved = sessionStorage.getItem(ADMIN_SECTION_STORAGE_KEY);
+      if (
+        saved === 'overview' ||
+        saved === 'users' ||
+        saved === 'gift' ||
+        saved === 'promos' ||
+        saved === 'models'
+      ) {
+        return saved;
+      }
+    } catch {
+      // Ignore storage restrictions
+    }
+    return 'overview';
+  });
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [overview, setOverview] = useState<AdminOverviewResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [autoLive, setAutoLive] = useState(true);
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; msg: string } | null>(null);
   const [copiedSqlGrant, setCopiedSqlGrant] = useState(false);
+  const mutationEpochRef = useRef(0);
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(ADMIN_SECTION_STORAGE_KEY, section);
+    } catch {
+      // Ignore storage restrictions
+    }
+  }, [section]);
 
   // Users search & Ban modal state
   const [userSearch, setUserSearch] = useState('');
@@ -736,6 +792,7 @@ export function AdminDashboardView() {
   }, [banTarget, giftConfirmAllOpen]);
 
   const fetchOverview = useCallback(async (silent = false) => {
+    const reqEpoch = mutationEpochRef.current;
     if (!silent) setLoading(true);
     try {
       const res = await fetch('/api/admin/overview', { credentials: 'include', cache: 'no-store' });
@@ -744,7 +801,9 @@ export function AdminDashboardView() {
         return;
       }
       const json = (await res.json().catch(() => null)) as AdminOverviewResponse | null;
-      if (json?.ok) setOverview(json);
+      if (json?.ok && mutationEpochRef.current === reqEpoch) {
+        setOverview(json);
+      }
     } catch {
       // Retain previous snapshot during transient glitches
     } finally {
@@ -767,7 +826,8 @@ export function AdminDashboardView() {
 
   async function handleLogout() {
     try {
-      await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' });
+      clearAdminSsoFlagCookie();
+      await fetch('/api/admin/auth/logout', { method: 'POST', credentials: 'include' });
     } catch {
       // Ignore error
     }
@@ -1104,6 +1164,21 @@ export function AdminDashboardView() {
         showToast('err', json.error || 'Gagal menambahkan provider.');
         return;
       }
+      mutationEpochRef.current += 1;
+      if (json.provider) {
+        const addedProvider = json.provider;
+        setOverview((prev) =>
+          prev
+            ? {
+                ...prev,
+                providers: [
+                  addedProvider,
+                  ...(prev.providers ?? []).filter((p) => p.id !== addedProvider.id),
+                ],
+              }
+            : prev
+        );
+      }
       if (json.syncOk) {
         const notes: string[] = [];
         if ((json.skippedDuplicates ?? 0) > 0) notes.push(`${json.skippedDuplicates} duplikat dilewati`);
@@ -1147,6 +1222,20 @@ export function AdminDashboardView() {
         skippedTier?: number;
         provider?: AdminProviderRow;
       };
+      mutationEpochRef.current += 1;
+      if (json.provider) {
+        const syncedProvider = json.provider;
+        setOverview((prev) =>
+          prev
+            ? {
+                ...prev,
+                providers: (prev.providers ?? []).map((p) =>
+                  p.id === syncedProvider.id ? syncedProvider : p
+                ),
+              }
+            : prev
+        );
+      }
       if (!json.ok) {
         showToast('err', json.error || 'Sinkronisasi gagal.');
       } else {
@@ -1194,6 +1283,20 @@ export function AdminDashboardView() {
       if (!res.ok || !json.ok) {
         showToast('err', json.error || 'Gagal memperbarui provider.');
         return false;
+      }
+      mutationEpochRef.current += 1;
+      if (json.provider) {
+        const updatedProvider = json.provider;
+        setOverview((prev) =>
+          prev
+            ? {
+                ...prev,
+                providers: (prev.providers ?? []).map((p) =>
+                  p.id === updatedProvider.id ? updatedProvider : p
+                ),
+              }
+            : prev
+        );
       }
       if (json.syncOk === false && json.syncError) {
         showToast('err', json.syncError);
@@ -1265,6 +1368,15 @@ export function AdminDashboardView() {
         showToast('err', json.error || 'Gagal menghapus provider.');
         return;
       }
+      mutationEpochRef.current += 1;
+      setOverview((prev) =>
+        prev
+          ? {
+              ...prev,
+              providers: (prev.providers ?? []).filter((p) => p.id !== prov.id),
+            }
+          : prev
+      );
       showToast('ok', `Provider ${prov.name} dihapus.`);
       void fetchOverview(true);
     } catch {

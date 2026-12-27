@@ -1852,6 +1852,76 @@ export async function getSupabaseUserAnalytics(
   };
 }
 
+export interface SupabaseCustomProviderRow {
+  id: string;
+  name: string;
+  base_url: string;
+  tier: 'paid' | 'free';
+  auth_scheme: string;
+  api_key_encrypted: string;
+  api_key_mask: string;
+  enabled: boolean;
+  model_count: number;
+  last_synced_at: string | null;
+  last_error: string | null;
+  imported_models: unknown[];
+  created_at: string;
+  updated_at: string;
+}
 
+export async function listSupabaseCustomProviders(): Promise<SupabaseCustomProviderRow[] | null> {
+  const client = getSupabaseAdmin();
+  if (!client) return null;
+  const { data, error } = await client
+    .from('custom_providers')
+    .select('*')
+    .order('created_at', { ascending: false });
+  if (error || !Array.isArray(data)) return null;
+  return data as SupabaseCustomProviderRow[];
+}
 
+export async function upsertSupabaseCustomProvider(input: {
+  id: string;
+  name: string;
+  baseUrl: string;
+  tier: 'paid' | 'free';
+  authScheme?: string;
+  apiKeyEncrypted: string;
+  apiKeyMask: string;
+  enabled: boolean;
+  modelCount: number;
+  lastSyncedAt: string | null;
+  lastError: string | null;
+  importedModels: unknown[];
+  createdAt: string;
+}): Promise<boolean> {
+  const client = getSupabaseAdmin();
+  if (!client || !input.id) return false;
+  const { error } = await client.from('custom_providers').upsert(
+    {
+      id: input.id,
+      name: input.name.slice(0, 60),
+      base_url: input.baseUrl,
+      tier: input.tier === 'paid' ? 'paid' : 'free',
+      auth_scheme: input.authScheme || 'bearer',
+      api_key_encrypted: input.apiKeyEncrypted,
+      api_key_mask: input.apiKeyMask,
+      enabled: Boolean(input.enabled),
+      model_count: Math.max(0, Math.round(input.modelCount)),
+      last_synced_at: input.lastSyncedAt,
+      last_error: input.lastError,
+      imported_models: Array.isArray(input.importedModels) ? input.importedModels : [],
+      created_at: input.createdAt || new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'id' }
+  );
+  return !error;
+}
 
+export async function deleteSupabaseCustomProvider(id: string): Promise<boolean> {
+  const client = getSupabaseAdmin();
+  if (!client || !id) return false;
+  const { error } = await client.from('custom_providers').delete().eq('id', id);
+  return !error;
+}

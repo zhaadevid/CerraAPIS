@@ -402,6 +402,27 @@ function extractClerkError(err: unknown, fallback: string): string {
   return candidate.longMessage || candidate.message || (err instanceof Error ? err.message : fallback);
 }
 
+function isAdminClerkOwner(): boolean {
+  try {
+    return localStorage.getItem('cerra_clerk_owner') === 'admin';
+  } catch {
+    return false;
+  }
+}
+
+function setUserClerkOwner(): void {
+  try {
+    localStorage.setItem('cerra_clerk_owner', 'user');
+    const securePart =
+      typeof window !== 'undefined' && window.location.protocol === 'https:'
+        ? '; SameSite=None; Secure'
+        : '; SameSite=Lax';
+    document.cookie = `cerra_admin_sso=; Path=/; Max-Age=0${securePart}`;
+  } catch {
+    // Ignore storage/cookie restrictions
+  }
+}
+
 /** Automatically restores session if user already has an active Clerk login in this browser */
 export function ClerkAutoSessionSync({
   disabled,
@@ -429,6 +450,9 @@ export function ClerkAutoSessionSync({
 
   useEffect(() => {
     if (disabled || !isLoaded) return;
+    if (isAdminClerkOwner()) {
+      return;
+    }
     if (!isSignedIn) {
       if (!notSignedNotifiedRef.current) {
         notSignedNotifiedRef.current = true;
@@ -438,7 +462,13 @@ export function ClerkAutoSessionSync({
     }
     notSignedNotifiedRef.current = false;
     if (!user) return;
-    const primaryEmail = user.primaryEmailAddress?.emailAddress?.trim().toLowerCase();
+    const primaryEmail = (
+      user.primaryEmailAddress?.emailAddress ||
+      user.emailAddresses?.[0]?.emailAddress ||
+      ''
+    )
+      .trim()
+      .toLowerCase();
     if (!primaryEmail || attemptedRef.current === user.id) return;
     attemptedRef.current = user.id;
 
@@ -580,7 +610,7 @@ function ClerkAuthFlow({
   ): Promise<{ ok: boolean; error?: string }> {
     try {
       let token = await getToken();
-      if (!token) {
+      for (let i = 0; i < 4 && !token; i += 1) {
         await new Promise((r) => setTimeout(r, 250));
         token = await getToken({ skipCache: true });
       }
@@ -677,11 +707,21 @@ function ClerkAuthFlow({
       syncedUserRef.current = null;
       return;
     }
+    // Never auto-log the main web in using an Admin-portal Clerk session unless user explicitly completed main-app SSO
+    if (!isSsoCallback && !ssoCompletedInClerk && isAdminClerkOwner()) {
+      return;
+    }
     const activeUser = user || clerk.user;
     const signedInReady = Boolean(isSignedIn || (ssoCompletedInClerk && clerk.session));
     if (!isLoaded || !signedInReady || !activeUser) return;
 
-    const primaryEmail = activeUser.primaryEmailAddress?.emailAddress?.trim().toLowerCase();
+    const primaryEmail = (
+      activeUser.primaryEmailAddress?.emailAddress ||
+      activeUser.emailAddresses?.[0]?.emailAddress ||
+      ''
+    )
+      .trim()
+      .toLowerCase();
     if (!primaryEmail || syncedUserRef.current === activeUser.id) return;
     syncedUserRef.current = activeUser.id;
 
@@ -693,6 +733,7 @@ function ClerkAuthFlow({
     void (async () => {
       const result = await syncWithBackend(primaryEmail, fullName);
       if (!result.ok) {
+        syncedUserRef.current = null;
         if (isSsoCallback) {
           try {
             window.history.replaceState({}, '', '/login');
@@ -707,6 +748,7 @@ function ClerkAuthFlow({
         return;
       }
 
+      setUserClerkOwner();
       onSuccessRef.current({
         email: primaryEmail,
         name: fullName,
@@ -717,15 +759,7 @@ function ClerkAuthFlow({
 
   async function handleGoogleLogin() {
     setError('');
-    try {
-      const securePart =
-        typeof window !== 'undefined' && window.location.protocol === 'https:'
-          ? '; SameSite=None; Secure'
-          : '; SameSite=Lax';
-      document.cookie = `cerra_admin_sso=; Path=/; Max-Age=0${securePart}`;
-    } catch {
-      // Ignore cookie restrictions
-    }
+    setUserClerkOwner();
 
     if (!signIn) return;
     setLoading(true);
@@ -873,12 +907,110 @@ function ClerkAuthFlow({
     }
   }
 
+  async function completeGoogleSsoOrFallback(fallbackMode: 'login' | 'signup') {
+    setUserClerkOwner();
+    const enterDashboard = () => {
+      try {
+        window.history.replaceState({}, '', '/dashboard');
+      } catch {
+        // Ignore history restriction
+      }
+      setSsoCompletedInClerk(true);
+    };
+
+    if (isSignedInRef.current || clerk.session) {
+      enterDashboard();
+      return;
+    }
+
+    try {
+      const existingSessionId = signIn?.existingSession?.sessionId || signUp?.existingSession?.sessionId;
+      if (existingSessionId) {
+        await clerk.setActive({ session: existingSessionId });
+        enterDashboard();
+        return;
+      }
+
+      if (signIn?.status === 'complete') {
+        const { error: finErr } = await signIn.finalize();
+        if (!finErr) {
+          enterDashboard();
+          return;
+        }
+      }
+
+      if (signUp) {
+        if (signIn?.isTransferable && !signUp.id) {
+          await signUp.create({ transfer: true });
+        }
+        if (signUp.status === 'missing_requirements') {
+          const missing = Array.isArray(signUp.missingFields) ? signUp.missingFields : [];
+          const patch: {
+            legalAccepted?: boolean;
+            username?: string;
+            firstName?: string;
+            lastName?: string;
+          } = {};
+          if (missing.includes('legal_accepted')) {
+            patch.legalAccepted = true;
+          }
+          if (missing.includes('username')) {
+            const rawLocal = (signUp.emailAddress || 'cerra')
+              .split('@')[0]
+              .toLowerCase()
+              .replace(/[^a-z0-9_]/g, '');
+            const suffix = Math.random().toString(36).slice(2, 6);
+            patch.username = `${rawLocal.slice(0, 14) || 'user'}_${suffix}`;
+          }
+          if (missing.includes('first_name')) {
+            patch.firstName = (signUp.emailAddress || 'Cerra').split('@')[0].slice(0, 32) || 'Cerra';
+          }
+          if (missing.includes('last_name')) {
+            patch.lastName = 'User';
+          }
+          if (Object.keys(patch).length > 0) {
+            await signUp.update(patch);
+          }
+        }
+        if (signUp.status === 'complete') {
+          const { error: finErr } = await signUp.finalize();
+          if (!finErr) {
+            enterDashboard();
+            return;
+          }
+        }
+      }
+    } catch {
+      // Fall through cleanly below
+    }
+
+    if (clerk.session) {
+      enterDashboard();
+      return;
+    }
+
+    try {
+      window.history.replaceState({}, '', '/login');
+    } catch {
+      // Ignore history restriction
+    }
+    setIsSsoCallback(false);
+    setSsoCompletedInClerk(false);
+    setMode('login');
+    setError(
+      fallbackMode === 'signup'
+        ? 'Akun Google perlu diselesaikan sekali lagi. Silakan klik Login with Google.'
+        : 'Sesi Google belum aktif. Silakan klik Login with Google kembali.'
+    );
+  }
+
   if (isSsoCallback) {
     return (
       <>
         <ScreenSkeleton label="Menyelesaikan login Google & masuk ke Dashboard..." />
         <HandleSSOCallback
           navigateToApp={() => {
+            setUserClerkOwner();
             try {
               window.history.replaceState({}, '', '/dashboard');
             } catch {
@@ -887,42 +1019,10 @@ function ClerkAuthFlow({
             setSsoCompletedInClerk(true);
           }}
           navigateToSignIn={() => {
-            if (isSignedInRef.current || clerk.session) {
-              try {
-                window.history.replaceState({}, '', '/dashboard');
-              } catch {
-                // Ignore history errors
-              }
-              setSsoCompletedInClerk(true);
-              return;
-            }
-            try {
-              window.history.replaceState({}, '', '/login');
-            } catch {
-              // Ignore history errors
-            }
-            setIsSsoCallback(false);
-            setSsoCompletedInClerk(false);
-            setMode('login');
+            void completeGoogleSsoOrFallback('login');
           }}
           navigateToSignUp={() => {
-            if (isSignedInRef.current || clerk.session) {
-              try {
-                window.history.replaceState({}, '', '/dashboard');
-              } catch {
-                // Ignore history errors
-              }
-              setSsoCompletedInClerk(true);
-              return;
-            }
-            try {
-              window.history.replaceState({}, '', '/signup');
-            } catch {
-              // Ignore history errors
-            }
-            setIsSsoCallback(false);
-            setSsoCompletedInClerk(false);
-            setMode('signup');
+            void completeGoogleSsoOrFallback('signup');
           }}
         />
       </>
