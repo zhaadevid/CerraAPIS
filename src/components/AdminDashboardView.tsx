@@ -408,6 +408,22 @@ function ClerkAdminAuthGate({
   const [ssoCompleted, setSsoCompleted] = useState(false);
   const syncedIdRef = useRef<string | null>(null);
   const resolvingRef = useRef(false);
+  const ssoWatchdogRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const resetOnPageShow = (e: PageTransitionEvent) => {
+      if (e.persisted) {
+        setLoading(false);
+      }
+    };
+    window.addEventListener('pageshow', resetOnPageShow);
+    return () => {
+      window.removeEventListener('pageshow', resetOnPageShow);
+      if (ssoWatchdogRef.current !== null) {
+        window.clearTimeout(ssoWatchdogRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!isLoaded) return;
@@ -448,6 +464,7 @@ function ClerkAdminAuthGate({
           method: 'POST',
           credentials: 'include',
           cache: 'no-store',
+          signal: AbortSignal.timeout(12_000),
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${token}`,
@@ -461,6 +478,7 @@ function ClerkAdminAuthGate({
               method: 'POST',
               credentials: 'include',
               cache: 'no-store',
+              signal: AbortSignal.timeout(12_000),
               headers: {
                 'Content-Type': 'application/json',
                 Authorization: `Bearer ${freshToken}`,
@@ -478,7 +496,8 @@ function ClerkAdminAuthGate({
           if (res.status === 403) {
             setUnauthorizedGoogle(true);
           } else {
-            // Allow retry on transient failures (401/5xx)
+            // Allow manual retry without auto-looping on mount
+            clearAdminClerkOwnerIfSet();
             syncedIdRef.current = null;
           }
           setError(json.error || 'Akses admin ditolak oleh server.');
@@ -488,8 +507,9 @@ function ClerkAdminAuthGate({
         clearAdminSsoFlags();
         onAuthorized(json.user);
       } catch {
+        clearAdminClerkOwnerIfSet();
         syncedIdRef.current = null;
-        setError('Gagal memverifikasi sesi Google dengan server.');
+        setError('Gagal memverifikasi sesi Google dengan server. Silakan coba lagi.');
       } finally {
         setLoading(false);
       }
@@ -499,13 +519,34 @@ function ClerkAdminAuthGate({
   async function handleGoogleAdminLogin() {
     setError('');
     setUnauthorizedGoogle(false);
-    if (!signIn) return;
+    if (!signIn) {
+      setError(
+        'Layanan Login Google Admin belum termuat (kemungkinan terblokir oleh Private DNS / AdGuard DNS). Pastikan proxy /__clerk aktif atau izinkan domain autentikasi pada DNS.'
+      );
+      return;
+    }
     setLoading(true);
     syncedIdRef.current = null;
+    if (ssoWatchdogRef.current !== null) {
+      window.clearTimeout(ssoWatchdogRef.current);
+    }
+    ssoWatchdogRef.current = window.setTimeout(() => {
+      setLoading(false);
+      setError('Koneksi ke Google / Clerk terlalu lama. Silakan coba klik Login with Google kembali.');
+    }, 12_000);
+    const clearWatchdog = () => {
+      if (ssoWatchdogRef.current !== null) {
+        window.clearTimeout(ssoWatchdogRef.current);
+        ssoWatchdogRef.current = null;
+      }
+    };
     try {
       setAdminSsoFlags();
       if (isSignedIn || user || clerk.session || clerk.user) {
-        await clerk.signOut().catch(() => {});
+        await Promise.race([
+          clerk.signOut().catch(() => {}),
+          new Promise((resolve) => window.setTimeout(resolve, 1500)),
+        ]);
       }
       const targetRedirect = `${window.location.origin}/role/admin`;
       const { error: ssoErr } = await signIn.sso({
@@ -515,6 +556,7 @@ function ClerkAdminAuthGate({
         redirectCallbackUrl: `${window.location.origin}/sso-callback`,
       });
       if (ssoErr) {
+        clearWatchdog();
         if (isExistingSessionClerkError(ssoErr)) {
           setSsoCompleted(true);
           return;
@@ -523,6 +565,7 @@ function ClerkAdminAuthGate({
         setLoading(false);
       }
     } catch (err: unknown) {
+      clearWatchdog();
       if (isExistingSessionClerkError(err)) {
         setSsoCompleted(true);
         return;
@@ -587,6 +630,9 @@ function ClerkAdminAuthGate({
     return (
       <>
         <ScreenSkeleton page="admin" label="Memverifikasi akun Google Admin..." />
+        <div className="pointer-events-auto fixed inset-x-0 bottom-6 z-50 flex justify-center px-4">
+          <div id="clerk-captcha" className="rounded-2xl bg-white/95 shadow-lg" />
+        </div>
         <HandleSSOCallback
           navigateToApp={() => {
             markAdminClerkOwner();
@@ -817,7 +863,11 @@ export function AdminDashboardView() {
     let active = true;
     void (async () => {
       try {
-        const res = await fetch('/api/admin/auth/session', { credentials: 'include', cache: 'no-store' });
+        const res = await fetch('/api/admin/auth/session', {
+          credentials: 'include',
+          cache: 'no-store',
+          signal: AbortSignal.timeout(5000),
+        });
         const json = (await res.json().catch(() => ({}))) as {
           authenticated?: boolean;
           admin?: boolean;

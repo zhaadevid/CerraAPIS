@@ -105,10 +105,38 @@ app.use((req, res, next) => {
     res.setHeader('X-Frame-Options', 'DENY');
   }
 
+  const clerkFapiOrigin = (() => {
+    const pk = (process.env.VITE_CLERK_PUBLISHABLE_KEY || '').trim();
+    const parts = pk.split('_');
+    if (parts.length < 3 || !parts[2]) return '';
+    try {
+      const decoded = Buffer.from(parts[2], 'base64').toString('utf8').replace(/\$$/, '').trim();
+      if (/^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(decoded)) {
+        return `https://${decoded}`;
+      }
+    } catch {
+      // Ignore malformed publishable key
+    }
+    return '';
+  })();
+
+  const clerkOrigins = Array.from(
+    new Set(
+      [
+        clerkFapiOrigin,
+        'https://clerk.cerrapi.web.id',
+        'https://*.clerk.accounts.dev',
+        'https://*.clerk.com',
+        'https://challenges.cloudflare.com',
+        'https://*.protect.clerk.com',
+      ].filter(Boolean)
+    )
+  ).join(' ');
+
   const isProd = process.env.NODE_ENV === 'production';
   const scriptSrc = isProd
-    ? "script-src 'self' https://clerk.cerrapi.web.id https://*.clerk.accounts.dev https://challenges.cloudflare.com"
-    : "script-src 'self' 'unsafe-inline' 'unsafe-eval' https://clerk.cerrapi.web.id https://*.clerk.accounts.dev https://challenges.cloudflare.com";
+    ? `script-src 'self' ${clerkOrigins}`
+    : `script-src 'self' 'unsafe-inline' 'unsafe-eval' ${clerkOrigins}`;
   const frameAncestors = isPreviewHost
     ? "frame-ancestors 'self' https://aistudio.google.com https://*.google.com"
     : "frame-ancestors 'none'";
@@ -118,16 +146,17 @@ app.use((req, res, next) => {
     [
       "default-src 'self'",
       scriptSrc,
-      "connect-src 'self' https://api.cerrapi.web.id https://clerk.cerrapi.web.id https://*.clerk.accounts.dev https://challenges.cloudflare.com",
+      `connect-src 'self' https://api.cerrapi.web.id https://clerk-telemetry.com https://*.protect.clerk.com:* ${clerkOrigins}`,
       "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
       "font-src 'self' data: https://fonts.gstatic.com",
-      "img-src 'self' data: blob: https:",
+      "img-src 'self' data: blob: https: https://img.clerk.com",
       "media-src 'self' blob:",
-      "frame-src https://clerk.cerrapi.web.id https://*.clerk.accounts.dev https://challenges.cloudflare.com",
+      "worker-src 'self' blob:",
+      `frame-src 'self' ${clerkOrigins}`,
       frameAncestors,
       "base-uri 'self'",
       "object-src 'none'",
-      "form-action 'self'",
+      `form-action 'self' ${clerkFapiOrigin || ''} https://clerk.cerrapi.web.id https://*.clerk.accounts.dev https://accounts.google.com`.trim(),
     ].join('; ')
   );
 
@@ -154,6 +183,100 @@ app.use((req, res, next) => {
   }
   next();
 });
+
+// First-party Clerk Frontend API reverse proxy (/__clerk/*) so Private DNS / AdGuard / CNAME blockers cannot block Clerk auth
+app.use(
+  '/__clerk',
+  express.raw({ type: '*/*', limit: '2mb' }),
+  async (req, res) => {
+    const clerkSecret = process.env.CLERK_SECRET_KEY?.trim();
+    if (!clerkSecret) {
+      res.status(503).json({ error: 'Clerk secret belum dikonfigurasi pada server.' });
+      return;
+    }
+
+    const rawUrl = req.url && req.url.startsWith('/') ? req.url : `/${req.url || ''}`;
+    const targetUrl = `https://frontend-api.clerk.dev${rawUrl}`;
+
+    const proto = (req.header('x-forwarded-proto')?.split(',')[0] || req.protocol || 'https').trim();
+    const host = (req.header('x-forwarded-host')?.split(',')[0] || req.header('host') || '').trim();
+    const configuredProxy = (process.env.VITE_CLERK_PROXY_URL || '').trim().replace(/\/+$/, '');
+    const proxyUrl = configuredProxy.startsWith('http')
+      ? configuredProxy
+      : host
+      ? `${proto}://${host}/__clerk`
+      : 'https://cerrapi.web.id/__clerk';
+
+    const clientIp =
+      (req.header('cf-connecting-ip') ||
+        req.header('x-forwarded-for')?.split(',')[0] ||
+        req.ip ||
+        '').trim();
+
+    const forwardHeaders = new Headers();
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (!v) continue;
+      const lower = k.toLowerCase();
+      if (
+        lower === 'host' ||
+        lower === 'connection' ||
+        lower === 'content-length' ||
+        lower === 'accept-encoding'
+      ) {
+        continue;
+      }
+      forwardHeaders.set(k, Array.isArray(v) ? v.join(', ') : v);
+    }
+    forwardHeaders.set('Clerk-Proxy-Url', proxyUrl);
+    forwardHeaders.set('Clerk-Secret-Key', clerkSecret);
+    if (clientIp) {
+      forwardHeaders.set('X-Forwarded-For', clientIp);
+    }
+
+    const hasBody = !['GET', 'HEAD', 'OPTIONS'].includes(req.method.toUpperCase());
+    const rawBody =
+      hasBody && Buffer.isBuffer(req.body) && req.body.length > 0
+        ? new Uint8Array(req.body)
+        : undefined;
+
+    try {
+      const upstream = await fetch(targetUrl, {
+        method: req.method,
+        headers: forwardHeaders,
+        body: rawBody,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(15_000),
+      });
+
+      res.status(upstream.status);
+      const getSetCookie = (upstream.headers as unknown as { getSetCookie?: () => string[] }).getSetCookie;
+      const cookies = typeof getSetCookie === 'function' ? getSetCookie.call(upstream.headers) : [];
+      if (cookies.length > 0) {
+        res.setHeader('Set-Cookie', cookies);
+      }
+
+      upstream.headers.forEach((val, key) => {
+        const lower = key.toLowerCase();
+        if (
+          lower === 'set-cookie' ||
+          lower === 'content-encoding' ||
+          lower === 'content-length' ||
+          lower === 'transfer-encoding' ||
+          lower === 'connection'
+        ) {
+          return;
+        }
+        res.setHeader(key, val);
+      });
+
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      res.send(buf);
+    } catch (err) {
+      console.error('[Clerk Proxy] Upstream error:', err instanceof Error ? err.message : err);
+      res.status(502).json({ error: 'Gagal menghubungi layanan autentikasi Clerk.' });
+    }
+  }
+);
 
 // Scoped JSON payload limits: 15mb only for multimodal AI endpoints; strict 256kb elsewhere
 const largeJsonParser = express.json({ limit: '15mb' });
@@ -5830,7 +5953,7 @@ async function getClerkJwksKeys(
   }
   const jwksRes = await fetch('https://api.clerk.com/v1/jwks', {
     headers: { Authorization: `Bearer ${clerkSecret}` },
-    signal: AbortSignal.timeout(8000),
+    signal: AbortSignal.timeout(5000),
   });
   if (!jwksRes.ok) return cachedClerkJwks?.keys ?? null;
   const jwks = (await jwksRes.json()) as {
@@ -5922,7 +6045,15 @@ async function verifyClerkJwtAndFetchUser(
     }
   }
 
-  let keys = await getClerkJwksKeys(clerkSecret, false);
+  const [initialKeys, clerkRes] = await Promise.all([
+    getClerkJwksKeys(clerkSecret, false),
+    fetch(`https://api.clerk.com/v1/users/${encodeURIComponent(payloadJson.sub)}`, {
+      headers: { Authorization: `Bearer ${clerkSecret}` },
+      signal: AbortSignal.timeout(5000),
+    }),
+  ]);
+
+  let keys = initialKeys;
   let matchedJwk = keys?.find((k) => k.kid === headerJson.kid && k.kty === 'RSA');
   if (!matchedJwk) {
     keys = await getClerkJwksKeys(clerkSecret, true);
@@ -5947,10 +6078,6 @@ async function verifyClerkJwtAndFetchUser(
     return { ok: false, status: 401, error: 'Tanda tangan token Clerk tidak valid.' };
   }
 
-  const clerkRes = await fetch(`https://api.clerk.com/v1/users/${encodeURIComponent(payloadJson.sub)}`, {
-    headers: { Authorization: `Bearer ${clerkSecret}` },
-    signal: AbortSignal.timeout(8000),
-  });
   if (!clerkRes.ok) {
     return { ok: false, status: 401, error: 'Gagal memverifikasi pengguna Clerk.' };
   }
@@ -12218,7 +12345,7 @@ let liveStatsCache: {
 app.get('/api/stats/live', async (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const now = Date.now();
-  if (liveStatsCache && now - liveStatsCache.at < 3000) {
+  if (liveStatsCache && now - liveStatsCache.at < 15000) {
     res.json(liveStatsCache.payload);
     return;
   }
@@ -12327,7 +12454,18 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     if (fs.existsSync(distPath)) {
-      app.use(express.static(distPath));
+      app.use(
+        express.static(distPath, {
+          maxAge: '1d',
+          setHeaders: (res, filePath) => {
+            if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+              res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+            } else if (filePath.endsWith(`${path.sep}index.html`)) {
+              res.setHeader('Cache-Control', 'no-cache');
+            }
+          },
+        })
+      );
       app.get('*', (req, res) => {
         const reqPath = (req.path || '/').toLowerCase().replace(/\/+$/, '') || '/';
         const isValidRoute =
@@ -12347,6 +12485,7 @@ async function startServer() {
           reqPath === '/role/admin' ||
           reqPath === '/sso-callback' ||
           RESET_SLUG_RE.test(reqPath.replace(/^\/|\/$/g, ''));
+        res.setHeader('Cache-Control', 'no-cache');
         res.status(isValidRoute ? 200 : 404).sendFile(path.join(distPath, 'index.html'));
       });
     } else {
@@ -12359,6 +12498,12 @@ async function startServer() {
 
   const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Cerra API server listening on http://localhost:${PORT}`);
+    const clerkSecret = process.env.CLERK_SECRET_KEY?.trim();
+    if (clerkSecret) {
+      setTimeout(() => {
+        void getClerkJwksKeys(clerkSecret, false).catch(() => {});
+      }, 400);
+    }
     setTimeout(() => {
       void startTelegramBotPollerIfNeeded();
     }, 2000);

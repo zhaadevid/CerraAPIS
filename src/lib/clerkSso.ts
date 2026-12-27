@@ -102,10 +102,21 @@ export function extractClerkErrorMessage(err: unknown, fallback: string): string
     longMessage?: string;
     message?: string;
   };
-  if (Array.isArray(candidate.errors) && candidate.errors.length > 0) {
-    return candidate.errors[0]?.longMessage || candidate.errors[0]?.message || fallback;
+  const raw =
+    (Array.isArray(candidate.errors) && candidate.errors.length > 0
+      ? candidate.errors[0]?.longMessage || candidate.errors[0]?.message
+      : undefined) ||
+    candidate.longMessage ||
+    candidate.message ||
+    (err instanceof Error ? err.message : fallback) ||
+    fallback;
+
+  if (/turn off ad blockers|extensions that change how pages load/i.test(raw)) {
+    const refMatch = raw.match(/Reference:\s*([A-Za-z0-9_-]+)/i);
+    const refSuffix = refMatch?.[1] ? ` (Ref: ${refMatch[1]})` : '';
+    return `Verifikasi keamanan Clerk/Cloudflare terblokir oleh ad blocker, Brave Shield, Private DNS, atau ekstensi browser. Nonaktifkan pemblokir iklan untuk situs ini lalu coba lagi.${refSuffix}`;
   }
-  return candidate.longMessage || candidate.message || (err instanceof Error ? err.message : fallback);
+  return raw;
 }
 
 export function isExistingSessionClerkError(err: unknown): boolean {

@@ -316,7 +316,11 @@ export default function App() {
 
   // Verify server session cookie & preferences on initial load — never re-fires mid-login
   useEffect(() => {
-    if (ssoCallbackPending) return;
+    if (ssoCallbackPending || isAdminPortalLocation()) {
+      setServerSessionChecked(true);
+      setServerSessionValid(false);
+      return;
+    }
     if (state.loggedOut) {
       setServerSessionChecked(true);
       setServerSessionValid(false);
@@ -324,6 +328,7 @@ export default function App() {
     }
     let active = true;
     const abortCtrl = new AbortController();
+    const timeoutId = window.setTimeout(() => abortCtrl.abort(), 6000);
     fetch('/api/auth/me', {
       credentials: 'include',
       cache: 'no-store',
@@ -451,9 +456,13 @@ export default function App() {
       })
       .catch(() => {
         if (active) setServerSessionChecked(true);
+      })
+      .finally(() => {
+        window.clearTimeout(timeoutId);
       });
     return () => {
       active = false;
+      window.clearTimeout(timeoutId);
       abortCtrl.abort();
     };
   }, [state.loggedOut, ssoCallbackPending, handleSessionExpired, fetchServerConversations]);

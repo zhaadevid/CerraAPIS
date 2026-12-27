@@ -37,9 +37,9 @@ interface LandingPageProps {
 const EASE_OUT = [0.22, 1, 0.36, 1] as const;
 
 const fadeUpHero = (delay = 0) => ({
-  initial: { opacity: 0, y: 20 },
+  initial: { opacity: 0, y: 10 },
   animate: { opacity: 1, y: 0 },
-  transition: { duration: 0.48, delay, ease: EASE_OUT },
+  transition: { duration: 0.22, delay: Math.min(delay, 0.08), ease: EASE_OUT },
 });
 
 const fadeUpSection = (delay = 0) => ({
@@ -261,7 +261,10 @@ export function LandingPage({
     const fetchLiveStats = async () => {
       if (document.visibilityState === 'hidden') return;
       try {
-        const res = await fetch('/api/stats/live', { cache: 'no-store' });
+        const res = await fetch('/api/stats/live', {
+          cache: 'no-store',
+          signal: AbortSignal.timeout(4500),
+        });
         if (!res.ok) return;
         const json = (await res.json()) as Partial<LivePlatformStats> & { ok?: boolean };
         if (!active || !json.ok) return;
@@ -285,7 +288,7 @@ export function LandingPage({
     };
 
     void fetchLiveStats();
-    const timer = window.setInterval(() => void fetchLiveStats(), 5000);
+    const timer = window.setInterval(() => void fetchLiveStats(), 15000);
     const onVisibility = () => {
       if (document.visibilityState === 'visible') void fetchLiveStats();
     };

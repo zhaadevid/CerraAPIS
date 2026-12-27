@@ -49,21 +49,20 @@ const containerVariants: Variants = {
   visible: {
     opacity: 1,
     transition: {
-      staggerChildren: 0.1,
-      delayChildren: 0.2,
+      staggerChildren: 0.04,
+      delayChildren: 0,
     },
   },
 };
 
 const itemVariants: Variants = {
-  hidden: { opacity: 0, y: 15 },
+  hidden: { opacity: 0, y: 10 },
   visible: {
     opacity: 1,
     y: 0,
     transition: {
-      type: 'spring',
-      stiffness: 300,
-      damping: 24,
+      duration: 0.18,
+      ease: 'easeOut',
     },
   },
 };
@@ -77,6 +76,7 @@ interface AuthShellProps {
   password: string;
   termsAccepted: boolean;
   loading: boolean;
+  googleLoading?: boolean;
   error: string;
   notice?: string;
   verificationPending?: boolean;
@@ -102,6 +102,7 @@ function AuthShell({
   password,
   termsAccepted,
   loading,
+  googleLoading = false,
   error,
   notice,
   verificationPending,
@@ -118,6 +119,7 @@ function AuthShell({
   extraContent,
 }: AuthShellProps) {
   const isSignup = mode === 'signup';
+  const anyLoading = loading || googleLoading;
 
   return (
     <div className="relative flex min-h-screen w-full bg-white font-sans text-neutral-950 antialiased selection:bg-neutral-900 selection:text-white">
@@ -171,12 +173,12 @@ function AuthShell({
                     <motion.div variants={itemVariants} className="mb-4">
                       <button
                         type="button"
-                        disabled={loading}
+                        disabled={anyLoading}
                         onClick={onGoogleLogin}
                         className="flex w-full items-center justify-center gap-3 rounded-full border border-neutral-200 bg-white px-6 py-3 text-sm font-medium text-neutral-700 transition-colors hover:bg-neutral-50 active:bg-neutral-100 disabled:opacity-60"
                       >
                         <GoogleIcon className="text-lg" />
-                        <span>Login with Google</span>
+                        <span>{googleLoading ? 'Menghubungkan Google...' : 'Login with Google'}</span>
                       </button>
                     </motion.div>
 
@@ -329,7 +331,7 @@ function AuthShell({
                   <motion.div variants={itemVariants} className="mt-1">
                     <button
                       type="submit"
-                      disabled={loading}
+                      disabled={anyLoading}
                       className="w-full rounded-full bg-linear-to-b from-[#3a3a3a] to-[#121212] px-6 py-3.5 text-sm font-medium text-white shadow-sm transition-all hover:opacity-90 active:scale-[0.98] disabled:opacity-60"
                     >
                       {loading
@@ -543,7 +545,25 @@ function ClerkAuthFlow({
   const [verificationPending, setVerificationPending] = useState(false);
   const [verificationCode, setVerificationCode] = useState('');
   const [loading, setLoading] = useState(false);
+  const [googleLoading, setGoogleLoading] = useState(false);
   const [error, setError] = useState('');
+  const ssoWatchdogRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const resetOnPageShow = (e: PageTransitionEvent) => {
+      if (e.persisted) {
+        setLoading(false);
+        setGoogleLoading(false);
+      }
+    };
+    window.addEventListener('pageshow', resetOnPageShow);
+    return () => {
+      window.removeEventListener('pageshow', resetOnPageShow);
+      if (ssoWatchdogRef.current !== null) {
+        window.clearTimeout(ssoWatchdogRef.current);
+      }
+    };
+  }, []);
   const [isSsoCallback, setIsSsoCallback] = useState<boolean>(() => {
     try {
       return window.location.pathname.toLowerCase().replace(/\/+$/, '') === '/sso-callback';
@@ -591,6 +611,7 @@ function ClerkAuthFlow({
         method: 'POST',
         credentials: 'include',
         cache: 'no-store',
+        signal: AbortSignal.timeout(12_000),
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
@@ -605,6 +626,7 @@ function ClerkAuthFlow({
             method: 'POST',
             credentials: 'include',
             cache: 'no-store',
+            signal: AbortSignal.timeout(12_000),
             headers: {
               'Content-Type': 'application/json',
               Authorization: `Bearer ${freshToken}`,
@@ -711,13 +733,34 @@ function ClerkAuthFlow({
     setUserClerkOwner();
 
     const canUseSignUpSso = mode === 'signup' && Boolean(signUp);
-    if (!canUseSignUpSso && !signIn) return;
-    setLoading(true);
+    if (!canUseSignUpSso && !signIn) {
+      setError(
+        'Layanan Login Google belum termuat (kemungkinan domain Clerk terblokir oleh Private DNS / AdGuard DNS). Gunakan login email/password di bawah, atau aktifkan proxy /__clerk.'
+      );
+      return;
+    }
+    setGoogleLoading(true);
     syncedRef.current = null;
+    if (ssoWatchdogRef.current !== null) {
+      window.clearTimeout(ssoWatchdogRef.current);
+    }
+    ssoWatchdogRef.current = window.setTimeout(() => {
+      setGoogleLoading(false);
+      setError('Koneksi ke Google / Clerk terlalu lama. Silakan coba klik Login with Google lagi.');
+    }, 12_000);
+    const clearWatchdog = () => {
+      if (ssoWatchdogRef.current !== null) {
+        window.clearTimeout(ssoWatchdogRef.current);
+        ssoWatchdogRef.current = null;
+      }
+    };
     try {
-      // Terminate any lingering Clerk session before starting fresh Google OAuth
+      // Terminate any lingering Clerk session before starting fresh Google OAuth (capped at 1.5s)
       if (isSignedIn || clerk.session || clerk.user || signingOut) {
-        await clerk.signOut().catch(() => {});
+        await Promise.race([
+          clerk.signOut().catch(() => {}),
+          new Promise((resolve) => window.setTimeout(resolve, 1500)),
+        ]);
       }
       const redirectUrl = `${window.location.origin}/dashboard`;
       const redirectCallbackUrl = `${window.location.origin}/sso-callback`;
@@ -736,20 +779,24 @@ function ClerkAuthFlow({
             redirectCallbackUrl,
           });
       if (ssoErr) {
+        clearWatchdog();
         if (isExistingSessionClerkError(ssoErr)) {
           setSsoCompletedInClerk(true);
+          setGoogleLoading(false);
           return;
         }
         setError(extractClerkErrorMessage(ssoErr, 'Unable to start Google login with Clerk.'));
-        setLoading(false);
+        setGoogleLoading(false);
       }
     } catch (err: unknown) {
+      clearWatchdog();
       if (isExistingSessionClerkError(err)) {
         setSsoCompletedInClerk(true);
+        setGoogleLoading(false);
         return;
       }
       setError(extractClerkErrorMessage(err, 'Unable to start Google login with Clerk.'));
-      setLoading(false);
+      setGoogleLoading(false);
     }
   }
 
@@ -798,7 +845,45 @@ function ClerkAuthFlow({
         setError('Please agree to the Terms, Privacy Policy and Fees to continue.');
         return;
       }
-      if (!signUp) return;
+      if (!signUp || !isLoaded) {
+        setLoading(true);
+        try {
+          const res = await fetch('/api/auth/register', {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'Content-Type': 'application/json' },
+            signal: AbortSignal.timeout(10_000),
+            body: JSON.stringify({
+              name: name.trim(),
+              email: cleanedEmail,
+              password,
+              termsAccepted: true,
+            }),
+          });
+          const json = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            error?: string;
+            email?: string;
+            name?: string;
+            passwordUpdatedAt?: string;
+            user?: { email?: string; name?: string };
+          };
+          if (!res.ok || !json.ok) {
+            setError(json.error || 'Unable to create account.');
+            return;
+          }
+          onSuccess({
+            email: json.user?.email || json.email || cleanedEmail,
+            name: json.user?.name || json.name || name.trim() || undefined,
+            passwordUpdatedAt: json.passwordUpdatedAt,
+          });
+        } catch {
+          setError('Tidak dapat terhubung ke server autentikasi.');
+        } finally {
+          setLoading(false);
+        }
+        return;
+      }
       setLoading(true);
       try {
         const [firstName, ...rest] = name.trim().split(/\s+/);
@@ -841,8 +926,41 @@ function ClerkAuthFlow({
       return;
     }
 
-    // Login mode (Clerk Core 3)
-    if (!signIn) return;
+    // Login mode (Clerk Core 3, with first-party server fallback if Clerk script is blocked by Private DNS)
+    if (!signIn || !isLoaded) {
+      setLoading(true);
+      try {
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(10_000),
+          body: JSON.stringify({ email: cleanedEmail, password }),
+        });
+        const json = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          error?: string;
+          email?: string;
+          name?: string;
+          passwordUpdatedAt?: string;
+          user?: { email?: string; name?: string };
+        };
+        if (!res.ok || !json.ok) {
+          setError(json.error || 'Invalid email or password.');
+          return;
+        }
+        onSuccess({
+          email: json.user?.email || json.email || cleanedEmail,
+          name: json.user?.name || json.name || undefined,
+          passwordUpdatedAt: json.passwordUpdatedAt,
+        });
+      } catch {
+        setError('Tidak dapat terhubung ke server autentikasi.');
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
     setLoading(true);
     try {
       const { error: pwErr } = await signIn.password({
@@ -1029,6 +1147,9 @@ function ClerkAuthFlow({
     return (
       <>
         <ScreenSkeleton page="auth" label="Menyelesaikan login Google & masuk ke Dashboard..." />
+        <div className="pointer-events-auto fixed inset-x-0 bottom-6 z-50 flex justify-center px-4">
+          <div id="clerk-captcha" className="rounded-2xl bg-white/95 shadow-lg" />
+        </div>
         <HandleSSOCallback
           navigateToApp={() => {
             setUserClerkOwner();
@@ -1175,6 +1296,7 @@ function ClerkAuthFlow({
       password={password}
       termsAccepted={termsAccepted}
       loading={loading}
+      googleLoading={googleLoading}
       error={error}
       verificationPending={verificationPending}
       verificationCode={verificationCode}
