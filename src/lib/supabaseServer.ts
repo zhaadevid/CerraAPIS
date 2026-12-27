@@ -3,7 +3,7 @@ import {
   UNVERIFIED_FREE_TOKENS_LIMIT,
   VERIFIED_FREE_TOKENS_LIMIT,
   TELEGRAM_BONUS_TOKENS_LIMIT,
-} from './constants';
+} from './constants.ts';
 
 let cachedAdmin: SupabaseClient | null = null;
 let cachedKey = '';
