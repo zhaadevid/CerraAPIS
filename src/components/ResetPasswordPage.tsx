@@ -58,12 +58,21 @@ export function ResetPasswordPage({
       });
       const json = (await res.json()) as { ok?: boolean; error?: string };
       if (!res.ok) {
-        throw new Error(json.error || 'Gagal memperbarui kata sandi.');
+        throw new Error(
+          json.error ||
+            (language === 'id' ? 'Gagal memperbarui kata sandi.' : 'Failed to update password.')
+        );
       }
       setDone(true);
       onSuccess();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Gagal memperbarui kata sandi.');
+      setError(
+        err instanceof Error
+          ? err.message
+          : language === 'id'
+          ? 'Gagal memperbarui kata sandi.'
+          : 'Failed to update password.'
+      );
     } finally {
       setSubmitting(false);
     }

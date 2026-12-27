@@ -70,13 +70,9 @@ interface ModelsViewProps {
 const MODELS_PER_PAGE = 20;
 
 function isPaidCatalogModel(model: CerraModel): boolean {
-  if (Number(model.inputPrice) > 0 || Number(model.outputPrice) > 0) {
-    return true;
-  }
-  if (/deepseek|gemma|nemotron/i.test(`${model.id} ${model.name} ${model.provider || ''} ${model.group || ''}`)) {
-    return false;
-  }
-  return model.tier === 'paid';
+  if (model.tier === 'paid') return true;
+  if (model.tier === 'free') return false;
+  return Number(model.inputPrice) > 0 || Number(model.outputPrice) > 0;
 }
 
 interface ModelDailyUsagePoint {
@@ -238,7 +234,7 @@ function ModelUsageTooltip({
       <p className="text-[11px] font-medium text-[#52605A]">{point.label}</p>
       <p className="mt-1 font-mono text-sm font-semibold text-[#064734] tabular-nums">
         {point.requests.toLocaleString(language === 'id' ? 'id-ID' : 'en-US')}{' '}
-        {language === 'id' ? 'request' : 'requests'}
+        {language === 'id' ? 'permintaan' : 'requests'}
       </p>
       <p className="mt-0.5 font-mono text-[11px] text-[#52605A] tabular-nums">
         {formatTokens(point.tokens)} token
@@ -270,6 +266,15 @@ export function ModelsView({
   const [capabilityHint, setCapabilityHint] = useState<string>('');
   const [copiedId, setCopiedId] = useState<string>('');
   const topRef = useRef<HTMLDivElement>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     setModalityHint('');
@@ -289,13 +294,24 @@ export function ModelsView({
     return () => window.clearTimeout(timer);
   }, [searchInput]);
 
-  // Prevent background scroll when provider sheet or full-screen detail view is open
+  // Prevent background scroll and allow Escape to close provider sheet or full-screen detail view
   useEffect(() => {
     if (!providerOverlayOpen && !selectedModel) return;
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (providerOverlayOpen) {
+          setProviderOverlayOpen(false);
+        } else if (selectedModel) {
+          setSelectedModel(null);
+        }
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
     return () => {
       document.body.style.overflow = prevOverflow;
+      document.removeEventListener('keydown', onKeyDown);
     };
   }, [providerOverlayOpen, selectedModel]);
 
@@ -340,6 +356,7 @@ export function ModelsView({
 
   // Sync catalog live every 25s (refreshes maintenance status, newly added models, & deleted models)
   useEffect(() => {
+    let cancelled = false;
     const timer = window.setInterval(() => {
       if (document.visibilityState !== 'visible') return;
       const params = new URLSearchParams({
@@ -353,7 +370,7 @@ export function ModelsView({
       fetch(`/api/models?${params.toString()}`)
         .then((r) => (r.ok ? r.json() : null))
         .then((json: ModelsResponse | null) => {
-          if (json && Array.isArray(json.items)) {
+          if (!cancelled && json && Array.isArray(json.items)) {
             setData(json);
           }
         })
@@ -366,7 +383,7 @@ export function ModelsView({
         fetch('/api/models?page=1&limit=1000')
           .then((r) => (r.ok ? r.json() : null))
           .then((allJson: ModelsResponse | null) => {
-            if (!allJson || !Array.isArray(allJson.items)) return;
+            if (cancelled || !allJson || !Array.isArray(allJson.items)) return;
             const liveMatch = allJson.items.find((m) => m.id === selectedModel.id);
             if (!liveMatch) {
               setSelectedModel(null);
@@ -377,7 +394,10 @@ export function ModelsView({
           .catch(() => {});
       }
     }, 25_000);
-    return () => window.clearInterval(timer);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
   }, [page, searchQuery, provider, tierFilter, selectedModel]);
 
   function handlePageChange(nextPage: number) {
@@ -389,7 +409,13 @@ export function ModelsView({
   function handleCopyId(id: string) {
     navigator.clipboard?.writeText(id).catch(() => {});
     setCopiedId(id);
-    window.setTimeout(() => setCopiedId(''), 1800);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopiedId('');
+    }, 1800);
   }
 
   const usageStats = useMemo(() => {
@@ -590,7 +616,12 @@ export function ModelsView({
                   </h2>
                 </div>
                 <span className="font-mono text-xs text-[#52605A] tabular-nums">
-                  {group.models.length} model
+                  {group.models.length}{' '}
+                  {language === 'en'
+                    ? group.models.length === 1
+                      ? 'model'
+                      : 'models'
+                    : 'model'}
                 </span>
               </div>
 
@@ -633,15 +664,15 @@ export function ModelsView({
                           {isMaintenance ? (
                             <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-amber-400/25 px-2.5 py-0.5 text-[10px] font-semibold text-amber-100 ring-1 ring-amber-300/35">
                               <Wrench className="h-2.5 w-2.5" />
-                              <span>Maintenance</span>
+                              <span>{language === 'en' ? 'Maintenance' : 'Pemeliharaan'}</span>
                             </span>
                           ) : isPaidCatalogModel(model) ? (
                             <span className="inline-flex shrink-0 items-center rounded-full bg-amber-400/20 px-2.5 py-0.5 text-[10px] font-bold tracking-wide text-amber-200 uppercase ring-1 ring-amber-300/35">
-                              Paid
+                              {language === 'en' ? 'Paid' : 'Berbayar'}
                             </span>
                           ) : (
                             <span className="inline-flex shrink-0 items-center rounded-full bg-emerald-400/20 px-2.5 py-0.5 text-[10px] font-bold tracking-wide text-emerald-200 uppercase ring-1 ring-emerald-300/35">
-                              Free
+                              {language === 'en' ? 'Free' : 'Gratis'}
                             </span>
                           )}
                         </div>
@@ -762,7 +793,7 @@ export function ModelsView({
                 </div>
                 <button
                   type="button"
-                  aria-label="Close"
+                  aria-label={language === 'en' ? 'Close' : 'Tutup'}
                   onClick={() => setProviderOverlayOpen(false)}
                   className="flex h-9 w-9 items-center justify-center rounded-full bg-[#F7F7FF] text-[#52605A] transition-colors hover:bg-[#E6F0EC] hover:text-[#064734]"
                 >
@@ -896,15 +927,15 @@ export function ModelsView({
                     {isMaintenance ? (
                       <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold text-amber-900">
                         <Wrench className="h-3.5 w-3.5 text-amber-700" />
-                        <span>Maintenance</span>
+                        <span>{language === 'en' ? 'Maintenance' : 'Pemeliharaan'}</span>
                       </span>
                     ) : isPaidCatalogModel(selectedModel) ? (
                       <span className="inline-flex items-center rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold text-amber-800">
-                        Paid
+                        {language === 'en' ? 'Paid' : 'Berbayar'}
                       </span>
                     ) : (
                       <span className="inline-flex items-center rounded-full bg-[#E6F0EC] px-3 py-1 text-xs font-semibold text-[#064734]">
-                        Free
+                        {language === 'en' ? 'Free' : 'Gratis'}
                       </span>
                     )}
 
@@ -985,7 +1016,7 @@ export function ModelsView({
                           <p className="font-semibold">
                             {language === 'en'
                               ? 'Model is currently under maintenance'
-                              : 'Model sedang dalam maintenance'}
+                              : 'Model sedang dalam pemeliharaan'}
                           </p>
                           {selectedModel.maintenanceUntil && (
                             <p className="mt-0.5 text-amber-800/90">
@@ -1010,7 +1041,9 @@ export function ModelsView({
                       <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#E6F0EC] text-[#064734]">
                         <Coins className="h-3.5 w-3.5" />
                       </span>
-                      <span className="text-xs font-medium">Harga Input/1M</span>
+                      <span className="text-xs font-medium">
+                        {language === 'en' ? 'Input Price / 1M' : 'Harga Input / 1M'}
+                      </span>
                     </div>
                     <p className="mt-3 font-mono text-lg font-bold text-[#064734] tabular-nums sm:text-xl">
                       {formatPerMillionIdr(selectedModel.inputPrice, usdToIdr)}
@@ -1031,7 +1064,9 @@ export function ModelsView({
                       <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#E6F0EC] text-[#064734]">
                         <Coins className="h-3.5 w-3.5" />
                       </span>
-                      <span className="text-xs font-medium">Harga Output/1M</span>
+                      <span className="text-xs font-medium">
+                        {language === 'en' ? 'Output Price / 1M' : 'Harga Output / 1M'}
+                      </span>
                     </div>
                     <p className="mt-3 font-mono text-lg font-bold text-[#064734] tabular-nums sm:text-xl">
                       {formatPerMillionIdr(selectedModel.outputPrice, usdToIdr)}
@@ -1052,12 +1087,16 @@ export function ModelsView({
                       <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#E6F0EC] text-[#064734]">
                         <Maximize2 className="h-3.5 w-3.5" />
                       </span>
-                      <span className="text-xs font-medium">Context Windows</span>
+                      <span className="text-xs font-medium">
+                        {language === 'en' ? 'Context Window' : 'Jendela Konteks'}
+                      </span>
                     </div>
                     <p className="mt-3 font-mono text-xl font-bold text-[#0D1F18] tabular-nums">
                       {formatTokens(selectedModel.contextLength)}
                     </p>
-                    <p className="mt-0.5 text-[11px] text-[#52605A]">Maksimal konteks</p>
+                    <p className="mt-0.5 text-[11px] text-[#52605A]">
+                      {language === 'en' ? 'Maximum context' : 'Maksimal konteks'}
+                    </p>
                   </div>
 
                   <div className="rounded-2xl border border-[#E2E4EC] bg-white p-4">
@@ -1065,14 +1104,18 @@ export function ModelsView({
                       <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-[#E6F0EC] text-[#064734]">
                         <Cpu className="h-3.5 w-3.5" />
                       </span>
-                      <span className="text-xs font-medium">Max Output Token</span>
+                      <span className="text-xs font-medium">
+                        {language === 'en' ? 'Max Output Tokens' : 'Maks. Token Keluar'}
+                      </span>
                     </div>
                     <p className="mt-3 font-mono text-xl font-bold text-[#0D1F18] tabular-nums">
                       {selectedModel.maxOutputTokens
                         ? formatTokens(selectedModel.maxOutputTokens)
                         : '—'}
                     </p>
-                    <p className="mt-0.5 text-[11px] text-[#52605A]">Batas token keluar</p>
+                    <p className="mt-0.5 text-[11px] text-[#52605A]">
+                      {language === 'en' ? 'Output token limit' : 'Batas token keluar'}
+                    </p>
                   </div>
                 </section>
 
@@ -1081,7 +1124,9 @@ export function ModelsView({
                   {/* Small Card 1: Modalitas Input & Output (Icon-only with T icon) */}
                   <div className="rounded-2xl border border-[#E2E4EC] bg-white p-4">
                     <h2 className="text-xs font-semibold text-[#0D1F18]">
-                      Modalitas Input &amp; Output
+                      {language === 'en'
+                        ? 'Input & Output Modalities'
+                        : 'Modalitas Input & Keluaran'}
                     </h2>
                     <div
                       className="mt-3 inline-flex flex-wrap items-center gap-1.5 rounded-xl border border-[#E2E4EC] bg-[#F7F7FF] p-1.5"
@@ -1149,7 +1194,7 @@ export function ModelsView({
                   {/* Small Card 2: Kapabilitas & Fitur (Icon-only) */}
                   <div className="rounded-2xl border border-[#E2E4EC] bg-white p-4">
                     <h2 className="text-xs font-semibold text-[#0D1F18]">
-                      Kapabilitas &amp; Fitur
+                      {language === 'en' ? 'Capabilities & Features' : 'Kemampuan & Fitur'}
                     </h2>
                     <div className="mt-3 inline-flex flex-wrap items-center gap-1.5 rounded-xl border border-[#E2E4EC] bg-[#F7F7FF] p-1.5">
                       {capIcons.map((cap) => {
@@ -1187,7 +1232,7 @@ export function ModelsView({
                       </span>
                       <div>
                         <h2 className="text-base font-semibold text-[#0D1F18]">
-                          Grafik Penggunaan Model
+                          {language === 'en' ? 'Model Usage Chart' : 'Grafik Penggunaan Model'}
                         </h2>
                         <p className="text-xs text-[#52605A]">
                           {language === 'en'
@@ -1199,7 +1244,9 @@ export function ModelsView({
 
                     <div className="flex items-center gap-4 font-mono text-xs tabular-nums">
                       <div>
-                        <span className="text-[#52605A]">Request: </span>
+                        <span className="text-[#52605A]">
+                          {language === 'en' ? 'Requests: ' : 'Permintaan: '}
+                        </span>
                         <span className="font-semibold text-[#0D1F18]">
                           {usageStats.totalRequests.toLocaleString(
                             language === 'id' ? 'id-ID' : 'en-US'
@@ -1282,12 +1329,14 @@ export function ModelsView({
                     {isMaintenance ? (
                       <>
                         <Wrench className="h-4 w-4" />
-                        <span>Maintenance</span>
+                        <span>{language === 'en' ? 'Maintenance' : 'Pemeliharaan'}</span>
                       </>
                     ) : (
                       <>
                         <MessageSquareText className="h-4 w-4" />
-                        <span>Uji Coba di Cerra AI</span>
+                        <span>
+                          {language === 'en' ? 'Test in Cerra AI' : 'Uji Coba di Cerra AI'}
+                        </span>
                       </>
                     )}
                   </button>

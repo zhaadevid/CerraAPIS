@@ -20,12 +20,26 @@ export function LegalPage({ type, language, onBack }: LegalPageProps) {
   useEffect(() => {
     const prevTitle = document.title;
     document.title = isTerms
-      ? 'Terms of Service — Cerra API'
-      : 'Privacy Policy — Cerra API';
+      ? isEn
+        ? 'Terms of Service — Cerra API'
+        : 'Ketentuan Layanan — Cerra API'
+      : isEn
+      ? 'Privacy Policy — Cerra API'
+      : 'Kebijakan Privasi — Cerra API';
+
+    const robotsMeta = document.querySelector('meta[name="robots"]') as HTMLMetaElement | null;
+    const prevRobots = robotsMeta?.getAttribute('content') ?? null;
+    if (robotsMeta) {
+      robotsMeta.setAttribute('content', 'noindex, follow');
+    }
+
     return () => {
       document.title = prevTitle;
+      if (robotsMeta && prevRobots !== null) {
+        robotsMeta.setAttribute('content', prevRobots);
+      }
     };
-  }, [isTerms]);
+  }, [isTerms, isEn]);
 
   const sections = isTerms
     ? isEn
@@ -260,7 +274,15 @@ export function LegalPage({ type, language, onBack }: LegalPageProps) {
             ) : (
               <Shield className="h-4 w-4" />
             )}
-            <span>{isTerms ? 'Terms of Service' : 'Privacy Policy'}</span>
+            <span>
+              {isTerms
+                ? isEn
+                  ? 'Terms of Service'
+                  : 'Ketentuan Layanan'
+                : isEn
+                ? 'Privacy Policy'
+                : 'Kebijakan Privasi'}
+            </span>
           </div>
         </div>
       </header>
@@ -292,7 +314,13 @@ export function LegalPage({ type, language, onBack }: LegalPageProps) {
               {isEn ? 'Updated December 2026' : 'Diperbarui Desember 2026'}
             </p>
             <h1 className="mt-3 text-3xl font-bold tracking-tight text-[#0D1F18] sm:text-4xl">
-              {isTerms ? 'Terms of Service' : 'Privacy Policy'}
+              {isTerms
+                ? isEn
+                  ? 'Terms of Service'
+                  : 'Ketentuan Layanan'
+                : isEn
+                ? 'Privacy Policy'
+                : 'Kebijakan Privasi'}
             </h1>
             <p className="mt-4 max-w-2xl text-base leading-relaxed text-[#52605A]">
               {isTerms
@@ -335,7 +363,7 @@ export function LegalPage({ type, language, onBack }: LegalPageProps) {
                   rel="noopener noreferrer"
                   className="inline-flex h-10 items-center rounded-full bg-[#064734] px-5 text-xs font-semibold text-[#F7F7FF] transition-colors hover:bg-[#043627]"
                 >
-                  Saluran WhatsApp
+                  {isEn ? 'WhatsApp Channel' : 'Saluran WhatsApp'}
                 </a>
                 <a
                   href={TELEGRAM_CHANNEL_URL}
@@ -343,7 +371,7 @@ export function LegalPage({ type, language, onBack }: LegalPageProps) {
                   rel="noopener noreferrer"
                   className="inline-flex h-10 items-center rounded-full border border-[#E2E4EC] bg-[#F7F7FF] px-5 text-xs font-semibold text-[#0D1F18] transition-colors hover:border-[#064734]/40 hover:text-[#064734]"
                 >
-                  Channel Telegram
+                  {isEn ? 'Telegram Channel' : 'Saluran Telegram'}
                 </a>
               </div>
             </div>

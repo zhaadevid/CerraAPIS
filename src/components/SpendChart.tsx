@@ -34,7 +34,7 @@ function CustomTooltip({ active, payload, language }: CustomTooltipProps) {
       </p>
       <p className="mt-0.5 text-[11px] text-[#52605A] tabular-nums">
         {item.requests.toLocaleString(language === 'id' ? 'id-ID' : 'en-US')}{' '}
-        {language === 'id' ? 'request' : 'requests'}
+        {language === 'id' ? 'permintaan' : 'requests'}
       </p>
     </div>
   );

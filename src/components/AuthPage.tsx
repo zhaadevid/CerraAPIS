@@ -20,6 +20,7 @@ import {
   setUserClerkOwner,
   waitForClerkToken,
 } from '../lib/clerkSso';
+import type { Language } from '../lib/types';
 
 const CLERK_PUBLISHABLE_KEY =
   typeof import.meta.env.VITE_CLERK_PUBLISHABLE_KEY === 'string'
@@ -36,12 +37,16 @@ export interface AuthSuccessPayload {
   passwordUpdatedAt?: string;
 }
 
+type AuthMode = 'signup' | 'login' | 'forgot';
+
 interface AuthPageProps {
-  initialMode?: 'signup' | 'login';
+  initialMode?: AuthMode;
+  language?: Language;
   signingOut?: boolean;
   onSuccess: (payload: AuthSuccessPayload) => void;
   onOpenLegal: (type: 'terms' | 'privacy') => void;
   onBackToLanding?: () => void;
+  onModeChange?: (mode: AuthMode) => void;
 }
 
 const containerVariants: Variants = {
@@ -68,8 +73,10 @@ const itemVariants: Variants = {
 };
 
 interface AuthShellProps {
-  mode: 'signup' | 'login';
+  mode: AuthMode;
+  language: Language;
   onToggleMode: () => void;
+  onBackToLogin?: () => void;
   onOpenLegal: (type: 'terms' | 'privacy') => void;
   name: string;
   email: string;
@@ -95,7 +102,9 @@ interface AuthShellProps {
 
 function AuthShell({
   mode,
+  language,
   onToggleMode,
+  onBackToLogin,
   onOpenLegal,
   name,
   email,
@@ -119,47 +128,95 @@ function AuthShell({
   extraContent,
 }: AuthShellProps) {
   const isSignup = mode === 'signup';
+  const isForgot = mode === 'forgot' && !extraContent;
+  const isEn = language === 'en';
   const anyLoading = loading || googleLoading;
 
   return (
-    <div className="relative flex min-h-screen w-full bg-white font-sans text-neutral-950 antialiased selection:bg-neutral-900 selection:text-white">
+    <div
+      className={`relative flex w-full bg-white font-sans text-neutral-950 antialiased selection:bg-neutral-900 selection:text-white ${
+        isForgot ? 'h-dvh overflow-hidden' : 'min-h-screen'
+      }`}
+    >
       {/* Left Form Section */}
-      <div className="flex w-full flex-col lg:w-1/2">
-        {onBackToLanding && (
-          <div className="px-6 pt-5">
+      <div
+        className={`flex w-full flex-col lg:w-1/2 ${
+          isForgot ? 'min-h-0 flex-1 overflow-hidden' : ''
+        }`}
+      >
+        {(isForgot ? onBackToLogin : onBackToLanding) && (
+          <div className={isForgot ? 'shrink-0 px-6 pt-4' : 'px-6 pt-5'}>
             <button
               type="button"
-              onClick={onBackToLanding}
+              onClick={isForgot ? onBackToLogin : onBackToLanding}
               className="cerra-back-btn inline-flex h-9 items-center gap-1.5 rounded-full border border-neutral-200 bg-white px-3.5 text-xs font-medium text-neutral-600 hover:border-neutral-300 hover:text-neutral-950"
             >
               <ArrowLeft className="cerra-back-icon h-3.5 w-3.5" />
-              <span>Kembali ke Beranda</span>
+              <span>
+                {isForgot
+                  ? isEn
+                    ? 'Back to Sign In'
+                    : 'Kembali ke Masuk'
+                  : isEn
+                  ? 'Back to Home'
+                  : 'Kembali ke Beranda'}
+              </span>
             </button>
           </div>
         )}
         {/* Form Container */}
-        <div className="mt-4 flex flex-1 items-center justify-center p-6 md:mt-6 md:p-10">
+        <div
+          className={`flex flex-1 items-center justify-center ${
+            isForgot
+              ? 'min-h-0 overflow-hidden px-5 py-4 sm:px-8'
+              : 'mt-4 p-6 md:mt-6 md:p-10'
+          }`}
+        >
           <motion.div
+            key={isForgot ? 'forgot' : 'standard'}
             variants={containerVariants}
             initial="hidden"
             animate="visible"
             className="w-full max-w-[420px]"
           >
             {/* Titles */}
-            <motion.div variants={itemVariants} className="mb-6 text-center">
+            <motion.div
+              variants={itemVariants}
+              className={isForgot ? 'mb-5 text-center' : 'mb-6 text-center'}
+            >
               <h1 className="mb-1 text-3xl font-semibold tracking-tight text-neutral-900 md:text-4xl">
                 {verificationPending
-                  ? 'Verify your Email'
+                  ? isEn
+                    ? 'Verify your Email'
+                    : 'Verifikasi Email Anda'
+                  : isForgot
+                  ? isEn
+                    ? 'Enter Email'
+                    : 'Masukkan Email'
                   : isSignup
-                  ? 'Create your Account'
-                  : 'Welcome back'}
+                  ? isEn
+                    ? 'Create your Account'
+                    : 'Buat Akun Anda'
+                  : isEn
+                  ? 'Welcome back'
+                  : 'Selamat Datang Kembali'}
               </h1>
               <p className="text-sm text-neutral-500">
                 {verificationPending
-                  ? `Enter the verification code sent to ${email}`
+                  ? isEn
+                    ? `Enter the verification code sent to ${email}`
+                    : `Masukkan kode verifikasi yang dikirim ke ${email}`
+                  : isForgot
+                  ? isEn
+                    ? 'Enter your account email to receive a password reset link'
+                    : 'Masukkan email akun Anda untuk menerima tautan atur ulang kata sandi'
                   : isSignup
-                  ? "Let's get started with your Cerra API account"
-                  : 'Sign in to continue to your Cerra API workspace'}
+                  ? isEn
+                    ? "Let's get started with your Cerra API account"
+                    : 'Mulai gunakan akun Cerra API Anda sekarang'
+                  : isEn
+                  ? 'Sign in to continue to your Cerra API workspace'
+                  : 'Masuk untuk melanjutkan ke ruang kerja Cerra API Anda'}
               </p>
             </motion.div>
 
@@ -167,7 +224,7 @@ function AuthShell({
               extraContent
             ) : (
               <>
-                {!verificationPending && (
+                {!verificationPending && !isForgot && (
                   <>
                     {/* Google Login Button */}
                     <motion.div variants={itemVariants} className="mb-4">
@@ -178,7 +235,15 @@ function AuthShell({
                         className="flex w-full items-center justify-center gap-3 rounded-full border border-neutral-200 bg-white px-6 py-3 text-sm font-medium text-neutral-700 transition-colors hover:bg-neutral-50 active:bg-neutral-100 disabled:opacity-60"
                       >
                         <GoogleIcon className="text-lg" />
-                        <span>{googleLoading ? 'Menghubungkan Google...' : 'Login with Google'}</span>
+                        <span>
+                          {googleLoading
+                            ? isEn
+                              ? 'Connecting to Google...'
+                              : 'Menghubungkan Google...'
+                            : isEn
+                            ? 'Continue with Google'
+                            : 'Masuk dengan Google'}
+                        </span>
                       </button>
                     </motion.div>
 
@@ -188,7 +253,7 @@ function AuthShell({
                       className="relative mb-6 flex items-center"
                     >
                       <div className="grow border-t border-neutral-200"></div>
-                      <span className="px-4 text-sm text-neutral-400">or</span>
+                      <span className="px-4 text-sm text-neutral-400">{isEn ? 'or' : 'atau'}</span>
                       <div className="grow border-t border-neutral-200"></div>
                     </motion.div>
                   </>
@@ -202,7 +267,7 @@ function AuthShell({
                         htmlFor="verification-code"
                         className="text-sm font-medium text-neutral-800"
                       >
-                        Verification Code
+                        {isEn ? 'Verification Code' : 'Kode Verifikasi'}
                       </label>
                       <input
                         id="verification-code"
@@ -210,7 +275,7 @@ function AuthShell({
                         required
                         value={verificationCode}
                         onChange={(e) => onVerificationCodeChange?.(e.target.value)}
-                        placeholder="Enter 6-digit code"
+                        placeholder={isEn ? 'Enter 6-digit code' : 'Masukkan kode 6 digit'}
                         className="w-full rounded-full border border-neutral-200 bg-white px-5 py-3 text-sm tracking-widest text-neutral-900 placeholder:text-neutral-300 placeholder:tracking-normal focus:border-neutral-900 focus:ring-1 focus:ring-neutral-900 focus:outline-none"
                       />
                     </motion.div>
@@ -219,7 +284,7 @@ function AuthShell({
                       {isSignup && (
                         <motion.div variants={itemVariants} className="flex flex-col gap-2">
                           <label htmlFor="name" className="text-sm font-medium text-neutral-800">
-                            Name
+                            {isEn ? 'Name' : 'Nama'}
                           </label>
                           <input
                             id="name"
@@ -227,7 +292,7 @@ function AuthShell({
                             required
                             value={name}
                             onChange={(e) => onNameChange(e.target.value)}
-                            placeholder="Enter your name"
+                            placeholder={isEn ? 'Enter your name' : 'Masukkan nama Anda'}
                             className="w-full rounded-full border border-neutral-200 bg-white px-5 py-3 text-sm text-neutral-900 placeholder:text-neutral-300 focus:border-neutral-900 focus:ring-1 focus:ring-neutral-900 focus:outline-none"
                           />
                         </motion.div>
@@ -243,41 +308,43 @@ function AuthShell({
                           required
                           value={email}
                           onChange={(e) => onEmailChange(e.target.value)}
-                          placeholder="Enter your email"
+                          placeholder={isEn ? 'Enter your email' : 'Masukkan email Anda'}
                           className="w-full rounded-full border border-neutral-200 bg-white px-5 py-3 text-sm text-neutral-900 placeholder:text-neutral-300 focus:border-neutral-900 focus:ring-1 focus:ring-neutral-900 focus:outline-none"
                         />
                       </motion.div>
 
-                      <motion.div variants={itemVariants} className="flex flex-col gap-2">
-                        <div className="flex items-center justify-between gap-2">
-                          <label
-                            htmlFor="password"
-                            className="text-sm font-medium text-neutral-800"
-                          >
-                            Password
-                          </label>
-                          {!isSignup && onForgotPassword && (
-                            <button
-                              type="button"
-                              disabled={loading}
-                              onClick={onForgotPassword}
-                              className="text-xs font-medium text-neutral-600 transition-colors hover:text-neutral-950 hover:underline disabled:opacity-50"
+                      {!isForgot && (
+                        <motion.div variants={itemVariants} className="flex flex-col gap-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <label
+                              htmlFor="password"
+                              className="text-sm font-medium text-neutral-800"
                             >
-                              Forgot password?
-                            </button>
-                          )}
-                        </div>
-                        <input
-                          id="password"
-                          type="password"
-                          required
-                          minLength={8}
-                          value={password}
-                          onChange={(e) => onPasswordChange(e.target.value)}
-                          placeholder="Enter your password"
-                          className="w-full rounded-full border border-neutral-200 bg-white px-5 py-3 text-sm text-neutral-900 placeholder:text-neutral-300 focus:border-neutral-900 focus:ring-1 focus:ring-neutral-900 focus:outline-none"
-                        />
-                      </motion.div>
+                              {isEn ? 'Password' : 'Kata Sandi'}
+                            </label>
+                            {!isSignup && onForgotPassword && (
+                              <button
+                                type="button"
+                                disabled={loading}
+                                onClick={onForgotPassword}
+                                className="text-xs font-medium text-neutral-600 transition-colors hover:text-neutral-950 hover:underline disabled:opacity-50"
+                              >
+                                {isEn ? 'Forgot password?' : 'Lupa kata sandi?'}
+                              </button>
+                            )}
+                          </div>
+                          <input
+                            id="password"
+                            type="password"
+                            required
+                            minLength={8}
+                            value={password}
+                            onChange={(e) => onPasswordChange(e.target.value)}
+                            placeholder={isEn ? 'Enter your password' : 'Masukkan kata sandi Anda'}
+                            className="w-full rounded-full border border-neutral-200 bg-white px-5 py-3 text-sm text-neutral-900 placeholder:text-neutral-300 focus:border-neutral-900 focus:ring-1 focus:ring-neutral-900 focus:outline-none"
+                          />
+                        </motion.div>
+                      )}
 
                       {/* Checkbox */}
                       {isSignup && (
@@ -292,23 +359,47 @@ function AuthShell({
                             />
                           </div>
                           <label htmlFor="terms" className="text-sm text-neutral-600">
-                            I agree to all{' '}
-                            <button
-                              type="button"
-                              onClick={() => onOpenLegal('terms')}
-                              className="font-medium text-neutral-900 underline underline-offset-2"
-                            >
-                              Terms
-                            </button>
-                            ,{' '}
-                            <button
-                              type="button"
-                              onClick={() => onOpenLegal('privacy')}
-                              className="font-medium text-neutral-900 underline underline-offset-2"
-                            >
-                              Privacy Policy
-                            </button>{' '}
-                            and Fees
+                            {isEn ? (
+                              <>
+                                I agree to all{' '}
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenLegal('terms')}
+                                  className="font-medium text-neutral-900 underline underline-offset-2"
+                                >
+                                  Terms
+                                </button>
+                                ,{' '}
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenLegal('privacy')}
+                                  className="font-medium text-neutral-900 underline underline-offset-2"
+                                >
+                                  Privacy Policy
+                                </button>{' '}
+                                and Fees
+                              </>
+                            ) : (
+                              <>
+                                Saya menyetujui seluruh{' '}
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenLegal('terms')}
+                                  className="font-medium text-neutral-900 underline underline-offset-2"
+                                >
+                                  Ketentuan
+                                </button>
+                                ,{' '}
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenLegal('privacy')}
+                                  className="font-medium text-neutral-900 underline underline-offset-2"
+                                >
+                                  Kebijakan Privasi
+                                </button>
+                                , dan Biaya
+                              </>
+                            )}
                           </label>
                         </motion.div>
                       )}
@@ -336,38 +427,79 @@ function AuthShell({
                     >
                       {loading
                         ? verificationPending
-                          ? 'Verifying...'
+                          ? isEn
+                            ? 'Verifying...'
+                            : 'Memverifikasi...'
+                          : isForgot
+                          ? isEn
+                            ? 'Sending Link...'
+                            : 'Mengirim Tautan...'
                           : isSignup
-                          ? 'Creating Account...'
-                          : 'Signing In...'
+                          ? isEn
+                            ? 'Creating Account...'
+                            : 'Membuat Akun...'
+                          : isEn
+                          ? 'Signing In...'
+                          : 'Sedang Masuk...'
                         : verificationPending
-                        ? 'Verify & Continue'
+                        ? isEn
+                          ? 'Verify & Continue'
+                          : 'Verifikasi & Lanjutkan'
+                        : isForgot
+                        ? isEn
+                          ? 'Send Reset Link'
+                          : 'Kirim Tautan Reset'
                         : isSignup
-                        ? 'Sign Up'
-                        : 'Log In'}
+                        ? isEn
+                          ? 'Sign Up'
+                          : 'Daftar'
+                        : isEn
+                        ? 'Log In'
+                        : 'Masuk'}
                     </button>
                   </motion.div>
                 </form>
 
                 {/* Footer */}
-                {!verificationPending && (
+                {!verificationPending && !isForgot && (
                   <motion.div
                     variants={itemVariants}
                     className="mt-5 text-sm text-neutral-500"
                   >
-                    {isSignup ? 'Already have an account? ' : "Don't have an account? "}
+                    {isSignup
+                      ? isEn
+                        ? 'Already have an account? '
+                        : 'Sudah punya akun? '
+                      : isEn
+                      ? "Don't have an account? "
+                      : 'Belum punya akun? '}
                     <button
                       type="button"
                       onClick={onToggleMode}
                       className="font-semibold text-neutral-900 hover:underline"
                     >
-                      {isSignup ? 'Log in' : 'Sign up'}
+                      {isSignup ? (isEn ? 'Log in' : 'Masuk') : isEn ? 'Sign up' : 'Daftar'}
+                    </button>
+                  </motion.div>
+                )}
+                {isForgot && onBackToLogin && (
+                  <motion.div
+                    variants={itemVariants}
+                    className="mt-4 text-center text-sm text-neutral-500"
+                  >
+                    {isEn ? 'Remembered your password? ' : 'Ingat kata sandi Anda? '}
+                    <button
+                      type="button"
+                      onClick={onBackToLogin}
+                      className="font-semibold text-neutral-900 hover:underline"
+                    >
+                      {isEn ? 'Sign in' : 'Masuk'}
                     </button>
                   </motion.div>
                 )}
               </>
             )}
-            <div id="clerk-captcha" className="mt-3 flex justify-center" />
+            {!isForgot && <div id="clerk-captcha" className="mt-3 flex justify-center" />}
           </motion.div>
         </div>
       </div>
@@ -377,7 +509,7 @@ function AuthShell({
         <div className="relative h-full w-full overflow-hidden rounded-[2rem]">
           <img
             src={authCloudscape}
-            alt="Cloudscape background"
+            alt="Cerra API"
             className="h-full w-full object-cover"
           />
         </div>
@@ -523,21 +655,78 @@ export function ClerkSignOutListener({
   return null;
 }
 
+/** Shared password reset request helper for both Clerk and server auth flows */
+async function requestPasswordResetEmail(
+  rawEmail: string,
+  language: Language
+): Promise<{ ok: boolean; error?: string; message?: string }> {
+  const isEn = language === 'en';
+  const cleanedEmail = rawEmail.trim().toLowerCase();
+  if (!cleanedEmail || !cleanedEmail.includes('@')) {
+    return {
+      ok: false,
+      error: isEn
+        ? 'Please enter a valid email address.'
+        : 'Masukkan alamat email yang valid terlebih dahulu.',
+    };
+  }
+  try {
+    const res = await fetch('/api/auth/request-reset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: cleanedEmail, language }),
+    });
+    const json = (await res.json().catch(() => ({}))) as {
+      ok?: boolean;
+      message?: string;
+      error?: string;
+    };
+    if (!res.ok || !json.ok) {
+      return {
+        ok: false,
+        error:
+          json.error ||
+          (isEn
+            ? 'Failed to send password reset email.'
+            : 'Gagal mengirim email atur ulang kata sandi.'),
+      };
+    }
+    return {
+      ok: true,
+      message:
+        json.message ||
+        (isEn
+          ? `A password reset link has been sent to ${cleanedEmail}.`
+          : `Tautan atur ulang kata sandi telah dikirim ke email ${cleanedEmail}.`),
+    };
+  } catch {
+    return {
+      ok: false,
+      error: isEn
+        ? 'Unable to reach authentication server.'
+        : 'Tidak dapat terhubung ke server autentikasi.',
+    };
+  }
+}
+
 /** Clerk Core 3 auth flow (active whenever VITE_CLERK_PUBLISHABLE_KEY is configured) */
 function ClerkAuthFlow({
   initialMode = 'signup',
+  language = 'id',
   signingOut = false,
   onSuccess,
   onOpenLegal,
   onBackToLanding,
+  onModeChange,
 }: AuthPageProps) {
+  const isEn = language === 'en';
   const clerk = useClerk();
   const { signUp } = useSignUp();
   const { signIn } = useSignIn();
   const { getToken, isLoaded, isSignedIn } = useAuth();
   const { user } = useUser();
 
-  const [mode, setMode] = useState<'signup' | 'login'>(initialMode);
+  const [mode, setMode] = useState<AuthMode>(initialMode);
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -547,7 +736,14 @@ function ClerkAuthFlow({
   const [loading, setLoading] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const ssoWatchdogRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setMode(initialMode);
+    setError('');
+    setNotice('');
+  }, [initialMode]);
 
   useEffect(() => {
     const resetOnPageShow = (e: PageTransitionEvent) => {
@@ -599,7 +795,9 @@ function ClerkAuthFlow({
       if (!token) {
         return {
           ok: false,
-          error: 'Token sesi Clerk belum tersedia. Silakan coba login kembali.',
+          error: isEn
+            ? 'Clerk session token is not ready yet. Please try signing in again.'
+            : 'Token sesi Clerk belum tersedia. Silakan coba masuk kembali.',
         };
       }
 
@@ -644,7 +842,11 @@ function ClerkAuthFlow({
       if (!res.ok) {
         return {
           ok: false,
-          error: json.error || `Gagal menyinkronkan sesi dengan server (HTTP ${res.status}).`,
+          error:
+            json.error ||
+            (isEn
+              ? `Failed to sync session with server (HTTP ${res.status}).`
+              : `Gagal menyinkronkan sesi dengan server (HTTP ${res.status}).`),
         };
       }
 
@@ -662,7 +864,9 @@ function ClerkAuthFlow({
     } catch {
       return {
         ok: false,
-        error: 'Tidak dapat terhubung ke server autentikasi. Silakan coba lagi.',
+        error: isEn
+          ? 'Unable to reach authentication server. Please try again.'
+          : 'Tidak dapat terhubung ke server autentikasi. Silakan coba lagi.',
       };
     }
   }
@@ -712,7 +916,12 @@ function ClerkAuthFlow({
           setIsSsoCallback(false);
           setSsoCompletedInClerk(false);
         }
-        setError(result.error || 'Gagal memverifikasi sesi akun dengan server.');
+        setError(
+          result.error ||
+            (isEn
+              ? 'Failed to verify account session with server.'
+              : 'Gagal memverifikasi sesi akun dengan server.')
+        );
         setLoading(false);
         return;
       }
@@ -735,7 +944,9 @@ function ClerkAuthFlow({
     const canUseSignUpSso = mode === 'signup' && Boolean(signUp);
     if (!canUseSignUpSso && !signIn) {
       setError(
-        'Layanan Login Google belum termuat (kemungkinan domain Clerk terblokir oleh Private DNS / AdGuard DNS). Gunakan login email/password di bawah, atau aktifkan proxy /__clerk.'
+        isEn
+          ? 'Google Sign-In is not loaded yet (Clerk domain may be blocked by Private DNS / AdGuard DNS). Use email/password login below, or enable the /__clerk proxy.'
+          : 'Layanan masuk Google belum termuat (kemungkinan domain Clerk terblokir oleh Private DNS / AdGuard DNS). Gunakan masuk email/kata sandi di bawah, atau aktifkan proxy /__clerk.'
       );
       return;
     }
@@ -746,7 +957,11 @@ function ClerkAuthFlow({
     }
     ssoWatchdogRef.current = window.setTimeout(() => {
       setGoogleLoading(false);
-      setError('Koneksi ke Google / Clerk terlalu lama. Silakan coba klik Login with Google lagi.');
+      setError(
+        isEn
+          ? 'Connecting to Google / Clerk took too long. Please click Continue with Google again.'
+          : 'Koneksi ke Google / Clerk terlalu lama. Silakan klik Masuk dengan Google lagi.'
+      );
     }, 12_000);
     const clearWatchdog = () => {
       if (ssoWatchdogRef.current !== null) {
@@ -785,7 +1000,12 @@ function ClerkAuthFlow({
           setGoogleLoading(false);
           return;
         }
-        setError(extractClerkErrorMessage(ssoErr, 'Unable to start Google login with Clerk.'));
+        setError(
+          extractClerkErrorMessage(
+            ssoErr,
+            isEn ? 'Unable to start Google login with Clerk.' : 'Tidak dapat memulai masuk Google dengan Clerk.'
+          )
+        );
         setGoogleLoading(false);
       }
     } catch (err: unknown) {
@@ -795,7 +1015,12 @@ function ClerkAuthFlow({
         setGoogleLoading(false);
         return;
       }
-      setError(extractClerkErrorMessage(err, 'Unable to start Google login with Clerk.'));
+      setError(
+        extractClerkErrorMessage(
+          err,
+          isEn ? 'Unable to start Google login with Clerk.' : 'Tidak dapat memulai masuk Google dengan Clerk.'
+        )
+      );
       setGoogleLoading(false);
     }
   }
@@ -803,6 +1028,22 @@ function ClerkAuthFlow({
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setError('');
+    setNotice('');
+
+    if (mode === 'forgot') {
+      setLoading(true);
+      try {
+        const result = await requestPasswordResetEmail(email, language);
+        if (!result.ok) {
+          setError(result.error || (isEn ? 'Failed to send password reset email.' : 'Gagal mengirim email atur ulang kata sandi.'));
+          return;
+        }
+        setNotice(result.message || '');
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
 
     const cleanedEmail = email.trim().toLowerCase();
 
@@ -814,26 +1055,50 @@ function ClerkAuthFlow({
           code: verificationCode.trim(),
         });
         if (verifyErr) {
-          setError(extractClerkErrorMessage(verifyErr, 'Invalid verification code.'));
+          setError(
+            extractClerkErrorMessage(
+              verifyErr,
+              isEn ? 'Invalid verification code.' : 'Kode verifikasi tidak valid.'
+            )
+          );
           return;
         }
         if (signUp.status === 'complete') {
           const { error: finErr } = await signUp.finalize();
           if (finErr) {
-            setError(extractClerkErrorMessage(finErr, 'Unable to activate session.'));
+            setError(
+              extractClerkErrorMessage(
+                finErr,
+                isEn ? 'Unable to activate session.' : 'Tidak dapat mengaktifkan sesi.'
+              )
+            );
             return;
           }
           const syncRes = await syncWithBackend(cleanedEmail, name.trim());
           if (!syncRes.ok) {
-            setError(syncRes.error || 'Gagal menyinkronkan sesi dengan server.');
+            setError(
+              syncRes.error ||
+                (isEn
+                  ? 'Failed to sync session with server.'
+                  : 'Gagal menyinkronkan sesi dengan server.')
+            );
             return;
           }
           onSuccess(syncRes.user || { email: cleanedEmail, name: name.trim() });
         } else {
-          setError('Verification could not be completed. Please check your code.');
+          setError(
+            isEn
+              ? 'Verification could not be completed. Please check your code.'
+              : 'Verifikasi belum dapat diselesaikan. Periksa kembali kode Anda.'
+          );
         }
       } catch (err: unknown) {
-        setError(extractClerkErrorMessage(err, 'Invalid verification code.'));
+        setError(
+          extractClerkErrorMessage(
+            err,
+            isEn ? 'Invalid verification code.' : 'Kode verifikasi tidak valid.'
+          )
+        );
       } finally {
         setLoading(false);
       }
@@ -842,7 +1107,11 @@ function ClerkAuthFlow({
 
     if (mode === 'signup') {
       if (!termsAccepted) {
-        setError('Please agree to the Terms, Privacy Policy and Fees to continue.');
+        setError(
+          isEn
+            ? 'Please agree to the Terms, Privacy Policy and Fees to continue.'
+            : 'Harap setujui Ketentuan, Kebijakan Privasi, dan Biaya untuk melanjutkan.'
+        );
         return;
       }
       if (!signUp || !isLoaded) {
@@ -869,7 +1138,9 @@ function ClerkAuthFlow({
             user?: { email?: string; name?: string };
           };
           if (!res.ok || !json.ok) {
-            setError(json.error || 'Unable to create account.');
+            setError(
+              json.error || (isEn ? 'Unable to create account.' : 'Tidak dapat membuat akun.')
+            );
             return;
           }
           onSuccess({
@@ -878,7 +1149,11 @@ function ClerkAuthFlow({
             passwordUpdatedAt: json.passwordUpdatedAt,
           });
         } catch {
-          setError('Tidak dapat terhubung ke server autentikasi.');
+          setError(
+            isEn
+              ? 'Unable to reach authentication server.'
+              : 'Tidak dapat terhubung ke server autentikasi.'
+          );
         } finally {
           setLoading(false);
         }
@@ -895,18 +1170,33 @@ function ClerkAuthFlow({
           lastName,
         });
         if (createErr) {
-          setError(extractClerkErrorMessage(createErr, 'Unable to create account.'));
+          setError(
+            extractClerkErrorMessage(
+              createErr,
+              isEn ? 'Unable to create account.' : 'Tidak dapat membuat akun.'
+            )
+          );
           return;
         }
         if (signUp.status === 'complete') {
           const { error: finErr } = await signUp.finalize();
           if (finErr) {
-            setError(extractClerkErrorMessage(finErr, 'Unable to activate session.'));
+            setError(
+              extractClerkErrorMessage(
+                finErr,
+                isEn ? 'Unable to activate session.' : 'Tidak dapat mengaktifkan sesi.'
+              )
+            );
             return;
           }
           const syncRes = await syncWithBackend(cleanedEmail, name.trim());
           if (!syncRes.ok) {
-            setError(syncRes.error || 'Gagal menyinkronkan sesi dengan server.');
+            setError(
+              syncRes.error ||
+                (isEn
+                  ? 'Failed to sync session with server.'
+                  : 'Gagal menyinkronkan sesi dengan server.')
+            );
             return;
           }
           onSuccess(syncRes.user || { email: cleanedEmail, name: name.trim() });
@@ -914,12 +1204,22 @@ function ClerkAuthFlow({
         }
         const { error: sendErr } = await signUp.verifications.sendEmailCode();
         if (sendErr) {
-          setError(extractClerkErrorMessage(sendErr, 'Unable to send verification code.'));
+          setError(
+            extractClerkErrorMessage(
+              sendErr,
+              isEn ? 'Unable to send verification code.' : 'Tidak dapat mengirim kode verifikasi.'
+            )
+          );
           return;
         }
         setVerificationPending(true);
       } catch (err: unknown) {
-        setError(extractClerkErrorMessage(err, 'Unable to create account.'));
+        setError(
+          extractClerkErrorMessage(
+            err,
+            isEn ? 'Unable to create account.' : 'Tidak dapat membuat akun.'
+          )
+        );
       } finally {
         setLoading(false);
       }
@@ -946,7 +1246,10 @@ function ClerkAuthFlow({
           user?: { email?: string; name?: string };
         };
         if (!res.ok || !json.ok) {
-          setError(json.error || 'Invalid email or password.');
+          setError(
+            json.error ||
+              (isEn ? 'Invalid email or password.' : 'Email atau kata sandi tidak valid.')
+          );
           return;
         }
         onSuccess({
@@ -955,7 +1258,11 @@ function ClerkAuthFlow({
           passwordUpdatedAt: json.passwordUpdatedAt,
         });
       } catch {
-        setError('Tidak dapat terhubung ke server autentikasi.');
+        setError(
+          isEn
+            ? 'Unable to reach authentication server.'
+            : 'Tidak dapat terhubung ke server autentikasi.'
+        );
       } finally {
         setLoading(false);
       }
@@ -968,26 +1275,50 @@ function ClerkAuthFlow({
         password,
       });
       if (pwErr) {
-        setError(extractClerkErrorMessage(pwErr, 'Invalid email or password.'));
+        setError(
+          extractClerkErrorMessage(
+            pwErr,
+            isEn ? 'Invalid email or password.' : 'Email atau kata sandi tidak valid.'
+          )
+        );
         return;
       }
       if (signIn.status === 'complete') {
         const { error: finErr } = await signIn.finalize();
         if (finErr) {
-          setError(extractClerkErrorMessage(finErr, 'Unable to activate session.'));
+          setError(
+            extractClerkErrorMessage(
+              finErr,
+              isEn ? 'Unable to activate session.' : 'Tidak dapat mengaktifkan sesi.'
+            )
+          );
           return;
         }
         const syncRes = await syncWithBackend(cleanedEmail);
         if (!syncRes.ok) {
-          setError(syncRes.error || 'Gagal menyinkronkan sesi dengan server.');
+          setError(
+            syncRes.error ||
+              (isEn
+                ? 'Failed to sync session with server.'
+                : 'Gagal menyinkronkan sesi dengan server.')
+          );
           return;
         }
         onSuccess(syncRes.user || { email: cleanedEmail });
       } else {
-        setError('Additional sign-in verification is required.');
+        setError(
+          isEn
+            ? 'Additional sign-in verification is required.'
+            : 'Diperlukan verifikasi masuk tambahan.'
+        );
       }
     } catch (err: unknown) {
-      setError(extractClerkErrorMessage(err, 'Invalid email or password.'));
+      setError(
+        extractClerkErrorMessage(
+          err,
+          isEn ? 'Invalid email or password.' : 'Email atau kata sandi tidak valid.'
+        )
+      );
     } finally {
       setLoading(false);
     }
@@ -1036,7 +1367,12 @@ function ClerkAuthFlow({
       setIsSsoCallback(false);
       setSsoCompletedInClerk(false);
       setMode('login');
-      setError(result.error || 'Sesi Google belum berhasil diaktifkan. Silakan coba lagi.');
+      setError(
+        result.error ||
+          (isEn
+            ? 'Google session could not be activated yet. Please try again.'
+            : 'Sesi Google belum berhasil diaktifkan. Silakan coba lagi.')
+      );
       setLoading(false);
     } finally {
       resolvingSsoRef.current = false;
@@ -1056,13 +1392,23 @@ function ClerkAuthFlow({
         if (needsEmailVerify) {
           const { error: vErr } = await signUp.verifications.verifyEmailCode({ code: ssoCode.trim() });
           if (vErr) {
-            setError(extractClerkErrorMessage(vErr, 'Kode verifikasi email tidak valid.'));
+            setError(
+              extractClerkErrorMessage(
+                vErr,
+                isEn ? 'Invalid email verification code.' : 'Kode verifikasi email tidak valid.'
+              )
+            );
             return;
           }
         } else if (needsPhoneVerify) {
           const { error: vErr } = await signUp.verifications.verifyPhoneCode({ code: ssoCode.trim() });
           if (vErr) {
-            setError(extractClerkErrorMessage(vErr, 'Kode verifikasi telepon tidak valid.'));
+            setError(
+              extractClerkErrorMessage(
+                vErr,
+                isEn ? 'Invalid phone verification code.' : 'Kode verifikasi telepon tidak valid.'
+              )
+            );
             return;
           }
         }
@@ -1084,7 +1430,12 @@ function ClerkAuthFlow({
         }
         const { error: uErr } = await signUp.update(patch);
         if (uErr) {
-          setError(extractClerkErrorMessage(uErr, 'Gagal melengkapi data akun Google.'));
+          setError(
+            extractClerkErrorMessage(
+              uErr,
+              isEn ? 'Failed to complete Google account details.' : 'Gagal melengkapi data akun Google.'
+            )
+          );
           return;
         }
         if (
@@ -1095,7 +1446,12 @@ function ClerkAuthFlow({
           if (unv.includes('email_address')) {
             const { error: sendErr } = await signUp.verifications.sendEmailCode();
             if (sendErr) {
-              setError(extractClerkErrorMessage(sendErr, 'Gagal mengirim kode verifikasi email.'));
+              setError(
+                extractClerkErrorMessage(
+                  sendErr,
+                  isEn ? 'Failed to send email verification code.' : 'Gagal mengirim kode verifikasi email.'
+                )
+              );
               return;
             }
             setSsoCodeSent(true);
@@ -1107,7 +1463,12 @@ function ClerkAuthFlow({
           if (unv.includes('phone_number')) {
             const { error: sendErr } = await signUp.verifications.sendPhoneCode();
             if (sendErr) {
-              setError(extractClerkErrorMessage(sendErr, 'Gagal mengirim kode verifikasi telepon.'));
+              setError(
+                extractClerkErrorMessage(
+                  sendErr,
+                  isEn ? 'Failed to send phone verification code.' : 'Gagal mengirim kode verifikasi telepon.'
+                )
+              );
               return;
             }
             setSsoCodeSent(true);
@@ -1132,12 +1493,29 @@ function ClerkAuthFlow({
           unverifiedFields: resolved.unverifiedFields || [],
           email: resolved.email || pendingSsoInput.email,
         });
-        setError(resolved.error || 'Lengkapi data yang tersisa untuk menyelesaikan pendaftaran.');
+        setError(
+          resolved.error ||
+            (isEn
+              ? 'Complete the remaining details to finish registration.'
+              : 'Lengkapi data yang tersisa untuk menyelesaikan pendaftaran.')
+        );
         return;
       }
-      setError(resolved.error || 'Gagal menyelesaikan pendaftaran akun Google.');
+      setError(
+        resolved.error ||
+          (isEn
+            ? 'Failed to complete Google account registration.'
+            : 'Gagal menyelesaikan pendaftaran akun Google.')
+      );
     } catch (err: unknown) {
-      setError(extractClerkErrorMessage(err, 'Gagal menyelesaikan pendaftaran akun Google.'));
+      setError(
+        extractClerkErrorMessage(
+          err,
+          isEn
+            ? 'Failed to complete Google account registration.'
+            : 'Gagal menyelesaikan pendaftaran akun Google.'
+        )
+      );
     } finally {
       setLoading(false);
     }
@@ -1146,7 +1524,14 @@ function ClerkAuthFlow({
   if (isSsoCallback) {
     return (
       <>
-        <ScreenSkeleton page="auth" label="Menyelesaikan login Google & masuk ke Dashboard..." />
+        <ScreenSkeleton
+          page="auth"
+          label={
+            isEn
+              ? 'Completing Google sign-in & opening Dashboard...'
+              : 'Menyelesaikan masuk Google & membuka Dasbor...'
+          }
+        />
         <div className="pointer-events-auto fixed inset-x-0 bottom-6 z-50 flex justify-center px-4">
           <div id="clerk-captcha" className="rounded-2xl bg-white/95 shadow-lg" />
         </div>
@@ -1174,13 +1559,15 @@ function ClerkAuthFlow({
   const pendingSsoContent = pendingSsoInput ? (
     <form onSubmit={(e) => void handleCompletePendingSso(e)} className="flex flex-col gap-4">
       <div className="rounded-2xl border border-neutral-200 bg-neutral-50 px-4 py-3 text-xs text-neutral-700">
-        Akun Google{pendingSsoInput.email ? ` (${pendingSsoInput.email})` : ''} sudah terhubung. Lengkapi langkah terakhir ini untuk langsung masuk ke Dashboard.
+        {isEn
+          ? `Your Google account${pendingSsoInput.email ? ` (${pendingSsoInput.email})` : ''} is connected. Complete this final step to open your Dashboard.`
+          : `Akun Google${pendingSsoInput.email ? ` (${pendingSsoInput.email})` : ''} sudah terhubung. Lengkapi langkah terakhir ini untuk langsung membuka Dasbor.`}
       </div>
 
       {!ssoCodeSent && pendingSsoInput.missingFields.includes('username') && (
         <div className="flex flex-col gap-2">
           <label htmlFor="sso-username" className="text-sm font-medium text-neutral-800">
-            Username
+            {isEn ? 'Username' : 'Nama Pengguna'}
           </label>
           <input
             id="sso-username"
@@ -1188,7 +1575,7 @@ function ClerkAuthFlow({
             required
             value={ssoUsername}
             onChange={(e) => setSsoUsername(e.target.value)}
-            placeholder="Pilih username"
+            placeholder={isEn ? 'Choose a username' : 'Pilih nama pengguna'}
             className="w-full rounded-full border border-neutral-200 bg-white px-5 py-3 text-sm text-neutral-900 placeholder:text-neutral-300 focus:border-neutral-900 focus:ring-1 focus:ring-neutral-900 focus:outline-none"
           />
         </div>
@@ -1197,7 +1584,7 @@ function ClerkAuthFlow({
       {!ssoCodeSent && pendingSsoInput.missingFields.includes('password') && (
         <div className="flex flex-col gap-2">
           <label htmlFor="sso-password" className="text-sm font-medium text-neutral-800">
-            Password
+            {isEn ? 'Password' : 'Kata Sandi'}
           </label>
           <input
             id="sso-password"
@@ -1206,7 +1593,7 @@ function ClerkAuthFlow({
             minLength={8}
             value={ssoPassword}
             onChange={(e) => setSsoPassword(e.target.value)}
-            placeholder="Buat password (min. 8 karakter)"
+            placeholder={isEn ? 'Create password (min. 8 characters)' : 'Buat kata sandi (min. 8 karakter)'}
             className="w-full rounded-full border border-neutral-200 bg-white px-5 py-3 text-sm text-neutral-900 placeholder:text-neutral-300 focus:border-neutral-900 focus:ring-1 focus:ring-neutral-900 focus:outline-none"
           />
         </div>
@@ -1215,7 +1602,7 @@ function ClerkAuthFlow({
       {!ssoCodeSent && pendingSsoInput.missingFields.includes('phone_number') && (
         <div className="flex flex-col gap-2">
           <label htmlFor="sso-phone" className="text-sm font-medium text-neutral-800">
-            Nomor Telepon
+            {isEn ? 'Phone Number' : 'Nomor Telepon'}
           </label>
           <input
             id="sso-phone"
@@ -1232,7 +1619,7 @@ function ClerkAuthFlow({
       {ssoCodeSent && (
         <div className="flex flex-col gap-2">
           <label htmlFor="sso-code" className="text-sm font-medium text-neutral-800">
-            Kode Verifikasi
+            {isEn ? 'Verification Code' : 'Kode Verifikasi'}
           </label>
           <input
             id="sso-code"
@@ -1240,7 +1627,7 @@ function ClerkAuthFlow({
             required
             value={ssoCode}
             onChange={(e) => setSsoCode(e.target.value)}
-            placeholder="Masukkan kode verifikasi"
+            placeholder={isEn ? 'Enter verification code' : 'Masukkan kode verifikasi'}
             className="w-full rounded-full border border-neutral-200 bg-white px-5 py-3 text-sm tracking-widest text-neutral-900 placeholder:tracking-normal placeholder:text-neutral-300 focus:border-neutral-900 focus:ring-1 focus:ring-neutral-900 focus:outline-none"
           />
         </div>
@@ -1257,7 +1644,17 @@ function ClerkAuthFlow({
         disabled={loading}
         className="w-full rounded-full bg-linear-to-b from-[#3a3a3a] to-[#121212] px-6 py-3.5 text-sm font-medium text-white shadow-sm transition-all hover:opacity-90 active:scale-[0.98] disabled:opacity-60"
       >
-        {loading ? 'Menyelesaikan...' : ssoCodeSent ? 'Verifikasi & Masuk Dashboard' : 'Selesaikan & Masuk Dashboard'}
+        {loading
+          ? isEn
+            ? 'Completing...'
+            : 'Menyelesaikan...'
+          : ssoCodeSent
+          ? isEn
+            ? 'Verify & Open Dashboard'
+            : 'Verifikasi & Buka Dasbor'
+          : isEn
+          ? 'Finish & Open Dashboard'
+          : 'Selesaikan & Buka Dasbor'}
       </button>
 
       <button
@@ -1270,26 +1667,41 @@ function ClerkAuthFlow({
         }}
         className="text-xs font-medium text-neutral-500 hover:text-neutral-900 hover:underline"
       >
-        Batal dan kembali ke form login
+        {isEn ? 'Cancel and return to sign in form' : 'Batal dan kembali ke formulir masuk'}
       </button>
     </form>
   ) : undefined;
 
+  function switchClerkMode(nextMode: AuthMode) {
+    setError('');
+    setNotice('');
+    setVerificationPending(false);
+    setPendingSsoInput(null);
+    setMode(nextMode);
+    onModeChange?.(nextMode);
+    try {
+      const targetUrl =
+        nextMode === 'signup'
+          ? '/signup'
+          : nextMode === 'forgot'
+          ? '/forgot-password'
+          : '/login';
+      if (nextMode === 'forgot' || window.location.pathname === '/forgot-password') {
+        window.history.pushState({}, '', targetUrl);
+      } else {
+        window.history.replaceState({}, '', targetUrl);
+      }
+    } catch {
+      // Ignore history restriction
+    }
+  }
+
   return (
     <AuthShell
       mode={mode}
-      onToggleMode={() => {
-        setError('');
-        setVerificationPending(false);
-        setPendingSsoInput(null);
-        const nextMode = mode === 'signup' ? 'login' : 'signup';
-        setMode(nextMode);
-        try {
-          window.history.replaceState({}, '', nextMode === 'signup' ? '/signup' : '/login');
-        } catch {
-          // Ignore history restriction
-        }
-      }}
+      language={language}
+      onToggleMode={() => switchClerkMode(mode === 'signup' ? 'login' : 'signup')}
+      onBackToLogin={() => switchClerkMode('login')}
       onOpenLegal={onOpenLegal}
       name={name}
       email={email}
@@ -1298,6 +1710,7 @@ function ClerkAuthFlow({
       loading={loading}
       googleLoading={googleLoading}
       error={error}
+      notice={notice}
       verificationPending={verificationPending}
       verificationCode={verificationCode}
       onNameChange={setName}
@@ -1307,6 +1720,7 @@ function ClerkAuthFlow({
       onVerificationCodeChange={setVerificationCode}
       onGoogleLogin={() => void handleGoogleLogin()}
       onSubmit={(e) => void handleSubmit(e)}
+      onForgotPassword={() => switchClerkMode('forgot')}
       onBackToLanding={onBackToLanding}
       extraContent={pendingSsoContent}
     />
@@ -1316,11 +1730,14 @@ function ClerkAuthFlow({
 /** Server-backed Auth flow (Supabase PostgreSQL when configured, scrypt server store until keys are set) */
 function ServerAuthFlow({
   initialMode = 'signup',
+  language = 'id',
   onSuccess,
   onOpenLegal,
   onBackToLanding,
+  onModeChange,
 }: AuthPageProps) {
-  const [mode, setMode] = useState<'signup' | 'login'>(initialMode);
+  const isEn = language === 'en';
+  const [mode, setMode] = useState<AuthMode>(initialMode);
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -1329,10 +1746,40 @@ function ServerAuthFlow({
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
+  useEffect(() => {
+    setMode(initialMode);
+    setError('');
+    setNotice('');
+  }, [initialMode]);
+
+  function switchServerMode(nextMode: AuthMode) {
+    setError('');
+    setNotice('');
+    setMode(nextMode);
+    onModeChange?.(nextMode);
+    try {
+      const targetUrl =
+        nextMode === 'signup'
+          ? '/signup'
+          : nextMode === 'forgot'
+          ? '/forgot-password'
+          : '/login';
+      if (nextMode === 'forgot' || window.location.pathname === '/forgot-password') {
+        window.history.pushState({}, '', targetUrl);
+      } else {
+        window.history.replaceState({}, '', targetUrl);
+      }
+    } catch {
+      // Ignore history restriction
+    }
+  }
+
   function handleGoogleLogin() {
     setError('');
     setNotice(
-      'Login Google menggunakan Clerk membutuhkan VITE_CLERK_PUBLISHABLE_KEY dan CLERK_SECRET_KEY di Settings -> Secrets. Sementara itu, Anda tetap bisa Sign Up atau Log In menggunakan email.'
+      isEn
+        ? 'Google login with Clerk requires VITE_CLERK_PUBLISHABLE_KEY and CLERK_SECRET_KEY in Settings -> Secrets. Meanwhile, you can still sign up or log in using email.'
+        : 'Masuk Google menggunakan Clerk membutuhkan VITE_CLERK_PUBLISHABLE_KEY dan CLERK_SECRET_KEY di Settings -> Secrets. Sementara itu, Anda tetap bisa mendaftar atau masuk menggunakan email.'
     );
   }
 
@@ -1341,19 +1788,42 @@ function ServerAuthFlow({
     setError('');
     setNotice('');
 
+    if (mode === 'forgot') {
+      setLoading(true);
+      try {
+        const result = await requestPasswordResetEmail(email, language);
+        if (!result.ok) {
+          setError(result.error || (isEn ? 'Failed to send password reset email.' : 'Gagal mengirim email atur ulang kata sandi.'));
+          return;
+        }
+        setNotice(result.message || '');
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
+
     const cleanedEmail = email.trim().toLowerCase();
     if (mode === 'signup') {
       if (!name.trim()) {
-        setError('Please enter your name.');
+        setError(isEn ? 'Please enter your name.' : 'Harap masukkan nama Anda.');
         return;
       }
       if (!termsAccepted) {
-        setError('Please agree to the Terms, Privacy Policy and Fees to continue.');
+        setError(
+          isEn
+            ? 'Please agree to the Terms, Privacy Policy and Fees to continue.'
+            : 'Harap setujui Ketentuan, Kebijakan Privasi, dan Biaya untuk melanjutkan.'
+        );
         return;
       }
     }
     if (password.length < 8) {
-      setError('Password must be at least 8 characters.');
+      setError(
+        isEn
+          ? 'Password must be at least 8 characters.'
+          : 'Kata sandi minimal harus 8 karakter.'
+      );
       return;
     }
 
@@ -1390,8 +1860,12 @@ function ServerAuthFlow({
         setError(
           json.error ||
             (mode === 'signup'
-              ? 'Unable to create account.'
-              : 'Invalid email or password.')
+              ? isEn
+                ? 'Unable to create account.'
+                : 'Tidak dapat membuat akun.'
+              : isEn
+              ? 'Invalid email or password.'
+              : 'Email atau kata sandi tidak valid.')
         );
         return;
       }
@@ -1402,42 +1876,11 @@ function ServerAuthFlow({
         passwordUpdatedAt: json.passwordUpdatedAt,
       });
     } catch {
-      setError('Unable to reach authentication server.');
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  async function handleForgotPassword() {
-    setError('');
-    setNotice('');
-    const cleanedEmail = email.trim().toLowerCase();
-    if (!cleanedEmail || !cleanedEmail.includes('@')) {
-      setError('Masukkan alamat email Anda terlebih dahulu untuk menerima link reset kata sandi.');
-      return;
-    }
-    setLoading(true);
-    try {
-      const res = await fetch('/api/auth/request-reset', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: cleanedEmail }),
-      });
-      const json = (await res.json().catch(() => ({}))) as {
-        ok?: boolean;
-        message?: string;
-        error?: string;
-      };
-      if (!res.ok || !json.ok) {
-        setError(json.error || 'Gagal mengirim email reset kata sandi.');
-        return;
-      }
-      setNotice(
-        json.message ||
-          `Tautan reset kata sandi telah dikirim ke email ${cleanedEmail}.`
+      setError(
+        isEn
+          ? 'Unable to reach authentication server.'
+          : 'Tidak dapat terhubung ke server autentikasi.'
       );
-    } catch {
-      setError('Unable to reach authentication server.');
     } finally {
       setLoading(false);
     }
@@ -1446,17 +1889,9 @@ function ServerAuthFlow({
   return (
     <AuthShell
       mode={mode}
-      onToggleMode={() => {
-        setError('');
-        setNotice('');
-        const nextMode = mode === 'signup' ? 'login' : 'signup';
-        setMode(nextMode);
-        try {
-          window.history.replaceState({}, '', nextMode === 'signup' ? '/signup' : '/login');
-        } catch {
-          // Ignore history restriction
-        }
-      }}
+      language={language}
+      onToggleMode={() => switchServerMode(mode === 'signup' ? 'login' : 'signup')}
+      onBackToLogin={() => switchServerMode('login')}
       onOpenLegal={onOpenLegal}
       name={name}
       email={email}
@@ -1471,7 +1906,7 @@ function ServerAuthFlow({
       onTermsChange={setTermsAccepted}
       onGoogleLogin={handleGoogleLogin}
       onSubmit={(e) => void handleSubmit(e)}
-      onForgotPassword={() => void handleForgotPassword()}
+      onForgotPassword={() => switchServerMode('forgot')}
       onBackToLanding={onBackToLanding}
     />
   );

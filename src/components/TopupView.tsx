@@ -223,7 +223,10 @@ export function TopupView({
         body: JSON.stringify({
           amount: effectiveAmount,
           promoCode: appliedPromo?.code || undefined,
-          description: `Topup Cerra API - ${state.profile.username}`,
+          description:
+            lang === 'id'
+              ? `Isi Saldo Cerra API - ${state.profile.username}`
+              : `Cerra API Top Up - ${state.profile.username}`,
         }),
       });
       if (res.status === 401) {
@@ -247,14 +250,23 @@ export function TopupView({
       };
 
       if (!res.ok || !json.data) {
-        throw new Error(json.error || `Gagal membuat QRIS (HTTP ${res.status}).`);
+        throw new Error(
+          json.error ||
+            (lang === 'en'
+              ? `Failed to create QRIS (HTTP ${res.status}).`
+              : `Gagal membuat QRIS (HTTP ${res.status}).`)
+        );
       }
 
       const d = json.data;
       const qrUrl = String(d.qr_url || d.qris_url || d.qr_image || '');
       const txId = String(d.transaction_id || d.id || '');
       if (!qrUrl || !txId) {
-        throw new Error('Respons pembayaran tidak menyertakan kode QR atau ID transaksi.');
+        throw new Error(
+          lang === 'en'
+            ? 'Payment response is missing QR code or transaction ID.'
+            : 'Respons pembayaran tidak menyertakan kode QR atau ID transaksi.'
+        );
       }
 
       setActiveInvoice({
@@ -266,7 +278,13 @@ export function TopupView({
         status: String(d.status || 'pending').toLowerCase(),
       });
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Gagal membuat kode QRIS.');
+      setError(
+        err instanceof Error
+          ? err.message
+          : lang === 'en'
+          ? 'Failed to generate QRIS code.'
+          : 'Gagal membuat kode QRIS.'
+      );
     } finally {
       setCreating(false);
     }
@@ -295,7 +313,12 @@ export function TopupView({
         wallet?: WalletSnapshot;
       };
       if (!res.ok || !json.data) {
-        throw new Error(json.error || 'Gagal mengecek status pembayaran.');
+        throw new Error(
+          json.error ||
+            (lang === 'en'
+              ? 'Failed to check payment status.'
+              : 'Gagal mengecek status pembayaran.')
+        );
       }
 
       const status = String(json.data.status || 'pending').toLowerCase();
@@ -313,12 +336,22 @@ export function TopupView({
       } else if (status === 'expired' || status === 'failed') {
         setError(
           status === 'expired'
-            ? 'Kode QRIS sudah kedaluwarsa. Silakan buat kode baru.'
+            ? lang === 'en'
+              ? 'QRIS code has expired. Please create a new one.'
+              : 'Kode QRIS sudah kedaluwarsa. Silakan buat kode baru.'
+            : lang === 'en'
+            ? 'Payment failed or was cancelled.'
             : 'Pembayaran gagal atau dibatalkan.'
         );
       }
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Gagal memeriksa status.');
+      setError(
+        err instanceof Error
+          ? err.message
+          : lang === 'en'
+          ? 'Failed to check status.'
+          : 'Gagal memeriksa status.'
+      );
     } finally {
       setChecking(false);
     }
@@ -487,8 +520,8 @@ export function TopupView({
                 </p>
                 <p className="mt-1 text-xs text-[#52605A]">
                   {lang === 'id'
-                    ? 'Isi saldo pertama Anda menggunakan Qris.'
-                    : 'Add your first balance using Qris.'}
+                    ? 'Isi saldo pertama Anda menggunakan QRIS.'
+                    : 'Add your first balance using QRIS.'}
                 </p>
                 <button
                   type="button"
@@ -545,7 +578,7 @@ export function TopupView({
           <div className="mb-4 flex items-center justify-center">
             <span className="inline-flex items-center gap-2.5 text-sm font-semibold text-[#0D1F18]">
               <QrisLogo className="h-7 w-auto" />
-              <span>Qris</span>
+              <span>QRIS</span>
             </span>
           </div>
 
@@ -591,7 +624,7 @@ export function TopupView({
               className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-full border border-[#064734]/25 bg-[#E6F0EC] text-sm font-medium text-[#064734] transition-colors hover:bg-[#d7e8e1]"
             >
               <Download className="h-4 w-4" />
-              <span>Download Qris</span>
+              <span>{lang === 'en' ? 'Download QRIS' : 'Unduh QRIS'}</span>
             </button>
 
             <button
@@ -620,8 +653,8 @@ export function TopupView({
               <h2 className="text-lg font-semibold text-[#0D1F18]">{t.addTitle}</h2>
               <p className="mt-1 text-sm text-[#52605A]">
                 {lang === 'id'
-                  ? 'Pilih nominal saldo lalu bayar instan menggunakan Qris.'
-                  : 'Choose a top-up amount and pay instantly with Qris.'}
+                  ? 'Pilih nominal saldo lalu bayar instan menggunakan QRIS.'
+                  : 'Choose a top-up amount and pay instantly with QRIS.'}
               </p>
             </div>
 
@@ -703,7 +736,7 @@ export function TopupView({
                   htmlFor="promo-code-input"
                   className="text-xs font-semibold text-[#0D1F18] sm:text-sm"
                 >
-                  {lang === 'en' ? 'Promo Code (Optional)' : 'Code Promo (Opsional)'}
+                  {lang === 'en' ? 'Promo Code (Optional)' : 'Kode Promo (Opsional)'}
                 </label>
               </div>
 
@@ -798,7 +831,7 @@ export function TopupView({
                             transition={{ duration: 0.14 }}
                             className="whitespace-nowrap"
                           >
-                            Apply
+                            {lang === 'en' ? 'Apply' : 'Terapkan'}
                           </motion.span>
                         )}
                       </AnimatePresence>
@@ -831,7 +864,7 @@ export function TopupView({
               <div className="flex items-center gap-3.5 rounded-xl border border-[#064734] bg-[#E6F0EC]/55 px-4 py-3">
                 <QrisLogo className="h-8 w-auto shrink-0" />
                 <div className="min-w-0 flex-1">
-                  <p className="text-sm font-semibold text-[#0D1F18]">Qris</p>
+                  <p className="text-sm font-semibold text-[#0D1F18]">QRIS</p>
                 </div>
                 <span className="h-4 w-4 shrink-0 rounded-full border-2 border-[#064734] bg-[#064734]" />
               </div>
@@ -858,11 +891,11 @@ export function TopupView({
               <div className="mt-6 space-y-3 border-t border-[#F7F7FF]/15 pt-5 text-xs">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[#F7F7FF]/70">{t.colMethod}</span>
-                  <span className="font-medium text-[#F7F7FF]">Qris</span>
+                  <span className="font-medium text-[#F7F7FF]">QRIS</span>
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[#F7F7FF]/70">
-                    {lang === 'en' ? 'Top-up credit' : 'Kredit topup'}
+                    {lang === 'en' ? 'Top-up credit' : 'Kredit saldo'}
                   </span>
                   <span className="font-mono font-medium tabular-nums">
                     {formatIDR(effectiveAmount || 0)}
@@ -902,7 +935,7 @@ export function TopupView({
             >
               {creating
                 ? lang === 'id' ? 'Memproses Pembayaran...' : 'Processing Payment...'
-                : lang === 'id' ? 'Pembayaran' : 'Payment'}
+                : lang === 'id' ? 'Bayar Sekarang' : 'Pay Now'}
             </button>
           </div>
         </form>

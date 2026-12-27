@@ -124,13 +124,13 @@ export const TOOL_MODE_META: Record<
     placeholderEn: 'Type text to convert into speech...',
   },
   transcribe: {
-    labelId: 'Transkrip Audio',
+    labelId: 'Transkripsi Audio',
     labelEn: 'Transcribe Audio',
     placeholderId: 'Lampirkan file audio lalu tulis instruksi opsional...',
     placeholderEn: 'Attach an audio file and add optional instructions...',
   },
   music: {
-    labelId: 'Buat Music',
+    labelId: 'Buat Musik',
     labelEn: 'Create Music',
     placeholderId: 'Jelaskan genre, suasana, dan instrumen musik...',
     placeholderEn: 'Describe the genre, mood, and instruments...',

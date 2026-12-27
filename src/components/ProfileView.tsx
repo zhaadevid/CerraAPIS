@@ -49,11 +49,24 @@ export function ProfileView({
   const [avatarErr, setAvatarErr] = useState(false);
   const [langMenuOpen, setLangMenuOpen] = useState(false);
   const langMenuRef = useRef<HTMLDivElement | null>(null);
+  const savedTimerRef = useRef<number | null>(null);
 
   const [resetLoading, setResetLoading] = useState(false);
   const [resetError, setResetError] = useState('');
   const [resetResult, setResetResult] = useState<{ email: string } | null>(null);
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
+
+  useEffect(() => {
+    setAvatarErr(false);
+  }, [profile.avatarUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (savedTimerRef.current !== null) {
+        window.clearTimeout(savedTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!logoutConfirmOpen) return;
@@ -122,7 +135,13 @@ export function ProfileView({
         return;
       }
       setSavedNotice(true);
-      window.setTimeout(() => setSavedNotice(false), 2500);
+      if (savedTimerRef.current !== null) {
+        window.clearTimeout(savedTimerRef.current);
+      }
+      savedTimerRef.current = window.setTimeout(() => {
+        savedTimerRef.current = null;
+        setSavedNotice(false);
+      }, 2500);
     } finally {
       setSavingProfile(false);
     }
@@ -422,11 +441,13 @@ export function ProfileView({
             <KeyRound className="h-5 w-5" />
           </div>
           <div>
-            <h3 className="text-base font-semibold text-[#0D1F18]">API Keys</h3>
+            <h3 className="text-base font-semibold text-[#0D1F18]">
+              {lang === 'en' ? 'API Keys' : 'Kunci API'}
+            </h3>
             <p className="mt-1 text-sm text-[#52605A]">
               {lang === 'en'
                 ? 'Manage gateway API keys with custom rate limits and automatic expiration.'
-                : 'Kelola API key dengan batas rate limit dan masa berlaku otomatis di server.'}
+                : 'Kelola kunci API dengan batas laju permintaan dan masa berlaku otomatis di server.'}
             </p>
           </div>
         </div>
@@ -435,7 +456,7 @@ export function ProfileView({
           onClick={onOpenApiKeys}
           className="inline-flex h-11 shrink-0 items-center justify-center gap-2 rounded-full bg-[#064734] px-5 text-sm font-semibold text-[#F7F7FF] whitespace-nowrap transition-colors hover:bg-[#043627] active:scale-95"
         >
-          <span>Create API Keys</span>
+          <span>{lang === 'en' ? 'Create API Keys' : 'Buat Kunci API'}</span>
           <ChevronRight className="h-4 w-4" />
         </button>
       </section>
@@ -566,7 +587,7 @@ export function ProfileView({
               <div className="flex justify-end">
                 <button
                   type="button"
-                  aria-label="Tutup"
+                  aria-label={lang === 'en' ? 'Close' : 'Tutup'}
                   onClick={() => setLogoutConfirmOpen(false)}
                   className="-mt-2 -mr-2 flex h-8 w-8 items-center justify-center rounded-full text-[#52605A] transition-colors hover:bg-[#F7F7FF] hover:text-[#0D1F18]"
                 >

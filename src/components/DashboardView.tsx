@@ -332,7 +332,7 @@ export function DashboardView({
       {/* 1. Cerra Wallet — Clean open layout (NOT a card) */}
       <section className="pt-1 pb-1">
         <p className="text-xs font-semibold tracking-wider text-[#52605A] uppercase">
-          Cerra Wallet
+          {lang === 'id' ? 'Dompet Cerra' : 'Cerra Wallet'}
         </p>
         <div className="mt-2 flex flex-wrap items-baseline gap-x-4 gap-y-1">
           <h1 className="font-mono text-4xl font-bold tracking-tight text-[#0D1F18] tabular-nums sm:text-5xl">
@@ -393,7 +393,7 @@ export function DashboardView({
             className="inline-flex h-11 items-center justify-center gap-2 rounded-full bg-[#064734] px-4 text-xs font-semibold text-[#F7F7FF] shadow-[0_8px_20px_-8px_rgba(6,71,52,0.55)] transition-all duration-150 hover:bg-[#043627] active:scale-[0.98] sm:px-6 sm:text-sm"
           >
             <Wallet className="h-4 w-4 shrink-0" />
-            <span>Topup</span>
+            <span>{lang === 'id' ? 'Isi Saldo' : 'Top Up'}</span>
           </button>
 
           <button
@@ -411,7 +411,7 @@ export function DashboardView({
             className="inline-flex h-11 items-center justify-center gap-2 rounded-full border border-[#E2E4EC] bg-white px-4 text-xs font-semibold text-[#0D1F18] transition-all duration-150 hover:border-[#064734]/40 hover:bg-[#E6F0EC]/50 hover:text-[#064734] active:scale-[0.98] sm:px-6 sm:text-sm"
           >
             <KeyRound className="h-4 w-4 shrink-0 text-[#064734]" />
-            <span>API Keys</span>
+            <span>{lang === 'id' ? 'Kunci API' : 'API Keys'}</span>
           </button>
         </div>
       </section>
@@ -429,7 +429,7 @@ export function DashboardView({
               />
               <div className="min-w-0">
                 <h2 className="text-base font-semibold text-[#0D1F18]">
-                  Verifikasi Telegram
+                  {lang === 'en' ? 'Telegram Verification' : 'Verifikasi Telegram'}
                 </h2>
                 <p className="mt-0.5 text-xs text-[#52605A] sm:text-sm">
                   {lang === 'en'
@@ -560,7 +560,7 @@ export function DashboardView({
           </p>
           <p className="mt-1 text-[11px] text-[#52605A] tabular-nums">
             {state.totalRequests.toLocaleString(lang === 'id' ? 'id-ID' : 'en-US')}{' '}
-            {lang === 'id' ? 'total request' : 'total requests'}
+            {lang === 'id' ? 'total permintaan' : 'total requests'}
           </p>
         </div>
 
@@ -607,10 +607,10 @@ export function DashboardView({
             </div>
             <div className="mt-4 min-w-0">
               <p className="truncate text-sm font-bold text-[#052E16]">
-                Saluran Whatsapp
+                {lang === 'id' ? 'Saluran WhatsApp' : 'WhatsApp Channel'}
               </p>
               <p className="mt-0.5 truncate text-[11px] font-medium text-[#064E3B]">
-                Update &amp; info resmi
+                {lang === 'id' ? 'Pembaruan & info resmi' : 'Official updates & news'}
               </p>
             </div>
           </a>
@@ -632,7 +632,7 @@ export function DashboardView({
             </div>
             <div className="mt-4 min-w-0">
               <p className="truncate text-sm font-bold text-[#082F49]">
-                Channel Cerra API
+                {lang === 'id' ? 'Saluran Telegram Cerra API' : 'Cerra API Channel'}
               </p>
               <p className="mt-0.5 truncate text-[11px] font-medium text-[#0C4A6E]">
                 t.me/cerrapi
@@ -656,7 +656,7 @@ export function DashboardView({
             </div>
             <div className="mt-4 min-w-0">
               <p className="truncate text-sm font-semibold text-[#0D1F18]">
-                API Keys
+                {lang === 'id' ? 'Kunci API' : 'API Keys'}
               </p>
               <p className="mt-0.5 truncate text-[11px] text-[#52605A]">
                 {lang === 'id' ? 'Kelola kunci gateway' : 'Manage gateway keys'}
@@ -705,7 +705,7 @@ export function DashboardView({
             onClick={onGoModels}
             className="text-xs font-medium text-[#064734] underline decoration-[#064734]/30 underline-offset-4 transition-colors hover:decoration-[#064734]"
           >
-            {lang === 'id' ? 'Lihat Models' : 'Browse Models'}
+            {lang === 'id' ? 'Lihat Model' : 'Browse Models'}
           </button>
         </div>
 
@@ -744,7 +744,9 @@ export function DashboardView({
                     <p className="mt-0.5 truncate text-xs text-[#52605A]">
                       {item.provider}
                       {item.timestamp ? ` · ${formatRelativeDate(item.timestamp, lang)}` : ''}
-                      {!item.timestamp && item.requests ? ` · ${item.requests} req` : ''}
+                      {!item.timestamp && item.requests
+                        ? ` · ${item.requests} ${lang === 'id' ? 'permintaan' : 'requests'}`
+                        : ''}
                     </p>
                   </div>
                 </div>
@@ -753,10 +755,6 @@ export function DashboardView({
                   <p className="font-mono text-xs font-semibold text-[#064734] tabular-nums sm:text-sm">
                     {item.costIdr > 0
                       ? formatIDR(item.costIdr)
-                      : /(gpt|openai|anthropic|claude|amazon|ergo|kimi|moonshot|minimax|gemini|glm|z-ai|zhipu|mimo|xiaomi)/i.test(
-                          `${item.modelId} ${item.modelName} ${item.provider}`
-                        ) && !/(deepseek|gemma|nemotron)/i.test(`${item.modelId} ${item.modelName} ${item.provider}`)
-                      ? formatIDR(0)
                       : lang === 'id'
                       ? 'Gratis'
                       : 'Free'}

@@ -208,6 +208,17 @@ export function sanitizeModelDescription(raw: string): string {
     .trim();
 }
 
+export function stripElicitationTags(raw: string): string {
+  if (!raw) return '';
+  return raw
+    .replace(/<ElicitationsGroup\b[^>]*>[\s\S]*?<\/ElicitationsGroup>/gi, '')
+    .replace(/<\/?ElicitationsGroup\b[^>]*>/gi, '')
+    .replace(/<Elicitation\b[^>]*\/?>(?:[\s\S]*?<\/Elicitation>)?/gi, '')
+    .replace(/<\/Elicitation>/gi, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trimEnd();
+}
+
 export const DEFAULT_USD_TO_IDR = 18000;
 
 export function formatPerMillionIdr(
@@ -216,7 +227,7 @@ export function formatPerMillionIdr(
 ): string {
   const num = Number(rawPrice ?? 0);
   if (!Number.isFinite(num) || num <= 0) return 'Rp.0';
-  const perMUsd = num < 0.005 ? num * 1_000_000 : num;
+  const perMUsd = num < 0.001 ? num * 1_000_000 : num;
   const rate = Number.isFinite(usdToIdr) && usdToIdr > 0 ? usdToIdr : DEFAULT_USD_TO_IDR;
   const idr = Math.round(perMUsd * rate);
   return `Rp.${idr.toLocaleString('id-ID')}`;
@@ -225,7 +236,7 @@ export function formatPerMillionIdr(
 export function formatPerMillionUsd(rawPrice?: string): string {
   const num = Number(rawPrice ?? 0);
   if (!Number.isFinite(num) || num <= 0) return '$0';
-  const perM = num < 0.005 ? num * 1_000_000 : num;
+  const perM = num < 0.001 ? num * 1_000_000 : num;
   if (perM >= 10) return `$${perM.toFixed(0)}`;
   if (Number.isInteger(perM)) return `$${perM}`;
   if (perM < 1) return `$${Number(perM.toFixed(3))}`;

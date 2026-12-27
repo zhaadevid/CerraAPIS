@@ -316,7 +316,7 @@ data: [DONE]`;
       code: '402',
       label: 'Payment Required',
       desc: isEn ? 'Wallet balance is too low for the request.' : 'Saldo wallet tidak mencukupi.',
-      fix: isEn ? 'Top up your balance in the Topup menu.' : 'Lakukan pengisian saldo di menu Topup.',
+      fix: isEn ? 'Top up your balance in the Top Up menu.' : 'Lakukan pengisian saldo di menu Isi Saldo.',
     },
     {
       code: '404',
@@ -327,19 +327,19 @@ data: [DONE]`;
     {
       code: '429',
       label: 'Rate Limited',
-      desc: isEn ? 'Per-key request rate limit reached.' : 'Batas kecepatan request per API key tercapai.',
+      desc: isEn ? 'Per-key request rate limit reached.' : 'Batas kecepatan permintaan per kunci API tercapai.',
       fix: isEn ? 'Wait according to Retry-After header.' : 'Tunggu sesuai nilai header Retry-After.',
     },
     {
       code: '502',
       label: 'Bad Gateway',
-      desc: isEn ? 'Upstream model provider returned an error.' : 'Provider model tujuan gagal merespons.',
+      desc: isEn ? 'Upstream model provider returned an error.' : 'Penyedia model tujuan gagal merespons.',
       fix: isEn ? 'Retry with exponential backoff.' : 'Coba ulang setelah beberapa detik.',
     },
     {
       code: '503',
       label: 'Maintenance',
-      desc: isEn ? 'Selected model is temporarily unavailable.' : 'Model sedang maintenance sementara.',
+      desc: isEn ? 'Selected model is temporarily unavailable.' : 'Model sedang dalam pemeliharaan sementara.',
       fix: isEn ? 'Switch to another active model.' : 'Gunakan model aktif lain sementara waktu.',
     },
   ];
@@ -347,10 +347,10 @@ data: [DONE]`;
   const steps = [
     {
       num: '01',
-      title: isEn ? 'Create an API Key' : 'Buat API Key',
+      title: isEn ? 'Create an API Key' : 'Buat Kunci API',
       desc: isEn
         ? 'Open the API Keys menu and generate a secret key starting with sk-crra-.'
-        : 'Buka menu API Keys lalu buat kunci baru berawalan sk-crra-.',
+        : 'Buka menu Kunci API lalu buat kunci baru berawalan sk-crra-.',
     },
     {
       num: '02',
@@ -445,7 +445,9 @@ data: [DONE]`;
                   </span>
                   <span className="font-semibold text-[#0D1F18]">/models</span>
                 </div>
-                <span className="text-[11px] text-[#52605A]">Auth Required</span>
+                <span className="text-[11px] text-[#52605A]">
+                  {isEn ? 'Auth Required' : 'Perlu Autentikasi'}
+                </span>
               </div>
               <p className="mt-2 text-xs leading-relaxed text-[#52605A]">
                 {isEn
@@ -462,7 +464,9 @@ data: [DONE]`;
                   </span>
                   <span className="font-semibold text-[#0D1F18]">/models/:id</span>
                 </div>
-                <span className="text-[11px] text-[#52605A]">Auth Required</span>
+                <span className="text-[11px] text-[#52605A]">
+                  {isEn ? 'Auth Required' : 'Perlu Autentikasi'}
+                </span>
               </div>
               <p className="mt-2 text-xs leading-relaxed text-[#52605A]">
                 {isEn
@@ -513,7 +517,7 @@ data: [DONE]`;
 
           <div className="mt-3.5 flex-1 rounded-xl border border-[#E2E4EC] p-3.5 font-mono text-[11px] leading-relaxed text-[#0D1F18]">
             <p className="mb-1.5 font-sans text-[11px] font-medium text-[#52605A]">
-              Response Headers
+              {isEn ? 'Response Headers' : 'Header Respons'}
             </p>
             <p className="truncate">X-Cerra-Billing: pay-as-you-go</p>
             <p className="truncate">X-Cerra-Cost-IDR: 12</p>
@@ -591,9 +595,13 @@ data: [DONE]`;
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-sm font-semibold text-[#0D1F18]">
               <ShieldCheck className="h-4 w-4 text-[#064734]" />
-              <span>{isEn ? 'Optional HMAC-SHA256 Signing' : 'Opsional HMAC-SHA256 Signing'}</span>
+              <span>
+                {isEn ? 'Optional HMAC-SHA256 Signing' : 'Penandatanganan HMAC-SHA256 Opsional'}
+              </span>
             </div>
-            <span className="font-mono text-[11px] text-[#064734]">300s window</span>
+            <span className="font-mono text-[11px] text-[#064734]">
+              {isEn ? '300s window' : 'Jendela 300 dtk'}
+            </span>
           </div>
 
           <p className="mt-2.5 text-xs leading-relaxed text-[#52605A]">
@@ -612,7 +620,11 @@ data: [DONE]`;
       <section className="rounded-2xl border border-[#E2E4EC] bg-white p-5 sm:p-6">
         <div className="flex items-center gap-2 text-sm font-semibold text-[#0D1F18]">
           <Braces className="h-4 w-4 text-[#064734]" />
-          <span>{isEn ? 'Request Parameters (POST /chat/completions)' : 'Parameter Request (POST /chat/completions)'}</span>
+          <span>
+            {isEn
+              ? 'Request Parameters (POST /chat/completions)'
+              : 'Parameter Permintaan (POST /chat/completions)'}
+          </span>
         </div>
 
         <div className="mt-4 overflow-x-auto">
@@ -689,7 +701,7 @@ data: [DONE]`;
       <section className="space-y-4">
         <div className="rounded-2xl border border-[#E2E4EC] bg-white p-5 sm:p-6">
           <p className="text-sm font-semibold text-[#0D1F18]">
-            {isEn ? 'Sample Response — GET /models' : 'Contoh Response — GET /models'}
+            {isEn ? 'Sample Response — GET /models' : 'Contoh Respons — GET /models'}
           </p>
           <p className="mt-1 text-xs text-[#52605A]">
             {isEn
@@ -701,7 +713,9 @@ data: [DONE]`;
 
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <div className="rounded-2xl border border-[#E2E4EC] bg-white p-5 sm:p-6">
-            <p className="text-sm font-semibold text-[#0D1F18]">Response JSON</p>
+            <p className="text-sm font-semibold text-[#0D1F18]">
+              {isEn ? 'JSON Response' : 'Respons JSON'}
+            </p>
             <p className="mt-1 text-xs text-[#52605A]">
               {isEn ? 'When stream is false (default).' : 'Saat parameter stream bernilai false.'}
             </p>

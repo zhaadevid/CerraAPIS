@@ -50,13 +50,19 @@ import type {
   CitationSource,
   Language,
   ModelsResponse,
+  SearchTrace,
   ThemeMode,
   UserProfile,
 } from '../lib/types';
 import { CERRA_LOGO_URL } from '../lib/assets';
 import { deriveProfileFromEmail, deriveTopicTitle, formatIDR, formatTokens } from '../lib/store';
 import { getCopy } from '../lib/i18n';
-import { cleanModelName, formatGroupLabel, normalizeGroupSlug } from '../lib/modelGroups';
+import {
+  cleanModelName,
+  formatGroupLabel,
+  normalizeGroupSlug,
+  stripElicitationTags,
+} from '../lib/modelGroups';
 import { TOOL_MODE_META, TOOL_MODE_MODELS } from '../lib/mediaModels';
 import { ProviderLogo } from './ProviderLogo';
 import { ThinkingIndicator } from './ThinkingIndicator';
@@ -67,6 +73,8 @@ import {
   type StreamingResponseFeedback,
 } from './StreamingResponse';
 import { CodeBlock } from './CodeBlock';
+import { WebSearchTrace } from './WebSearchTrace';
+import { WebSearchSourcesSheet } from './WebSearchSourcesSheet';
 
 interface CerraAIViewProps {
   language: Language;
@@ -220,9 +228,11 @@ const MarkdownRenderer = memo(function MarkdownRenderer({
     [uiLanguage, streaming]
   );
 
+  const safeContent = useMemo(() => stripElicitationTags(content), [content]);
+
   return (
     <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
-      {content}
+      {safeContent}
     </ReactMarkdown>
   );
 });
@@ -274,21 +284,21 @@ export function CerraAIView({
   const t = getCopy(language).chat;
 
   const [activeId, setActiveId] = useState<string | null>(null);
-  const [greetingPeriod, setGreetingPeriod] = useState<'Morning' | 'Afternoon' | 'Evening' | 'Night'>(() => {
+  const [greetingPeriod, setGreetingPeriod] = useState<'morning' | 'afternoon' | 'evening' | 'night'>(() => {
     const h = new Date().getHours();
-    if (h >= 5 && h < 12) return 'Morning';
-    if (h >= 12 && h < 17) return 'Afternoon';
-    if (h >= 17 && h < 21) return 'Evening';
-    return 'Night';
+    if (h >= 5 && h < 12) return 'morning';
+    if (h >= 12 && h < 17) return 'afternoon';
+    if (h >= 17 && h < 21) return 'evening';
+    return 'night';
   });
 
   useEffect(() => {
     const updatePeriod = () => {
       const h = new Date().getHours();
-      if (h >= 5 && h < 12) setGreetingPeriod('Morning');
-      else if (h >= 12 && h < 17) setGreetingPeriod('Afternoon');
-      else if (h >= 17 && h < 21) setGreetingPeriod('Evening');
-      else setGreetingPeriod('Night');
+      if (h >= 5 && h < 12) setGreetingPeriod('morning');
+      else if (h >= 12 && h < 17) setGreetingPeriod('afternoon');
+      else if (h >= 17 && h < 21) setGreetingPeriod('evening');
+      else setGreetingPeriod('night');
     };
     const timer = window.setInterval(updatePeriod, 60_000);
     return () => window.clearInterval(timer);
@@ -304,6 +314,10 @@ export function CerraAIView({
   const [profileMenuOpen, setProfileMenuOpen] = useState<boolean>(false);
   const [clearAllModalOpen, setClearAllModalOpen] = useState<boolean>(false);
   const [avatarFailed, setAvatarFailed] = useState<boolean>(false);
+
+  useEffect(() => {
+    setAvatarFailed(false);
+  }, [profile.avatarUrl]);
   const [input, setInput] = useState<string>('');
   const [streamError, setStreamError] = useState<string>('');
   const [expandedReasoning, setExpandedReasoning] = useState<Record<string, boolean>>({});
@@ -312,12 +326,24 @@ export function CerraAIView({
   // Per-conversation live streaming state (keeps running when switching chats!)
   const [liveConvMessages, setLiveConvMessages] = useState<Record<string, ChatMessage[]>>({});
   const [streamingByConv, setStreamingByConv] = useState<
-    Record<string, { assistantId: string; status: string }>
+    Record<
+      string,
+      {
+        assistantId: string;
+        status: string;
+        searchPhase?: boolean;
+        activeDomain?: string;
+        activeFavicon?: string;
+      }
+    >
   >({});
+  const [sourcesSheetTarget, setSourcesSheetTarget] = useState<{
+    sources: CitationSource[];
+    queries: string[];
+  } | null>(null);
 
   // Persistent AI Memory state (loaded strictly from server per authenticated account)
   const [memories, setMemories] = useState<AiMemoryItem[]>([]);
-
 
   // Composer + menu (File, Deep Research, Image, Video, Voice, Transcribe, Music)
   const [plusMenuOpen, setPlusMenuOpen] = useState<boolean>(false);
@@ -363,6 +389,9 @@ export function CerraAIView({
   const isStreaming = Boolean(activeStreamInfo);
   const streamingMsgId = activeStreamInfo?.assistantId ?? null;
   const liveStatus = activeStreamInfo?.status ?? '';
+  const liveSearchPhase = Boolean(activeStreamInfo?.searchPhase);
+  const liveActiveDomain = activeStreamInfo?.activeDomain;
+  const liveActiveFavicon = activeStreamInfo?.activeFavicon;
   const messages = activeId
     ? liveConvMessages[activeId] ?? activeConv?.messages ?? []
     : [];
@@ -386,18 +415,11 @@ export function CerraAIView({
               (m) =>
                 (m.tier === 'free' || m.tier === 'paid') &&
                 !m.id.toLowerCase().includes('iceman') &&
-                !m.name.toLowerCase().includes('iceman') &&
-                !(m.outputModalities?.length === 1 && m.outputModalities[0] === 'image')
+                !m.name.toLowerCase().includes('iceman')
             )
             .map((m) => {
               const group = normalizeGroupSlug(m.group || m.provider, m.id);
-              const strictTier: 'free' | 'paid' = /deepseek|gemma|nemotron/i.test(
-                `${m.id} ${m.name} ${m.provider || ''} ${m.group || ''}`
-              )
-                ? 'free'
-                : m.tier === 'paid'
-                ? 'paid'
-                : 'free';
+              const strictTier: 'free' | 'paid' = m.tier === 'paid' ? 'paid' : 'free';
               return {
                 ...m,
                 tier: strictTier,
@@ -409,12 +431,16 @@ export function CerraAIView({
               };
             });
           setAvailableModels(cleanedItems);
+          const chatDefaults = cleanedItems.filter(
+            (m) => !(m.outputModalities?.length === 1 && (m.outputModalities[0] === 'image' || m.outputModalities[0] === 'video'))
+          );
+          const firstPool = chatDefaults.length > 0 ? chatDefaults : cleanedItems;
           setSelectedModelId((curr) => {
             if (cleanedItems.length === 0) return '';
             if (curr && cleanedItems.some((m) => m.id === curr)) return curr;
             return (
-              cleanedItems.find((m) => m.status !== 'maintenance')?.id ||
-              cleanedItems[0].id
+              firstPool.find((m) => m.status !== 'maintenance')?.id ||
+              firstPool[0].id
             );
           });
         })
@@ -515,15 +541,18 @@ export function CerraAIView({
   }, [modelMenuOpen, plusMenuOpen, profileMenuOpen]);
 
   useEffect(() => {
-    if (!clearAllModalOpen) return;
+    if (!clearAllModalOpen && !modelMenuOpen && !plusMenuOpen && !profileMenuOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setClearAllModalOpen(false);
+        if (clearAllModalOpen) setClearAllModalOpen(false);
+        if (modelMenuOpen) setModelMenuOpen(false);
+        if (plusMenuOpen) setPlusMenuOpen(false);
+        if (profileMenuOpen) setProfileMenuOpen(false);
       }
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
-  }, [clearAllModalOpen]);
+  }, [clearAllModalOpen, modelMenuOpen, plusMenuOpen, profileMenuOpen]);
 
   const scrollToBottom = useCallback((smooth = false) => {
     const el = scrollContainerRef.current;
@@ -646,7 +675,12 @@ export function CerraAIView({
 
   // Switch model pool dynamically based on active + tool mode
   const activeModelPool = useMemo<CerraModel[]>(() => {
-    if (toolMode === 'chat') return availableModels;
+    if (toolMode === 'chat') {
+      const chatEligible = availableModels.filter(
+        (m) => !(m.outputModalities?.length === 1 && (m.outputModalities[0] === 'image' || m.outputModalities[0] === 'video'))
+      );
+      return chatEligible.length > 0 ? chatEligible : availableModels;
+    }
     if (toolMode === 'image') {
       return availableModels.filter(
         (m) => m.capabilities?.includes('image_gen') || m.outputModalities?.includes('image')
@@ -657,6 +691,20 @@ export function CerraAIView({
         (m) => m.capabilities?.includes('tts') || m.outputModalities?.includes('audio')
       );
     }
+    if (toolMode === 'video') {
+      const customVideo = availableModels.filter(
+        (m) => m.capabilities?.includes('video') || m.capabilities?.includes('video_gen') || m.outputModalities?.includes('video')
+      );
+      const seen = new Set(customVideo.map((m) => m.id));
+      return [...customVideo, ...TOOL_MODE_MODELS.video.filter((m) => !seen.has(m.id))];
+    }
+    if (toolMode === 'music') {
+      const customMusic = availableModels.filter(
+        (m) => m.capabilities?.includes('music_gen') || /suno|udio|lyria/i.test(m.id)
+      );
+      const seen = new Set(customMusic.map((m) => m.id));
+      return [...customMusic, ...TOOL_MODE_MODELS.music.filter((m) => !seen.has(m.id))];
+    }
     return TOOL_MODE_MODELS[toolMode];
   }, [toolMode, availableModels]);
 
@@ -665,9 +713,13 @@ export function CerraAIView({
     setPlusMenuOpen(false);
     setModelSearch('');
     if (nextMode === 'chat') {
+      const chatEligible = availableModels.filter(
+        (m) => !(m.outputModalities?.length === 1 && (m.outputModalities[0] === 'image' || m.outputModalities[0] === 'video'))
+      );
+      const pool = chatEligible.length > 0 ? chatEligible : availableModels;
       const firstChat =
-        availableModels.find((m) => m.status !== 'maintenance')?.id ||
-        availableModels[0]?.id ||
+        pool.find((m) => m.status !== 'maintenance')?.id ||
+        pool[0]?.id ||
         '';
       setSelectedModelId(firstChat);
     } else {
@@ -680,6 +732,20 @@ export function CerraAIView({
           ? availableModels.filter(
               (m) => m.capabilities?.includes('tts') || m.outputModalities?.includes('audio')
             )
+          : nextMode === 'video'
+          ? [
+              ...availableModels.filter(
+                (m) => m.capabilities?.includes('video') || m.capabilities?.includes('video_gen') || m.outputModalities?.includes('video')
+              ),
+              ...TOOL_MODE_MODELS.video,
+            ]
+          : nextMode === 'music'
+          ? [
+              ...availableModels.filter(
+                (m) => m.capabilities?.includes('music_gen') || /suno|udio|lyria/i.test(m.id)
+              ),
+              ...TOOL_MODE_MODELS.music,
+            ]
           : TOOL_MODE_MODELS[nextMode];
       setSelectedModelId(list[0]?.id || '');
       if (nextMode === 'transcribe') {
@@ -965,7 +1031,7 @@ export function CerraAIView({
       setStreamError(
         language === 'en'
           ? 'No active models available. Please import or enable a provider in Admin Dashboard.'
-          : 'Belum ada model aktif. Silakan impor atau aktifkan provider di Admin Dashboard.'
+          : 'Belum ada model aktif. Silakan impor atau aktifkan penyedia di Dasbor Admin.'
       );
       return;
     }
@@ -1130,7 +1196,11 @@ export function CerraAIView({
             ? (err as { code?: number }).code!
             : 502;
         const cleanMsg = formatClientModelError(
-          err instanceof Error ? err.message : 'Layanan media mengalami gangguan.',
+          err instanceof Error
+            ? err.message
+            : language === 'en'
+            ? 'Media service encountered an issue.'
+            : 'Layanan media mengalami gangguan.',
           language
         );
         const errorMessages = nextMessages.map((m) =>
@@ -1157,6 +1227,7 @@ export function CerraAIView({
     let shownLength = 0;
     let rawReasoning = '';
     let rawSources: CitationSource[] = [];
+    let rawSearchTrace: SearchTrace | undefined;
     let streamDone = false;
     let lastFrameTime = 0;
     let lastRenderedLen = 0;
@@ -1362,8 +1433,24 @@ export function CerraAIView({
           if (!jsonStr) continue;
 
           const evt = JSON.parse(jsonStr) as {
-            type: 'delta' | 'reasoning' | 'status' | 'sources' | 'done' | 'error';
+            type:
+              | 'delta'
+              | 'reasoning'
+              | 'status'
+              | 'sources'
+              | 'search_start'
+              | 'search_query'
+              | 'search_source'
+              | 'search_done'
+              | 'done'
+              | 'error';
             text?: string;
+            query?: string;
+            queries?: string[];
+            source?: CitationSource;
+            activeDomain?: string;
+            activeFavicon?: string;
+            durationMs?: number;
             error?: string;
             code?: number;
             url?: string;
@@ -1376,10 +1463,156 @@ export function CerraAIView({
             };
           };
 
-          if (evt.type === 'delta' && evt.text) {
+          if (evt.type === 'search_start') {
+            const initialQueries = Array.isArray(evt.queries) ? evt.queries : [];
+            rawSearchTrace = {
+              queries: initialQueries,
+              sources: rawSources,
+              status: 'running',
+            };
+            const traceSnap = { ...rawSearchTrace };
             setStreamingByConv((prev) =>
-              prev[convId]?.status
-                ? { ...prev, [convId]: { ...prev[convId], status: '' } }
+              prev[convId]
+                ? {
+                    ...prev,
+                    [convId]: {
+                      ...prev[convId],
+                      searchPhase: true,
+                      activeDomain: undefined,
+                      activeFavicon: undefined,
+                      status:
+                        evt.text ||
+                        (language === 'en' ? 'Searching the web...' : 'Mencari di web...'),
+                    },
+                  }
+                : prev
+            );
+            updateConvLiveMessages(convId, (prev) =>
+              prev.map((m) =>
+                m.id === assistantId ? { ...m, search: traceSnap } : m
+              )
+            );
+          } else if (evt.type === 'search_query' && evt.query) {
+            const nextQueries = rawSearchTrace?.queries.includes(evt.query)
+              ? rawSearchTrace.queries
+              : [...(rawSearchTrace?.queries ?? []), evt.query];
+            rawSearchTrace = {
+              queries: nextQueries,
+              sources: rawSources,
+              status: 'running',
+            };
+            const traceSnap = { ...rawSearchTrace };
+            setStreamingByConv((prev) =>
+              prev[convId]
+                ? {
+                    ...prev,
+                    [convId]: {
+                      ...prev[convId],
+                      searchPhase: true,
+                      status:
+                        evt.text ||
+                        (language === 'en'
+                          ? `Searching "${evt.query}"...`
+                          : `Mencari "${evt.query}"...`),
+                    },
+                  }
+                : prev
+            );
+            updateConvLiveMessages(convId, (prev) =>
+              prev.map((m) =>
+                m.id === assistantId ? { ...m, search: traceSnap } : m
+              )
+            );
+          } else if (evt.type === 'search_source' && evt.source) {
+            rawSources = mergeCitations(rawSources, [evt.source]);
+            const sourcesSnapshot = rawSources;
+            rawSearchTrace = {
+              queries: rawSearchTrace?.queries ?? [],
+              sources: sourcesSnapshot,
+              status: 'running',
+            };
+            const traceSnap = { ...rawSearchTrace };
+            setStreamingByConv((prev) =>
+              prev[convId]
+                ? {
+                    ...prev,
+                    [convId]: {
+                      ...prev[convId],
+                      searchPhase: true,
+                      activeDomain: evt.activeDomain || evt.source?.domain,
+                      activeFavicon: evt.activeFavicon || evt.source?.favicon,
+                      status:
+                        evt.text ||
+                        (language === 'en'
+                          ? `Checking ${evt.source?.domain}...`
+                          : `Memeriksa ${evt.source?.domain}...`),
+                    },
+                  }
+                : prev
+            );
+            updateConvLiveMessages(convId, (prev) =>
+              prev.map((m) =>
+                m.id === assistantId
+                  ? { ...m, sources: sourcesSnapshot, search: traceSnap }
+                  : m
+              )
+            );
+          } else if (evt.type === 'search_done') {
+            if (Array.isArray(evt.sources) && evt.sources.length > 0) {
+              rawSources = mergeCitations(rawSources, evt.sources);
+            }
+            const sourcesSnapshot = rawSources;
+            const finalQueries = Array.isArray(evt.queries)
+              ? evt.queries
+              : rawSearchTrace?.queries ?? [];
+            rawSearchTrace =
+              sourcesSnapshot.length > 0 || finalQueries.length > 0
+                ? {
+                    queries: finalQueries,
+                    sources: sourcesSnapshot,
+                    durationMs: evt.durationMs,
+                    status: 'done',
+                  }
+                : undefined;
+            const traceSnap = rawSearchTrace ? { ...rawSearchTrace } : undefined;
+            setStreamingByConv((prev) =>
+              prev[convId]
+                ? {
+                    ...prev,
+                    [convId]: {
+                      ...prev[convId],
+                      searchPhase: false,
+                      activeDomain: undefined,
+                      activeFavicon: undefined,
+                      status: '',
+                    },
+                  }
+                : prev
+            );
+            updateConvLiveMessages(convId, (prev) =>
+              prev.map((m) =>
+                m.id === assistantId
+                  ? {
+                      ...m,
+                      sources: sourcesSnapshot.length > 0 ? sourcesSnapshot : m.sources,
+                      search: traceSnap,
+                    }
+                  : m
+              )
+            );
+          } else if (evt.type === 'delta' && evt.text) {
+            setStreamingByConv((prev) =>
+              prev[convId]?.status || prev[convId]?.searchPhase
+                ? {
+                    ...prev,
+                    [convId]: {
+                      ...prev[convId],
+                      status: '',
+                      searchPhase: false,
+                      activeDomain: undefined,
+                      activeFavicon: undefined,
+                    },
+                  }
                 : prev
             );
             rawFullText += evt.text;
@@ -1400,9 +1633,15 @@ export function CerraAIView({
           } else if (evt.type === 'sources' && Array.isArray(evt.sources)) {
             rawSources = mergeCitations(rawSources, evt.sources);
             const sourcesSnapshot = rawSources;
+            if (rawSearchTrace) {
+              rawSearchTrace = { ...rawSearchTrace, sources: sourcesSnapshot };
+            }
+            const traceSnap = rawSearchTrace ? { ...rawSearchTrace } : undefined;
             updateConvLiveMessages(convId, (prev) =>
               prev.map((m) =>
-                m.id === assistantId ? { ...m, sources: sourcesSnapshot } : m
+                m.id === assistantId
+                  ? { ...m, sources: sourcesSnapshot, search: traceSnap ?? m.search }
+                  : m
               )
             );
           } else if (evt.type === 'error') {
@@ -1441,7 +1680,7 @@ export function CerraAIView({
           break;
         }
         buffer += decoder.decode(value, { stream: true });
-        const events = buffer.split('\n\n');
+        const events = buffer.split(/\r?\n\r?\n/);
         buffer = events.pop() ?? '';
         for (const chunk of events) {
           if (chunk.trim()) processChunkBlock(chunk);
@@ -1452,15 +1691,24 @@ export function CerraAIView({
       await waitForDrain();
       stopConvRaf();
 
+      const sanitizedFinalText = stripElicitationTags(rawFullText);
+
       const finalMessages = nextMessages.map((m) =>
         m.id === assistantId
           ? {
               ...m,
               content:
-                rawFullText ||
+                sanitizedFinalText ||
                 (language === 'id' ? '(Tidak ada respons.)' : '(No response.)'),
               reasoning: rawReasoning.trim() || undefined,
               sources: rawSources.length > 0 ? rawSources : undefined,
+              search: rawSearchTrace
+                ? {
+                    ...rawSearchTrace,
+                    sources: rawSources.length > 0 ? rawSources : rawSearchTrace.sources,
+                    status: 'done' as const,
+                  }
+                : undefined,
               tokens: usageTokens || undefined,
               costIdr: costIdr || undefined,
               modelId: currentModel.id,
@@ -1617,7 +1865,7 @@ export function CerraAIView({
         {/* Bottom Profile Card with Upward Action Dropdown */}
         <div
           ref={profileMenuRef}
-          className="relative border-t border-[#ECEEF3] p-3"
+          className="relative p-3"
         >
           {profileMenuOpen && (
             <div className="animate-cerra-panel absolute right-3 bottom-full left-3 z-50 mb-2 overflow-hidden rounded-2xl border border-[#E2E4EC] bg-white p-1.5 shadow-[0_18px_40px_-10px_rgba(6,71,52,0.28)]">
@@ -1631,7 +1879,7 @@ export function CerraAIView({
                 className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-xs font-medium text-[#0D1F18] transition-colors hover:bg-[#F7F7FF]"
               >
                 <Wallet className="h-4 w-4 text-[#064734]" />
-                <span className="flex-1">Topup</span>
+                <span className="flex-1">{language === 'en' ? 'Top Up' : 'Isi Saldo'}</span>
               </button>
 
               <button
@@ -1644,7 +1892,7 @@ export function CerraAIView({
                 className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-xs font-medium text-[#0D1F18] transition-colors hover:bg-[#F7F7FF]"
               >
                 <LayoutDashboard className="h-4 w-4 text-[#064734]" />
-                <span className="flex-1">Dashboard</span>
+                <span className="flex-1">{language === 'en' ? 'Dashboard' : 'Dasbor'}</span>
               </button>
 
               <button
@@ -1707,7 +1955,7 @@ export function CerraAIView({
                 className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-xs font-medium text-red-600 transition-colors hover:bg-red-50/80"
               >
                 <LogOut className="h-4 w-4" />
-                <span className="flex-1">Log out</span>
+                <span className="flex-1">{language === 'en' ? 'Log out' : 'Keluar'}</span>
               </button>
             </div>
           )}
@@ -1740,7 +1988,7 @@ export function CerraAIView({
 
             <button
               type="button"
-              aria-label="Profile options"
+              aria-label={language === 'en' ? 'Profile options' : 'Opsi profil'}
               aria-expanded={profileMenuOpen}
               onClick={() => {
                 setProfileMenuOpen((v) => !v);
@@ -1796,7 +2044,17 @@ export function CerraAIView({
             {messages.length === 0 ? (
               <div className="my-auto flex flex-col items-center justify-center py-8 text-center">
                 <h1 className="text-2xl font-semibold tracking-tight text-[#0D1F18] sm:text-3xl">
-                  Good {greetingPeriod}, {detectedName}
+                  {language === 'en'
+                    ? `Good ${greetingPeriod}, ${detectedName}`
+                    : `${
+                        greetingPeriod === 'morning'
+                          ? 'Selamat pagi'
+                          : greetingPeriod === 'afternoon'
+                          ? 'Selamat siang'
+                          : greetingPeriod === 'evening'
+                          ? 'Selamat sore'
+                          : 'Selamat malam'
+                      }, ${detectedName}`}
                 </h1>
                 <div className="mt-6 flex w-full max-w-2xl flex-wrap items-center justify-center gap-2.5">
                   {t.suggestions.map((sug) => (
@@ -1853,12 +2111,16 @@ export function CerraAIView({
                         <div className="w-full max-w-full min-w-0 overflow-hidden rounded-2xl border border-amber-200 bg-amber-50/90 p-4 text-sm text-amber-950">
                           <div className="flex min-w-0 items-center gap-2 font-mono text-xs font-semibold text-amber-800">
                             <AlertTriangle className="h-4 w-4 shrink-0" />
-                            <span className="truncate">Error 402 · Payment Required</span>
+                            <span className="truncate">
+                              {language === 'en'
+                                ? 'Error 402 · Payment Required'
+                                : 'Galat 402 · Saldo Diperlukan'}
+                            </span>
                           </div>
                           <p className="mt-2 max-w-full whitespace-pre-wrap break-words [overflow-wrap:anywhere] leading-relaxed text-[#0D1F18]">
                             {language === 'en'
                               ? 'Your token quota or balance is exhausted. Please top up first to continue chatting.'
-                              : 'Token atau saldo Anda telah habis. Silakan lakukan topup terlebih dahulu untuk melanjutkan percakapan.'}
+                              : 'Token atau saldo Anda telah habis. Silakan isi saldo terlebih dahulu untuk melanjutkan percakapan.'}
                           </p>
                           <div className="mt-3.5 flex flex-wrap items-center gap-2">
                             <button
@@ -1866,7 +2128,7 @@ export function CerraAIView({
                               onClick={onGoTopupAdd}
                               className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[#064734] px-4 text-xs font-medium text-[#F7F7FF] transition-colors hover:bg-[#043627]"
                             >
-                              <span>{language === 'en' ? 'Top Up Now' : 'Topup Sekarang'}</span>
+                              <span>{language === 'en' ? 'Top Up Now' : 'Isi Saldo Sekarang'}</span>
                             </button>
                             <a
                               href={CERRA_SUPPORT_URL}
@@ -1998,7 +2260,7 @@ export function CerraAIView({
                                 className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium text-[#064734] hover:bg-[#E6F0EC]"
                               >
                                 <Download className="h-3.5 w-3.5" />
-                                <span>Download</span>
+                                <span>{language === 'en' ? 'Download' : 'Unduh'}</span>
                               </a>
                             </div>
                           </div>
@@ -2033,9 +2295,18 @@ export function CerraAIView({
                         ) : (
                           <div className="w-full max-w-[400px] space-y-2.5 rounded-2xl border border-[#E2E4EC] bg-white p-3.5">
                             <div className="flex items-center justify-between gap-2">
-                              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#064734]">
+                                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#064734]">
                                 {isMusic ? <Music className="h-3.5 w-3.5" /> : <AudioLines className="h-3.5 w-3.5" />}
-                                <span>{msg.media.label || (isMusic ? 'Musik AI' : 'Suara AI')}</span>
+                                <span>
+                                  {msg.media.label ||
+                                    (isMusic
+                                      ? language === 'en'
+                                        ? 'AI Music'
+                                        : 'Musik AI'
+                                      : language === 'en'
+                                      ? 'AI Voice'
+                                      : 'Suara AI')}
+                                </span>
                               </span>
                               <a
                                 href={msg.media.url}
@@ -2043,7 +2314,7 @@ export function CerraAIView({
                                 className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-[#064734] hover:bg-[#E6F0EC]"
                               >
                                 <Download className="h-3 w-3" />
-                                <span>Download</span>
+                                <span>{language === 'en' ? 'Download' : 'Unduh'}</span>
                               </a>
                             </div>
                             <audio src={msg.media.url} controls className="w-full h-9" />
@@ -2062,6 +2333,30 @@ export function CerraAIView({
                     );
                   }
 
+                  const openMsgSourcesSheet = () => {
+                    const sheetSources =
+                      (msg.sources && msg.sources.length > 0
+                        ? msg.sources
+                        : msg.search?.sources) ?? [];
+                    if (sheetSources.length === 0) return;
+                    setSourcesSheetTarget({
+                      sources: sheetSources,
+                      queries: msg.search?.queries ?? [],
+                    });
+                  };
+
+                  const searchTraceBlock = msg.search ? (
+                    <WebSearchTrace
+                      trace={msg.search}
+                      language={language}
+                      onOpenSourcesSheet={
+                        (msg.sources?.length || msg.search.sources?.length || 0) > 0
+                          ? openMsgSourcesSheet
+                          : undefined
+                      }
+                    />
+                  ) : null;
+
                   return (
                     <div key={msg.id} className="animate-cerra-panel w-full bg-transparent">
                       {!msg.content && isThisMsgStreaming ? (
@@ -2069,6 +2364,9 @@ export function CerraAIView({
                           <div className="flex flex-wrap items-center gap-2.5 bg-transparent">
                             <ThinkingIndicator
                               language={language}
+                              searchPhase={liveSearchPhase}
+                              activeDomain={liveActiveDomain}
+                              activeFavicon={liveActiveFavicon}
                               label={
                                 msg.mediaLoading === 'transcribe'
                                   ? language === 'en'
@@ -2078,13 +2376,27 @@ export function CerraAIView({
                               }
                             />
                             {msg.sources && msg.sources.length > 0 && (
-                              <CitationStack sources={msg.sources} />
+                              <button
+                                type="button"
+                                onClick={openMsgSourcesSheet}
+                                aria-label={
+                                  language === 'en'
+                                    ? `View ${msg.sources.length} search results`
+                                    : `Lihat ${msg.sources.length} hasil pencarian`
+                                }
+                                className="inline-flex items-center gap-1.5 rounded-full border border-[#E2E4EC] bg-white px-2 py-0.5 text-[11px] font-medium text-[#52605A] transition-colors hover:border-[#064734]/40 hover:text-[#064734]"
+                              >
+                                <CitationStack sources={msg.sources} />
+                                <span className="tabular-nums">{msg.sources.length}</span>
+                              </button>
                             )}
                           </div>
+                          {searchTraceBlock}
                           {reasoningBlock}
                         </div>
                       ) : (
                         <div className="bg-transparent">
+                          {searchTraceBlock}
                           {reasoningBlock}
                           <StreamingResponse
                             status={isThisMsgStreaming ? 'streaming' : 'complete'}
@@ -2095,6 +2407,11 @@ export function CerraAIView({
                                 : () => handleRetryFromAssistant(msg.id)
                             }
                             sources={msg.sources}
+                            onOpenSourcesSheet={
+                              msg.sources && msg.sources.length > 0
+                                ? openMsgSourcesSheet
+                                : undefined
+                            }
                             feedback={msg.feedback ?? null}
                             onFeedbackChange={(next) =>
                               handleFeedbackChange(msg.id, next)
@@ -2102,7 +2419,13 @@ export function CerraAIView({
                             language={language}
                             metaText={
                               msg.tokens
-                                ? `${msg.tokens.toLocaleString()} tokens`
+                                ? `${msg.tokens.toLocaleString(language === 'en' ? 'en-US' : 'id-ID')} ${
+                                    language === 'en'
+                                      ? msg.tokens === 1
+                                        ? 'token'
+                                        : 'tokens'
+                                      : 'token'
+                                  }`
                                 : undefined
                             }
                             costText={msg.costIdr ? formatIDR(msg.costIdr) : undefined}
@@ -2311,7 +2634,7 @@ export function CerraAIView({
                           className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium text-[#0D1F18] transition-colors hover:bg-[#F7F7FF]"
                         >
                           <Paperclip className="h-4 w-4 text-[#064734]" />
-                          <span className="flex-1">File</span>
+                          <span className="flex-1">{language === 'en' ? 'File' : 'Berkas'}</span>
                         </button>
                         <button
                           type="button"
@@ -2326,7 +2649,9 @@ export function CerraAIView({
                           }`}
                         >
                           <Globe className="h-4 w-4 text-[#064734]" />
-                          <span className="flex-1">Deep Research</span>
+                          <span className="flex-1">
+                            {language === 'en' ? 'Deep Research' : 'Riset Mendalam'}
+                          </span>
                           {deepResearch && <Check className="h-3.5 w-3.5 text-[#064734]" />}
                         </button>
 
@@ -2334,11 +2659,36 @@ export function CerraAIView({
 
                         {(
                           [
-                            { key: 'image' as const, label: 'Buat Gambar', Icon: ImageIcon, soon: false },
-                            { key: 'video' as const, label: 'Buat Video', Icon: Film, soon: true },
-                            { key: 'transcribe' as const, label: 'Buat Transcribe', Icon: Mic, soon: true },
-                            { key: 'music' as const, label: 'Buat Music', Icon: Music, soon: true },
-                            { key: 'speech' as const, label: 'Buat Suara', Icon: AudioLines, soon: false },
+                            {
+                              key: 'image' as const,
+                              label: language === 'en' ? 'Create Image' : 'Buat Gambar',
+                              Icon: ImageIcon,
+                              soon: false,
+                            },
+                            {
+                              key: 'video' as const,
+                              label: language === 'en' ? 'Create Video' : 'Buat Video',
+                              Icon: Film,
+                              soon: true,
+                            },
+                            {
+                              key: 'transcribe' as const,
+                              label: language === 'en' ? 'Transcribe Audio' : 'Transkripsi Audio',
+                              Icon: Mic,
+                              soon: true,
+                            },
+                            {
+                              key: 'music' as const,
+                              label: language === 'en' ? 'Create Music' : 'Buat Musik',
+                              Icon: Music,
+                              soon: true,
+                            },
+                            {
+                              key: 'speech' as const,
+                              label: language === 'en' ? 'Create Voice' : 'Buat Suara',
+                              Icon: AudioLines,
+                              soon: false,
+                            },
                           ] as const
                         ).map(({ key, label, Icon, soon }) => {
                           const active = !soon && toolMode === key;
@@ -2368,7 +2718,7 @@ export function CerraAIView({
                               <span className="flex-1 truncate">{label}</span>
                               {soon ? (
                                 <span className="shrink-0 rounded-md bg-[#E2E4EC]/80 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-[#52605A]">
-                                  soon
+                                  {language === 'en' ? 'Soon' : 'Segera'}
                                 </span>
                               ) : active ? (
                                 <Check className="h-3.5 w-3.5 text-[#064734]" />
@@ -2400,7 +2750,7 @@ export function CerraAIView({
                           <span className="truncate">{cleanModelName(selectedModel.name)}</span>
                           {selectedModel.status === 'maintenance' && (
                             <span className="shrink-0 rounded-full bg-amber-100 px-1.5 py-0.5 text-[9px] font-semibold text-amber-800">
-                              Maintenance
+                              {language === 'en' ? 'Maintenance' : 'Pemeliharaan'}
                             </span>
                           )}
                         </>
@@ -2472,7 +2822,7 @@ export function CerraAIView({
                                         </p>
                                         {isMaint && (
                                           <span className="shrink-0 rounded-full bg-amber-100 px-1.5 py-0.5 text-[9px] font-semibold text-amber-800">
-                                            Maintenance
+                                            {language === 'en' ? 'Maintenance' : 'Pemeliharaan'}
                                           </span>
                                         )}
                                       </div>
@@ -2506,9 +2856,13 @@ export function CerraAIView({
                       title={
                         language === 'en'
                           ? 'Deep Research active (click to turn off)'
-                          : 'Deep Research aktif (klik untuk matikan)'
+                          : 'Riset Mendalam aktif (klik untuk mematikan)'
                       }
-                      aria-label="Toggle Deep Research off"
+                      aria-label={
+                        language === 'en'
+                          ? 'Turn off Deep Research'
+                          : 'Matikan Riset Mendalam'
+                      }
                       className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[#064734]/30 bg-[#E6F0EC] text-[#064734] transition-all duration-150 hover:bg-[#064734] hover:text-[#F7F7FF] active:scale-95"
                     >
                       <Globe className="h-4 w-4" />
@@ -2601,6 +2955,13 @@ export function CerraAIView({
           </div>,
           document.body
         )}
+      <WebSearchSourcesSheet
+        open={Boolean(sourcesSheetTarget)}
+        onClose={() => setSourcesSheetTarget(null)}
+        sources={sourcesSheetTarget?.sources ?? []}
+        queries={sourcesSheetTarget?.queries ?? []}
+        language={language}
+      />
     </div>
   );
 }

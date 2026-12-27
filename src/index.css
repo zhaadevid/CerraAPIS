@@ -390,6 +390,10 @@ html[data-theme="dark"] .border-\[\#ECEEF3\],
 html[data-theme="dark"] .border-\[\#D4D9D6\]\/90 {
   border-color: #1E322B !important;
 }
+html[data-theme="dark"] .bg-\[\#E2E4EC\],
+html[data-theme="dark"] .bg-\[\#D4D9D6\] {
+  background-color: #243C33 !important;
+}
 html[data-theme="dark"] .text-\[\#0D1F18\] {
   color: #EEF4F1 !important;
 }
@@ -896,3 +900,51 @@ html[data-theme="dark"] .cerra-404-caustic-stop-3 { stop-color: #10b981; stop-op
   animation: cerraGreenShimmerSweep 4.2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
 }
 
+/* Post-reveal shimmer sweep for LandingPage hero headline */
+@keyframes cerraHeroWordShimmer {
+  0% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: -100% 50%;
+  }
+}
+
+.cerra-hero-shimmer-text {
+  background-image: linear-gradient(
+    110deg,
+    #0D1F18 0%,
+    #0D1F18 34%,
+    #10B981 48%,
+    #34D399 52%,
+    #0D1F18 66%,
+    #0D1F18 100%
+  );
+  background-size: 260% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  color: transparent;
+  animation: cerraHeroWordShimmer 3.8s ease-in-out infinite;
+}
+
+html[data-theme="dark"] .cerra-hero-shimmer-text {
+  background-image: linear-gradient(
+    110deg,
+    #EEF4F1 0%,
+    #EEF4F1 34%,
+    #6EE7B7 48%,
+    #A7F3D0 52%,
+    #EEF4F1 66%,
+    #EEF4F1 100%
+  );
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cerra-hero-shimmer-text {
+    animation: none;
+    background-image: none;
+    -webkit-text-fill-color: currentColor;
+    color: inherit;
+  }
+}

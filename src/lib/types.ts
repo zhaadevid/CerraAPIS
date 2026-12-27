@@ -98,6 +98,15 @@ export interface CitationSource {
   title?: string;
   domain: string;
   favicon?: string;
+  snippet?: string;
+  verified?: boolean;
+}
+
+export interface SearchTrace {
+  queries: string[];
+  sources: CitationSource[];
+  durationMs?: number;
+  status?: 'running' | 'done';
 }
 
 export type AiToolMode = 'chat' | 'image' | 'video' | 'speech' | 'transcribe' | 'music';
@@ -130,6 +139,7 @@ export interface ChatMessage {
   costIdr?: number;
   reasoning?: string;
   sources?: CitationSource[];
+  search?: SearchTrace;
   attachments?: ChatAttachmentMeta[];
   media?: ChatMediaAttachment;
   mediaLoading?: 'image' | 'video' | 'audio' | 'music' | 'transcribe';

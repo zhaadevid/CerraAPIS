@@ -988,7 +988,7 @@ function deriveCapabilities(opts: {
   if (opts.inputModalities.includes('text') || opts.outputModalities.includes('text')) {
     caps.add('chat');
   }
-  if (opts.vision || opts.inputModalities.includes('image') || opts.outputModalities.includes('image')) {
+  if (opts.vision || opts.inputModalities.includes('image')) {
     caps.add('vision');
   }
   if (opts.inputModalities.includes('video') || opts.outputModalities.includes('video')) {
@@ -1000,8 +1000,12 @@ function deriveCapabilities(opts: {
   if (opts.reasoning || /r1|reason|think|intellect/i.test(lower)) {
     caps.add('reasoning');
   }
-  if (/coder|codestral|\bcode\b/i.test(lower)) {
+  if (/coder|codestral|devstral|starcoder|codellama|\bcode\b/i.test(lower)) {
     caps.add('code');
+  }
+  if (/tts|text-to-speech|elevenlabs|fish-audio|kokoro|playht|piper/i.test(lower)) {
+    caps.add('tts');
+    caps.add('audio');
   }
   if (opts.tools) {
     caps.add('tools');
@@ -1992,7 +1996,15 @@ async function persistWalletForContext(ctx: ResolvedWalletContext, nextWallet: W
       telegram_verified_at: normalized.telegramVerifiedAt,
     });
     if (updated) {
-      return supabaseRowToWalletState(updated, []);
+      const mapped = supabaseRowToWalletState(updated, []);
+      return {
+        ...mapped,
+        deposits: normalized.deposits.length > 0 ? normalized.deposits : mapped.deposits,
+        creditedTransactionIds:
+          normalized.creditedTransactionIds.length > 0
+            ? normalized.creditedTransactionIds
+            : mapped.creditedTransactionIds,
+      };
     }
   }
 
@@ -2690,7 +2702,7 @@ async function fetchAllFreeModels(): Promise<CerraModel[]> {
   await hydrateCustomProvidersFromSupabase();
   const now = Date.now();
   if (cachedAt > 0 && now - cachedAt < CACHE_TTL_MS) {
-    // Keep runtime maintenance flags live and enforce strict free/paid tiers only
+    // Keep runtime maintenance flags live and honor Admin-configured free/paid tier directly
     return cachedModels
       .filter(
         (m) =>
@@ -2699,14 +2711,7 @@ async function fetchAllFreeModels(): Promise<CerraModel[]> {
           (m.tier === 'free' || m.tier === 'paid')
       )
       .map((m) => {
-        const forcedFree =
-          m.tier !== 'paid' &&
-          isAlwaysFreeFamily(m.id, m.name, m.group);
-        const strictTier: 'free' | 'paid' = forcedFree
-          ? 'free'
-          : m.tier === 'paid'
-          ? 'paid'
-          : 'free';
+        const strictTier: 'free' | 'paid' = m.tier === 'paid' ? 'paid' : 'free';
         const rt = getRuntimeMaintenanceUntil(m.id);
         return {
           ...m,
@@ -2728,14 +2733,7 @@ async function fetchAllFreeModels(): Promise<CerraModel[]> {
 
   for (const m of customModels) {
     if (isBlockedModel(m.id, m.name)) continue;
-    const forcedFree =
-      m.tier !== 'paid' &&
-      isAlwaysFreeFamily(m.id, m.name, m.group);
-    const strictTier: 'free' | 'paid' = forcedFree
-      ? 'free'
-      : m.tier === 'paid'
-      ? 'paid'
-      : 'free';
+    const strictTier: 'free' | 'paid' = m.tier === 'paid' ? 'paid' : 'free';
     const dupKeys = getModelDuplicateKeys({ id: m.id, upstreamId: m.upstreamId });
     if (dupKeys.some((k) => seenDupKeys.has(k))) continue;
     for (const k of dupKeys) seenDupKeys.add(k);
@@ -6823,6 +6821,7 @@ app.get('/api/admin/promos', async (req, res) => {
 app.post('/api/admin/promos', async (req, res) => {
   const session = requireAdminSession(req, res);
   if (!session) return;
+  if (!assertSameOriginAdminRequest(req, res)) return;
 
   const rawCode = typeof req.body?.code === 'string' ? req.body.code.trim().toUpperCase() : '';
   if (!rawCode || rawCode.length < 2 || rawCode.length > 40 || !/^[A-Z0-9_-]+$/.test(rawCode)) {
@@ -6932,6 +6931,7 @@ app.post('/api/admin/promos', async (req, res) => {
 app.patch('/api/admin/promos/:code', async (req, res) => {
   const session = requireAdminSession(req, res);
   if (!session) return;
+  if (!assertSameOriginAdminRequest(req, res)) return;
 
   const code = String(req.params.code || '').trim().toUpperCase();
   if (!code || !/^[A-Z0-9_-]{2,40}$/.test(code)) {
@@ -6980,6 +6980,7 @@ app.patch('/api/admin/promos/:code', async (req, res) => {
 app.delete('/api/admin/promos/:code', async (req, res) => {
   const session = requireAdminSession(req, res);
   if (!session) return;
+  if (!assertSameOriginAdminRequest(req, res)) return;
 
   const code = String(req.params.code || '').trim().toUpperCase();
   if (!code || !/^[A-Z0-9_-]{2,40}$/.test(code)) {
@@ -7290,7 +7291,9 @@ function normalizeStoredCustomProvider(item: StoredCustomProvider): StoredCustom
         .map((m) => {
           const rawUpstream =
             typeof m.upstreamId === 'string' && m.upstreamId.trim() ? m.upstreamId.trim() : m.id.trim();
-          const cleanId = strictTier === 'free' ? stripFreeSuffix(rawUpstream) : m.id.trim();
+          const modelTier: 'paid' | 'free' =
+            m.tier === 'paid' ? 'paid' : m.tier === 'free' ? 'free' : strictTier;
+          const cleanId = stripFreeSuffix(rawUpstream) || stripFreeSuffix(m.id.trim());
           const cleanName = cleanDisplayName(m.name || cleanId).replace(/:free\b/gi, '').trim() || cleanId;
           const resolvedGroup = normalizeGroupSlug(m.group || m.provider || item.name, rawUpstream);
           const adminStatus: 'active' | 'nonactive' =
@@ -7306,10 +7309,10 @@ function normalizeStoredCustomProvider(item: StoredCustomProvider): StoredCustom
             upstreamId: rawUpstream,
             source: 'custom' as const,
             customProviderId: item.id,
-            tier: strictTier,
+            tier: modelTier,
             adminStatus,
-            inputPrice: strictTier === 'free' ? '0' : m.inputPrice || '0',
-            outputPrice: strictTier === 'free' ? '0' : m.outputPrice || '0',
+            inputPrice: m.inputPrice || '0',
+            outputPrice: m.outputPrice || '0',
           };
         })
     : [];
@@ -7476,7 +7479,9 @@ function getEnabledCustomProviderModels(): CerraModel[] {
     for (const m of prov.importedModels) {
       if (m.adminStatus === 'nonactive' || (m.status as string) === 'nonactive') continue;
       const rawUpstream = typeof m.upstreamId === 'string' && m.upstreamId.trim() ? m.upstreamId.trim() : m.id.trim();
-      const cleanId = prov.tier === 'free' ? stripFreeSuffix(m.id) : m.id;
+      const modelTier: 'paid' | 'free' =
+        m.tier === 'paid' ? 'paid' : m.tier === 'free' ? 'free' : prov.tier;
+      const cleanId = stripFreeSuffix(m.id);
       const resolvedGroup = normalizeGroupSlug(m.group || m.provider || prov.name, rawUpstream);
       out.push({
         ...m,
@@ -7486,10 +7491,10 @@ function getEnabledCustomProviderModels(): CerraModel[] {
         upstreamId: rawUpstream,
         source: 'custom',
         customProviderId: prov.id,
-        tier: prov.tier,
+        tier: modelTier,
         adminStatus: 'active',
-        inputPrice: prov.tier === 'free' ? '0' : m.inputPrice || '0',
-        outputPrice: prov.tier === 'free' ? '0' : m.outputPrice || '0',
+        inputPrice: modelTier === 'free' ? '0' : m.inputPrice || '0',
+        outputPrice: modelTier === 'free' ? '0' : m.outputPrice || '0',
         status: getRuntimeMaintenanceUntil(cleanId) || getRuntimeMaintenanceUntil(rawUpstream) ? 'maintenance' : 'active',
         maintenanceUntil: getRuntimeMaintenanceUntil(cleanId) ?? getRuntimeMaintenanceUntil(rawUpstream) ?? null,
       });
@@ -7558,16 +7563,20 @@ function toPublicCustomProvider(prov: StoredCustomProvider) {
     detectedCapabilities: Object.entries(capCounts)
       .sort((a, b) => b[1] - a[1])
       .map(([name, count]) => ({ name, count })),
-    sampleModels: (prov.importedModels || []).slice(0, 25).map((m) => ({
-      id: m.id,
-      name: m.name,
-      tier: prov.tier,
-      status: m.adminStatus === 'nonactive' ? ('nonactive' as const) : ('active' as const),
-      capabilities: m.capabilities,
-      contextLength: m.contextLength,
-      inputPrice: prov.tier === 'free' ? '0' : m.inputPrice || '0',
-      outputPrice: prov.tier === 'free' ? '0' : m.outputPrice || '0',
-    })),
+    sampleModels: (prov.importedModels || []).slice(0, 25).map((m) => {
+      const mTier: 'paid' | 'free' =
+        m.tier === 'paid' ? 'paid' : m.tier === 'free' ? 'free' : prov.tier;
+      return {
+        id: m.id,
+        name: m.name,
+        tier: mTier,
+        status: m.adminStatus === 'nonactive' ? ('nonactive' as const) : ('active' as const),
+        capabilities: m.capabilities,
+        contextLength: m.contextLength,
+        inputPrice: mTier === 'free' ? '0' : m.inputPrice || '0',
+        outputPrice: mTier === 'free' ? '0' : m.outputPrice || '0',
+      };
+    }),
   };
 }
 
@@ -7604,6 +7613,8 @@ function buildAdminModelsList() {
         m.adminStatus === 'nonactive' || (m.status as string) === 'nonactive'
           ? 'nonactive'
           : 'active';
+      const modelTier: 'paid' | 'free' =
+        m.tier === 'paid' ? 'paid' : m.tier === 'free' ? 'free' : prov.tier;
       items.push({
         id: m.id,
         upstreamId: m.upstreamId || m.id,
@@ -7616,13 +7627,13 @@ function buildAdminModelsList() {
         providerStatus: provStatus,
         sourceGroupKey: sourceGroup.key,
         sourceGroupLabel: sourceGroup.label,
-        tier: prov.tier,
+        tier: modelTier,
         status: modelStatus,
         effectivelyLive: provStatus === 'active' && modelStatus === 'active',
-        contextLength: m.contextLength || 32768,
+        contextLength: m.contextLength || 128000,
         maxOutputTokens: m.maxOutputTokens ?? null,
-        inputPrice: prov.tier === 'free' ? '0' : m.inputPrice || '0',
-        outputPrice: prov.tier === 'free' ? '0' : m.outputPrice || '0',
+        inputPrice: modelTier === 'free' ? '0' : m.inputPrice || '0',
+        outputPrice: modelTier === 'free' ? '0' : m.outputPrice || '0',
         capabilities: Array.isArray(m.capabilities) ? m.capabilities : ['chat'],
         created: Number(m.created) || 0,
       });
@@ -7678,6 +7689,15 @@ function buildCustomChatEndpoint(baseUrl: string): string {
   return `${clean}/v1/chat/completions`;
 }
 
+function buildCandidateCustomChatEndpoints(baseUrl: string): string[] {
+  const clean = baseUrl.replace(/\/+$/, '');
+  const primary = buildCustomChatEndpoint(clean);
+  if (/\/chat\/completions$/i.test(clean)) return [clean];
+  const alt = `${clean}/chat/completions`;
+  const altV1 = `${clean}/v1/chat/completions`;
+  return Array.from(new Set([primary, alt, altV1]));
+}
+
 function buildCustomImagesEndpoint(baseUrl: string): string {
   const clean = baseUrl.replace(/\/+$/, '');
   if (/\/images\/generations$/i.test(clean)) return clean;
@@ -7690,6 +7710,270 @@ function buildCustomAudioSpeechEndpoint(baseUrl: string): string {
   if (/\/audio\/speech$/i.test(clean)) return clean;
   if (/\/v\d+(beta)?$/i.test(clean)) return `${clean}/audio/speech`;
   return `${clean}/v1/audio/speech`;
+}
+
+async function fetchWithSafeProviderRedirects(
+  initialUrl: string,
+  init: RequestInit,
+  maxHops = 4
+): Promise<Response> {
+  let currentUrl = initialUrl;
+  let currentMethod = (init.method || 'GET').toUpperCase();
+  let currentBody = init.body;
+  let currentHeaders: Record<string, string> = {};
+  if (init.headers && typeof init.headers === 'object' && !Array.isArray(init.headers)) {
+    for (const [k, v] of Object.entries(init.headers as Record<string, string>)) {
+      if (typeof v === 'string') currentHeaders[k] = v;
+    }
+  }
+
+  for (let hop = 0; hop <= maxHops; hop += 1) {
+    const res = await fetch(currentUrl, {
+      ...init,
+      method: currentMethod,
+      body: currentMethod === 'GET' || currentMethod === 'HEAD' ? undefined : currentBody,
+      headers: currentHeaders,
+      redirect: 'manual',
+    });
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location');
+      if (!location || hop >= maxHops) {
+        return res;
+      }
+      let nextUrlObj: URL;
+      let prevUrlObj: URL;
+      try {
+        prevUrlObj = new URL(currentUrl);
+        nextUrlObj = new URL(location, currentUrl);
+      } catch {
+        throw new Error('URL redirect provider tidak valid.');
+      }
+      const check = await validateProviderBaseUrl(nextUrlObj.toString());
+      if (!check.ok) {
+        throw new Error(check.error || 'Redirect provider ditolak demi keamanan.');
+      }
+      if (nextUrlObj.hostname !== prevUrlObj.hostname) {
+        const sanitizedHeaders: Record<string, string> = {};
+        for (const [k, v] of Object.entries(currentHeaders)) {
+          const kl = k.toLowerCase();
+          if (kl === 'authorization' || kl === 'x-api-key' || kl === 'api-key') continue;
+          sanitizedHeaders[k] = v;
+        }
+        currentHeaders = sanitizedHeaders;
+      }
+      if (res.status === 303 && currentMethod !== 'GET' && currentMethod !== 'HEAD') {
+        currentMethod = 'GET';
+        currentBody = undefined;
+      }
+      await res.body?.cancel().catch(() => {});
+      currentUrl = nextUrlObj.toString();
+      continue;
+    }
+
+    return res;
+  }
+
+  throw new Error('Terlalu banyak pengalihan URL dari provider.');
+}
+
+function stripElicitationTags(raw: string): string {
+  if (!raw) return '';
+  return raw
+    .replace(/<ElicitationsGroup\b[^>]*>[\s\S]*?<\/ElicitationsGroup>/gi, '')
+    .replace(/<\/?ElicitationsGroup\b[^>]*>/gi, '')
+    .replace(/<Elicitation\b[^>]*\/?>(?:[\s\S]*?<\/Elicitation>)?/gi, '')
+    .replace(/<\/Elicitation>/gi, '')
+    .replace(/\n{3,}/g, '\n\n');
+}
+
+function createElicitationStreamFilter() {
+  let pending = '';
+  let insideTagBlock: 'group' | 'single' | null = null;
+  const PREFIX_TARGETS = ['<elicitationsgroup', '<elicitation', '</elicitationsgroup', '</elicitation'];
+  const MAX_TAG_BUFFER = 24_000;
+
+  const findPartialTailPrefix = (str: string): number => {
+    const tailLen = Math.min(str.length, 24);
+    const startSearch = str.length - tailLen;
+    for (let i = startSearch; i < str.length; i += 1) {
+      if (str[i] !== '<') continue;
+      const frag = str.slice(i).toLowerCase();
+      if (PREFIX_TARGETS.some((target) => target.startsWith(frag))) {
+        return i;
+      }
+    }
+    return -1;
+  };
+
+  const push = (chunk: string): string => {
+    if (!chunk) return '';
+    pending += chunk;
+    let out = '';
+
+    while (pending.length > 0) {
+      if (insideTagBlock === 'group') {
+        const lower = pending.toLowerCase();
+        const closeIdx = lower.indexOf('</elicitationsgroup>');
+        if (closeIdx !== -1) {
+          pending = pending.slice(closeIdx + '</elicitationsgroup>'.length);
+          insideTagBlock = null;
+          continue;
+        }
+        if (pending.length > MAX_TAG_BUFFER) {
+          pending = '';
+          insideTagBlock = null;
+        }
+        break;
+      }
+
+      if (insideTagBlock === 'single') {
+        const lower = pending.toLowerCase();
+        const closeTagEnd = lower.indexOf('</elicitation>');
+        const selfCloseIdx = pending.indexOf('/>');
+        const gtIdx = pending.indexOf('>');
+        if (closeTagEnd !== -1) {
+          pending = pending.slice(closeTagEnd + '</elicitation>'.length);
+          insideTagBlock = null;
+          continue;
+        }
+        if (selfCloseIdx !== -1 && (gtIdx === -1 || selfCloseIdx < gtIdx)) {
+          pending = pending.slice(selfCloseIdx + 2);
+          insideTagBlock = null;
+          continue;
+        }
+        if (pending.length > MAX_TAG_BUFFER) {
+          pending = '';
+          insideTagBlock = null;
+        }
+        break;
+      }
+
+      const lower = pending.toLowerCase();
+      const groupIdx = lower.indexOf('<elicitationsgroup');
+      const singleIdx = lower.indexOf('<elicitation');
+      const closeGroupIdx = lower.indexOf('</elicitationsgroup>');
+      const closeSingleIdx = lower.indexOf('</elicitation>');
+
+      const candidates = [
+        { idx: groupIdx, kind: 'group' as const },
+        { idx: singleIdx, kind: 'single' as const },
+        { idx: closeGroupIdx, kind: 'closeGroup' as const },
+        { idx: closeSingleIdx, kind: 'closeSingle' as const },
+      ].filter((c) => c.idx !== -1);
+
+      if (candidates.length > 0) {
+        candidates.sort((a, b) => a.idx - b.idx);
+        const first = candidates[0];
+        if (first.idx > 0) {
+          out += pending.slice(0, first.idx);
+          pending = pending.slice(first.idx);
+        }
+        if (first.kind === 'group') {
+          insideTagBlock = 'group';
+          continue;
+        }
+        if (first.kind === 'single') {
+          insideTagBlock = 'single';
+          continue;
+        }
+        if (first.kind === 'closeGroup') {
+          pending = pending.slice('</elicitationsgroup>'.length);
+          continue;
+        }
+        pending = pending.slice('</elicitation>'.length);
+        continue;
+      }
+
+      const partialIdx = findPartialTailPrefix(pending);
+      if (partialIdx !== -1) {
+        out += pending.slice(0, partialIdx);
+        pending = pending.slice(partialIdx);
+        break;
+      }
+
+      out += pending;
+      pending = '';
+    }
+
+    return out;
+  };
+
+  const flush = (): string => {
+    if (!pending) return '';
+    if (insideTagBlock) {
+      pending = '';
+      insideTagBlock = null;
+      return '';
+    }
+    const rem = stripElicitationTags(pending);
+    pending = '';
+    return rem;
+  };
+
+  return { push, flush };
+}
+
+function mergeChatMessageContent(prev: unknown, next: unknown): unknown {
+  if (typeof prev === 'string' && typeof next === 'string') {
+    if (!prev.trim()) return next;
+    if (!next.trim()) return prev;
+    return `${prev}\n\n${next}`;
+  }
+  const toParts = (val: unknown): Array<Record<string, unknown>> => {
+    if (Array.isArray(val)) return val as Array<Record<string, unknown>>;
+    if (typeof val === 'string' && val.trim()) return [{ type: 'text', text: val }];
+    return [];
+  };
+  return [...toParts(prev), ...toParts(next)];
+}
+
+function normalizeUpstreamChatMessages(
+  rawMessages: Array<{ role: string; content: unknown }>
+): Array<{ role: string; content: unknown }> {
+  const out: Array<{ role: string; content: unknown }> = [];
+  for (const msg of rawMessages) {
+    if (!msg || typeof msg.role !== 'string') continue;
+    if (typeof msg.content === 'string' && !msg.content.trim()) continue;
+    if (Array.isArray(msg.content) && msg.content.length === 0) continue;
+    const prev = out[out.length - 1];
+    if (prev && prev.role === msg.role && msg.role !== 'tool') {
+      prev.content = mergeChatMessageContent(prev.content, msg.content);
+    } else {
+      out.push({ role: msg.role, content: msg.content });
+    }
+  }
+  return out;
+}
+
+function foldSystemMessagesIntoUser(
+  rawMessages: Array<{ role: string; content: unknown }>
+): Array<{ role: string; content: unknown }> {
+  const systemParts: string[] = [];
+  const rest: Array<{ role: string; content: unknown }> = [];
+  for (const msg of rawMessages) {
+    if (msg.role === 'system' || msg.role === 'developer') {
+      if (typeof msg.content === 'string' && msg.content.trim()) {
+        systemParts.push(msg.content.trim());
+      }
+    } else {
+      rest.push({ ...msg });
+    }
+  }
+  if (systemParts.length === 0) return rawMessages;
+  const sysPrefix = `${systemParts.join('\n\n')}\n\n`;
+  const firstUserIdx = rest.findIndex((m) => m.role === 'user');
+  if (firstUserIdx >= 0) {
+    const target = rest[firstUserIdx];
+    if (typeof target.content === 'string') {
+      target.content = `${sysPrefix}${target.content}`;
+    } else if (Array.isArray(target.content)) {
+      target.content = [{ type: 'text', text: sysPrefix }, ...target.content];
+    }
+  } else {
+    rest.unshift({ role: 'user', content: sysPrefix.trim() });
+  }
+  return normalizeUpstreamChatMessages(rest);
 }
 
 function parseProviderTokenCount(raw: unknown): number {
@@ -7767,8 +8051,8 @@ function convertRawPriceToUsdPerToken(
   } else if (unit === 'per_1k') {
     usdPerToken = parsed.value / 1_000;
   } else {
-    // 'auto' or 'per_token': values >= 0.005 in generic fields are USD per 1M tokens (no model charges >= $5,000/1M)
-    usdPerToken = parsed.value >= 0.005 ? parsed.value / 1_000_000 : parsed.value;
+    // 'auto' or 'per_token': values >= 0.001 in generic fields are USD per 1M tokens (even $100/1M is only $0.0001/token)
+    usdPerToken = parsed.value >= 0.001 ? parsed.value / 1_000_000 : parsed.value;
   }
 
   return {
@@ -7809,8 +8093,11 @@ function extractCustomModelMetadata(
     rawItem.max_input_tokens,
     rawItem.inputTokenLimit,
     rawItem.input_token_limit,
+    rawItem.n_ctx,
     topProv.context_length,
     topProv.context_window,
+    topProv.max_input_tokens,
+    modelInfo.context_length,
     modelInfo.max_input_tokens,
     modelInfo.max_tokens,
     limits.context,
@@ -7821,6 +8108,7 @@ function extractCustomModelMetadata(
     params.context_length,
     rawItem.ctxNum,
     rawItem.context,
+    rawItem.max_tokens,
   ];
   let contextLength = 0;
   for (const cand of ctxCandidates) {
@@ -8038,23 +8326,39 @@ function autoDetectCustomModel(
     (typeof rawItem.owned_by === 'string' && rawItem.owned_by.trim()) ||
     (rawId.includes('/') ? rawId.split('/')[0] : prov.name);
   const group = normalizeGroupSlug(ownedBy, rawId);
-  const lower = `${rawId} ${name} ${typeof rawItem.description === 'string' ? rawItem.description : ''}`.toLowerCase();
+  // Scan strictly model ID and display name for heuristic detection — never prose description (prevents false capabilities)
+  const lower = `${rawId} ${name}`.toLowerCase();
 
   const arch =
     rawItem.architecture && typeof rawItem.architecture === 'object'
       ? (rawItem.architecture as Record<string, unknown>)
       : {};
+  const modelInfoObj =
+    rawItem.model_info && typeof rawItem.model_info === 'object'
+      ? (rawItem.model_info as Record<string, unknown>)
+      : {};
   const inputSet = new Set<string>();
   const outputSet = new Set<string>();
 
-  const archInputs = Array.isArray(arch.input_modalities) ? arch.input_modalities : [];
-  const archOutputs = Array.isArray(arch.output_modalities) ? arch.output_modalities : [];
-  for (const mod of archInputs) {
-    if (typeof mod === 'string' && mod.trim()) inputSet.add(mod.trim().toLowerCase());
-  }
-  for (const mod of archOutputs) {
-    if (typeof mod === 'string' && mod.trim()) outputSet.add(mod.trim().toLowerCase());
-  }
+  const collectModalities = (source: unknown, target: Set<string>) => {
+    if (!Array.isArray(source)) return;
+    for (const mod of source) {
+      if (typeof mod === 'string' && mod.trim()) {
+        const cleanMod = mod.trim().toLowerCase();
+        if (cleanMod === 'file' || cleanMod === 'pdf' || cleanMod === 'document') {
+          target.add('file');
+        } else {
+          target.add(cleanMod);
+        }
+      }
+    }
+  };
+  collectModalities(arch.input_modalities, inputSet);
+  collectModalities(rawItem.input_modalities, inputSet);
+  collectModalities(modelInfoObj.input_modalities, inputSet);
+  collectModalities(arch.output_modalities, outputSet);
+  collectModalities(rawItem.output_modalities, outputSet);
+  collectModalities(modelInfoObj.output_modalities, outputSet);
 
   const modalityStr = [
     typeof arch.modality === 'string' ? arch.modality : '',
@@ -8069,30 +8373,47 @@ function autoDetectCustomModel(
     if (left.includes('image')) inputSet.add('image');
     if (left.includes('audio')) inputSet.add('audio');
     if (left.includes('video')) inputSet.add('video');
+    if (left.includes('file')) inputSet.add('file');
     if (right.includes('text')) outputSet.add('text');
     if (right.includes('image')) outputSet.add('image');
     if (right.includes('audio')) outputSet.add('audio');
     if (right.includes('video')) outputSet.add('video');
+  } else if (modalityStr.trim()) {
+    if (modalityStr.includes('text')) {
+      inputSet.add('text');
+      outputSet.add('text');
+    }
+    if (modalityStr.includes('image') || modalityStr.includes('vision')) {
+      inputSet.add('image');
+    }
+    if (modalityStr.includes('audio')) inputSet.add('audio');
+    if (modalityStr.includes('video')) inputSet.add('video');
   }
 
+  const supportedParams = Array.isArray(rawItem.supported_parameters)
+    ? rawItem.supported_parameters
+        .filter((p): p is string => typeof p === 'string')
+        .map((p) => p.trim().toLowerCase())
+    : [];
+
+  const isEmbeddingOnly = /embed|embedding|rerank|bge-|e5-/i.test(lower);
   const hasImageGen =
     outputSet.has('image') ||
-    /dall-e|imagen|flux|stable-diffusion|sdxl|midjourney|image-gen|sensenova|seedream|ideogram|gpt-image/i.test(lower);
+    /dall-e|imagen|flux|stable-diffusion|sdxl|sd3|midjourney|image-gen|seedream|ideogram|gpt-image|recraft/i.test(lower);
   const hasTts =
-    /tts|text-to-speech|speech|elevenlabs|fish-audio|kokoro|playht|piper/i.test(lower);
+    /tts|text-to-speech|elevenlabs|fish-audio|kokoro|playht|piper/i.test(lower);
   const hasAudio =
     hasTts ||
     inputSet.has('audio') ||
     outputSet.has('audio') ||
-    /whisper|audio|transcribe|voice|suno|lyria/i.test(lower);
+    /whisper|transcribe|suno|udio|lyria/i.test(lower);
   const hasVideo =
     inputSet.has('video') ||
     outputSet.has('video') ||
-    /sora|veo|kling|runway|video/i.test(lower);
+    /sora|veo|kling|runway|luma|hailuo|pika|vidu|seedance|wanx|wan-\d/i.test(lower);
   const hasVision =
     inputSet.has('image') ||
-    hasImageGen ||
-    /vision|\bvl\b|-vl-|gpt-4o|gpt-4\.1|gpt-5|claude-3|claude-4|gemini-|pixtral|llava|internvl|qwen.*vl/i.test(lower);
+    /vision|\bvl\b|-vl-|gpt-4o|gpt-4\.1|gpt-4\.5|gpt-5|claude-3|claude-4|gemini-|gemma-3|pixtral|llava|internvl|qwen.*vl|molmo|glm-4v|kimi-vl|grok-2-vision|grok-3|grok-4/i.test(lower);
 
   const rawCaps = rawItem.capabilities;
   const rawCapObj =
@@ -8106,19 +8427,28 @@ function autoDetectCustomModel(
   const detectReasoning =
     Boolean(rawCapObj.reasoning) ||
     rawCapArr.includes('reasoning') ||
-    /\br1\b|\bo1\b|\bo3\b|\bo4\b|reason|think|thinking|deepseek-r|qwq|intellect/i.test(lower);
+    supportedParams.includes('reasoning') ||
+    supportedParams.includes('include_reasoning') ||
+    Boolean(modelInfoObj.supports_reasoning) ||
+    /\br1\b|\bo1\b|\bo3\b|\bo4\b|reason|thinking|-think\b|deepseek-r|qwq|intellect/i.test(lower);
+  const isPureMediaOrEmbed = isEmbeddingOnly || ((hasImageGen || hasTts || hasVideo) && !outputSet.has('text'));
   const detectTools =
     Boolean(rawCapObj.tools) ||
     Boolean(rawCapObj.function_calling) ||
     rawCapArr.includes('tools') ||
-    /gpt-4|gpt-5|claude-|gemini-|mistral|llama-3|deepseek|qwen/i.test(lower);
+    supportedParams.includes('tools') ||
+    supportedParams.includes('tool_choice') ||
+    Boolean(modelInfoObj.supports_function_calling) ||
+    (!isPureMediaOrEmbed && /gpt-4|gpt-5|claude-|gemini-|mistral|llama-3|deepseek|qwen/i.test(lower));
   const detectWebSearch =
     Boolean(rawCapObj.web_search) ||
     rawCapArr.includes('web_search') ||
-    /sonar|perplexity|search/i.test(lower);
+    supportedParams.includes('web_search_options') ||
+    Boolean(modelInfoObj.supports_web_search) ||
+    /sonar|perplexity|online|search/i.test(lower);
 
   if (inputSet.size === 0) inputSet.add('text');
-  if (hasVision && !hasImageGen) inputSet.add('image');
+  if (hasVision) inputSet.add('image');
   if (hasAudio && !hasTts) inputSet.add('audio');
   if (outputSet.size === 0) {
     if (hasImageGen) outputSet.add('image');
@@ -8146,19 +8476,36 @@ function autoDetectCustomModel(
   }
   if (hasAudio) caps.add('audio');
   if (hasVideo) caps.add('video');
+  if (supportedParams.includes('structured_outputs') || supportedParams.includes('response_format')) {
+    caps.add('structured_outputs');
+  }
 
   const meta = extractCustomModelMetadata(rawItem, cachedUsdToIdr);
-  const forcedFree = prov.tier !== 'paid' && isAlwaysFreeFamily(rawId, name, group);
-  const strictTier: 'paid' | 'free' = forcedFree
+  const isTaggedFree = hasFreeTag(rawId);
+  const hasPositiveExplicitPrice =
+    meta.hasExplicitPricing &&
+    (Number(meta.inputPrice) > 0 ||
+      Number(meta.outputPrice) > 0 ||
+      Number(meta.requestPrice || 0) > 0);
+  const hasZeroExplicitPrice =
+    meta.hasExplicitPricing &&
+    Number(meta.inputPrice) === 0 &&
+    Number(meta.outputPrice) === 0 &&
+    !(Number(meta.requestPrice || 0) > 0);
+  const strictTier: 'paid' | 'free' = isTaggedFree
     ? 'free'
+    : hasZeroExplicitPrice
+    ? 'free'
+    : hasPositiveExplicitPrice
+    ? 'paid'
     : prov.tier === 'paid'
     ? 'paid'
     : 'free';
-  const publicId = strictTier === 'free' ? stripFreeSuffix(rawId) : rawId;
+  const publicId = stripFreeSuffix(rawId) || rawId;
   const publicName = name.replace(/:free\b/gi, '').replace(/\(\s*free\s*\)/gi, '').trim() || publicId;
 
   const refMeta =
-    !meta.hasExplicitContext || (strictTier === 'paid' && !meta.hasExplicitPricing)
+    !meta.hasExplicitContext || !meta.hasExplicitPricing
       ? lookupReferenceModelMetadata(rawId, publicId)
       : null;
 
@@ -8169,22 +8516,16 @@ function autoDetectCustomModel(
     : 128000;
   const resolvedMaxOut =
     meta.maxOutputTokens ?? (refMeta?.maxOutputTokens && refMeta.maxOutputTokens > 0 ? refMeta.maxOutputTokens : null);
-  const resolvedInputPrice =
-    strictTier === 'free'
-      ? '0'
-      : meta.hasExplicitPricing
-      ? meta.inputPrice
-      : refMeta?.inputPrice || '0';
-  const resolvedOutputPrice =
-    strictTier === 'free'
-      ? '0'
-      : meta.hasExplicitPricing
-      ? meta.outputPrice
-      : refMeta?.outputPrice || '0';
+  // Preserve underlying extracted/reference pricing in storage even when tier === 'free'
+  // (public APIs expose '0' when free, so toggling Free -> Paid preserves accurate prices)
+  const resolvedInputPrice = meta.hasExplicitPricing
+    ? meta.inputPrice
+    : refMeta?.inputPrice || '0';
+  const resolvedOutputPrice = meta.hasExplicitPricing
+    ? meta.outputPrice
+    : refMeta?.outputPrice || '0';
   const resolvedRequestPrice =
-    strictTier === 'free'
-      ? null
-      : meta.requestPrice ?? (meta.hasExplicitPricing ? null : refMeta?.requestPrice ?? null);
+    meta.requestPrice ?? (meta.hasExplicitPricing ? null : refMeta?.requestPrice ?? null);
 
   const desc =
     typeof rawItem.description === 'string' && rawItem.description.trim()
@@ -8277,7 +8618,7 @@ async function syncCustomProviderModels(
     const registerExistingModelKeys = (m: CerraModel) => {
       for (const key of getModelDuplicateKeys(
         { id: m.id, upstreamId: m.upstreamId, name: m.name },
-        { includeName: true }
+        { includeName: false }
       )) {
         existingMatchKeys.add(key);
       }
@@ -8320,9 +8661,8 @@ async function syncCustomProviderModels(
           };
           applyCustomProviderAuthHeaders(headers, apiKey, scheme);
 
-          const res = await fetch(endpoint, {
+          const res = await fetchWithSafeProviderRedirects(endpoint, {
             method: 'GET',
-            redirect: 'manual',
             headers,
             signal: AbortSignal.timeout(15000),
           });
@@ -8360,7 +8700,7 @@ async function syncCustomProviderModels(
       }
 
       if (hadRedirect) {
-        prov.lastError = 'Endpoint provider mengalihkan URL dan ditolak demi keamanan.';
+        prov.lastError = 'Endpoint provider mengalihkan URL melebihi batas aman.';
         return { ok: false, error: prov.lastError };
       }
 
@@ -8392,7 +8732,7 @@ async function syncCustomProviderModels(
       const needsProviderEnrichment = rawList.some((item) => {
         if (!item || typeof item !== 'object') return false;
         const m = extractCustomModelMetadata(item as Record<string, unknown>, cachedUsdToIdr);
-        return !m.hasExplicitContext || (prov.tier === 'paid' && !m.hasExplicitPricing);
+        return !m.hasExplicitContext || !m.hasExplicitPricing;
       });
 
       if (needsProviderEnrichment && rawList.length > 0) {
@@ -8415,9 +8755,8 @@ async function syncCustomProviderModels(
 
           const settled = await Promise.allSettled(
             siblingUrls.map(async (u) => {
-              const r = await fetch(u, {
+              const r = await fetchWithSafeProviderRedirects(u, {
                 method: 'GET',
-                redirect: 'manual',
                 headers: siblingHeaders,
                 signal: AbortSignal.timeout(4000),
               });
@@ -8425,6 +8764,16 @@ async function syncCustomProviderModels(
               return (await r.json().catch(() => null)) as unknown;
             })
           );
+
+          const registerSiblingRec = (eid: string, rec: Record<string, unknown>) => {
+            if (!eid) return;
+            const canon = canonicalModelKey(eid);
+            for (const k of [eid.toLowerCase(), canon]) {
+              if (k && !siblingMetaById.has(k)) {
+                siblingMetaById.set(k, rec);
+              }
+            }
+          };
 
           for (const resItem of settled) {
             if (resItem.status !== 'fulfilled' || !resItem.value || typeof resItem.value !== 'object') {
@@ -8439,19 +8788,28 @@ async function syncCustomProviderModels(
               ? body.data
               : Array.isArray(body.models)
               ? body.models
-              : [];
-            for (const entry of arr) {
-              if (!entry || typeof entry !== 'object') continue;
-              const rec = entry as Record<string, unknown>;
-              const eid = String(
-                rec.id ?? rec.model ?? rec.model_name ?? rec.name ?? ''
-              ).trim();
-              if (!eid) continue;
-              const canon = canonicalModelKey(eid);
-              for (const k of [eid.toLowerCase(), canon]) {
-                if (k && !siblingMetaById.has(k)) {
-                  siblingMetaById.set(k, rec);
-                }
+              : null;
+
+            if (arr) {
+              for (const entry of arr) {
+                if (!entry || typeof entry !== 'object') continue;
+                const rec = entry as Record<string, unknown>;
+                const eid = String(rec.id ?? rec.model ?? rec.model_name ?? rec.name ?? '').trim();
+                registerSiblingRec(eid, rec);
+              }
+            } else {
+              // Handle dictionary-map responses (e.g. LiteLLM /pricing maps `{ "data": { "gpt-4o": { ... } } }` or `{ "gpt-4o": { ... } }`)
+              const dictObj =
+                body.data && typeof body.data === 'object' && !Array.isArray(body.data)
+                  ? (body.data as Record<string, unknown>)
+                  : body.models && typeof body.models === 'object' && !Array.isArray(body.models)
+                  ? (body.models as Record<string, unknown>)
+                  : body;
+              for (const [keyName, entry] of Object.entries(dictObj)) {
+                if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+                const rec = entry as Record<string, unknown>;
+                const eid = String(rec.id ?? rec.model ?? rec.model_name ?? keyName).trim();
+                registerSiblingRec(eid, rec);
               }
             }
           }
@@ -8461,38 +8819,42 @@ async function syncCustomProviderModels(
       }
 
       const prevStatusByKey = new Map<string, 'active' | 'nonactive'>();
+      const prevTierByKey = new Map<string, 'paid' | 'free'>();
       for (const prevModel of prov.importedModels || []) {
         const prevState: 'active' | 'nonactive' =
           prevModel.adminStatus === 'nonactive' ? 'nonactive' : 'active';
+        const prevTier: 'paid' | 'free' =
+          prevModel.tier === 'paid' ? 'paid' : 'free';
         for (const k of getModelDuplicateKeys(
           { id: prevModel.id, upstreamId: prevModel.upstreamId, name: prevModel.name },
           { includeName: false }
         )) {
           prevStatusByKey.set(k, prevState);
+          prevTierByKey.set(k, prevTier);
         }
       }
 
       const detected: CerraModel[] = [];
       const seenBatchKeys = new Set<string>();
-      let skippedTier = 0;
+      const skippedTier = 0;
       let skippedDuplicates = 0;
 
-      for (const item of rawList) {
+      // Order items gently so if a provider exposes both `:free` and paid for the exact same ID,
+      // the provider's preferred default tier registers first without skipping other unique Free/Paid models.
+      const orderedRawList = [...rawList].sort((a, b) => {
+        const aId = a && typeof a === 'object' ? String((a as Record<string, unknown>).id || '') : '';
+        const bId = b && typeof b === 'object' ? String((b as Record<string, unknown>).id || '') : '';
+        const aFree = hasFreeTag(aId) ? 1 : 0;
+        const bFree = hasFreeTag(bId) ? 1 : 0;
+        if (aFree === bFree) return 0;
+        return prov.tier === 'free' ? bFree - aFree : aFree - bFree;
+      });
+
+      for (const item of orderedRawList) {
         if (!item || typeof item !== 'object') continue;
         const baseRec = item as Record<string, unknown>;
         const rawId = typeof baseRec.id === 'string' ? baseRec.id.trim() : '';
         if (!rawId) continue;
-
-        const isTaggedFree = hasFreeTag(rawId);
-        // Free provider imports ONLY :free tagged models; Paid provider skips :free tagged models
-        if (prov.tier === 'free' && !isTaggedFree) {
-          skippedTier += 1;
-          continue;
-        }
-        if (prov.tier === 'paid' && isTaggedFree) {
-          skippedTier += 1;
-          continue;
-        }
 
         const siblingRec =
           siblingMetaById.get(rawId.toLowerCase()) ||
@@ -8517,7 +8879,7 @@ async function syncCustomProviderModels(
 
         const candidateKeys = getModelDuplicateKeys(
           { id: model.id, upstreamId: rawId, name: model.name },
-          { includeName: true }
+          { includeName: false }
         );
         if (
           candidateKeys.some(
@@ -8531,13 +8893,20 @@ async function syncCustomProviderModels(
         for (const key of candidateKeys) {
           seenBatchKeys.add(key);
         }
-        const preservedStatus = getModelDuplicateKeys(
+        const lookupKeys = getModelDuplicateKeys(
           { id: model.id, upstreamId: rawId, name: model.name },
           { includeName: false }
-        )
+        );
+        const preservedStatus = lookupKeys
           .map((k) => prevStatusByKey.get(k))
           .find((s): s is 'active' | 'nonactive' => Boolean(s));
+        const preservedTier = lookupKeys
+          .map((k) => prevTierByKey.get(k))
+          .find((t): t is 'paid' | 'free' => Boolean(t));
         model.adminStatus = preservedStatus ?? 'active';
+        if (preservedTier) {
+          model.tier = preservedTier;
+        }
         detected.push(model);
       }
 
@@ -8546,14 +8915,10 @@ async function syncCustomProviderModels(
     prov.modelCount = detected.length;
     prov.lastSyncedAt = new Date().toISOString();
     if (detected.length === 0) {
-      if (skippedDuplicates > 0 && prov.tier === 'free') {
-        prov.lastError = `Semua model :free (${skippedDuplicates}) sudah ada di katalog web (tidak diimpor ulang agar tidak dobel).`;
-      } else if (skippedDuplicates > 0) {
-        prov.lastError = `Semua model yang cocok (${skippedDuplicates}) sudah ada di katalog web (tidak diimpor ulang agar tidak dobel).`;
-      } else if (prov.tier === 'free' && skippedTier > 0) {
-        prov.lastError = `Tidak ditemukan model ber-tag :free dari provider ini (${skippedTier} model lain dilewati).`;
+      if (skippedDuplicates > 0) {
+        prov.lastError = `Semua model (${skippedDuplicates}) sudah ada di katalog web (tidak diimpor ulang agar tidak dobel).`;
       } else {
-        prov.lastError = 'Tidak ada model baru yang cocok dari provider.';
+        prov.lastError = 'Tidak ada model yang ditemukan dari provider ini.';
       }
     } else {
       prov.lastError = null;
@@ -9194,6 +9559,80 @@ app.patch('/api/admin/models/status', async (req, res) => {
   res.json({
     ok: true,
     status: nextStatus,
+    provider: toPublicCustomProvider(targetProv),
+    models: buildAdminModelsList(),
+  });
+});
+
+// PATCH /api/admin/models/tier — Toggle an imported model between 'paid' and 'free' and sync catalog
+app.patch('/api/admin/models/tier', async (req, res) => {
+  const session = requireAdminSession(req, res);
+  if (!session) return;
+  if (!assertSameOriginAdminRequest(req, res)) return;
+  await hydrateCustomProvidersFromSupabase();
+
+  const providerId = typeof req.body?.providerId === 'string' ? req.body.providerId.trim() : '';
+  const modelId = typeof req.body?.modelId === 'string' ? req.body.modelId.trim() : '';
+  const nextTierRaw = typeof req.body?.tier === 'string' ? req.body.tier.trim().toLowerCase() : '';
+  if (!providerId || !modelId || (nextTierRaw !== 'paid' && nextTierRaw !== 'free')) {
+    res.status(400).json({ ok: false, error: 'Parameter providerId, modelId, dan tier ("paid"|"free") wajib valid.' });
+    return;
+  }
+  const nextTier: 'paid' | 'free' = nextTierRaw;
+
+  const targetProv = customProvidersStore.find((p) => p.id === providerId);
+  if (!targetProv) {
+    res.status(404).json({ ok: false, error: 'Provider tidak ditemukan.' });
+    return;
+  }
+  const targetModel = (targetProv.importedModels || []).find(
+    (m) => m.id === modelId || m.upstreamId === modelId
+  );
+  if (!targetModel) {
+    res.status(404).json({ ok: false, error: 'Model tidak ditemukan pada provider ini.' });
+    return;
+  }
+
+  targetModel.tier = nextTier;
+  if (nextTier === 'paid') {
+    const hasExistingPrice =
+      Number(targetModel.inputPrice || 0) > 0 ||
+      Number(targetModel.outputPrice || 0) > 0 ||
+      Number(targetModel.requestPrice || 0) > 0;
+    if (!hasExistingPrice) {
+      const refMeta = lookupReferenceModelMetadata(targetModel.upstreamId || targetModel.id, targetModel.id);
+      if (refMeta) {
+        if (refMeta.inputPrice) targetModel.inputPrice = refMeta.inputPrice;
+        if (refMeta.outputPrice) targetModel.outputPrice = refMeta.outputPrice;
+        if (refMeta.requestPrice) targetModel.requestPrice = refMeta.requestPrice;
+      }
+    }
+  }
+
+  if (isSupabaseConfigured()) {
+    const savedSupabase = await upsertSupabaseCustomProvider(targetProv).catch(() => false);
+    if (!savedSupabase) {
+      res.status(500).json({
+        ok: false,
+        error: 'Gagal menyinkronkan status tier model ke database Supabase.',
+      });
+      return;
+    }
+  }
+  try {
+    saveCustomProviders(customProvidersStore);
+  } catch (err) {
+    if (!isSupabaseConfigured()) {
+      res.status(500).json({ ok: false, error: 'Gagal menyimpan tier model.' });
+      return;
+    }
+    console.warn('[AdminModels] Local cache write skipped:', err instanceof Error ? err.message : err);
+  }
+  cachedAt = 0;
+  await fetchAllFreeModels().catch(() => []);
+  res.json({
+    ok: true,
+    tier: nextTier,
     provider: toPublicCustomProvider(targetProv),
     models: buildAdminModelsList(),
   });
@@ -10421,18 +10860,20 @@ async function runImageGeneration(opts: {
   };
   applyCustomProviderAuthHeaders(headers, customTarget.apiKey, customTarget.authScheme);
 
-  const upstreamRes = await fetch(buildCustomImagesEndpoint(customTarget.baseUrl), {
-    method: 'POST',
-    redirect: 'manual',
-    headers,
-    body: JSON.stringify({
-      model: upstreamModel,
-      prompt,
-      size: sizeMap[aspectRatio] || '1024x1024',
-      response_format: 'b64_json',
-    }),
-    signal: AbortSignal.timeout(90_000),
-  });
+  const upstreamRes = await fetchWithSafeProviderRedirects(
+    buildCustomImagesEndpoint(customTarget.baseUrl),
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model: upstreamModel,
+        prompt,
+        size: sizeMap[aspectRatio] || '1024x1024',
+        response_format: 'b64_json',
+      }),
+      signal: AbortSignal.timeout(90_000),
+    }
+  );
   if (!upstreamRes.ok) {
     const errText = await upstreamRes.text().catch(() => '');
     const err = new Error(errText || `Image generation error HTTP ${upstreamRes.status}`) as Error & { status?: number };
@@ -10449,7 +10890,9 @@ async function runImageGeneration(opts: {
     return { url, mimeType, caption: '', b64: first.b64_json };
   }
   if (first?.url) {
-    const fetched = await fetch(first.url, { signal: AbortSignal.timeout(30_000) });
+    const fetched = await fetchWithSafeProviderRedirects(first.url, {
+      signal: AbortSignal.timeout(30_000),
+    });
     if (fetched.ok) {
       const buf = Buffer.from(await fetched.arrayBuffer());
       const mimeType = fetched.headers.get('content-type') || 'image/png';
@@ -10772,12 +11215,15 @@ async function runCustomSpeech(opts: {
   };
   applyCustomProviderAuthHeaders(headers, customTarget.apiKey, customTarget.authScheme);
 
-  const upRes = await fetch(buildCustomAudioSpeechEndpoint(customTarget.baseUrl), {
-    method: 'POST',
-    redirect: 'manual',
-    headers,
-    body: JSON.stringify(bodyPayload),
-  });
+  const upRes = await fetchWithSafeProviderRedirects(
+    buildCustomAudioSpeechEndpoint(customTarget.baseUrl),
+    {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(bodyPayload),
+      signal: AbortSignal.timeout(90_000),
+    }
+  );
 
   if (!upRes.ok) {
     const errText = await upRes.text().catch(() => '');
@@ -11221,6 +11667,7 @@ app.post('/api/chat', async (req, res) => {
   const messagesRaw = Array.isArray(req.body?.messages) ? req.body.messages : [];
   const mode = typeof req.body?.mode === 'string' ? req.body.mode : 'balanced';
   const deepResearch = Boolean(req.body?.deepResearch);
+  const webSearchRequested = Boolean(req.body?.webSearch);
   // Always sync live custom-provider catalog
   await fetchAllFreeModels().catch(() => []);
   const requestedModelRaw =
@@ -11429,7 +11876,12 @@ app.post('/api/chat', async (req, res) => {
   const stripEmojis = (txt: string): string =>
     txt.replace(/[\p{Extended_Pictographic}\p{Emoji_Presentation}\u200D\uFE0F]/gu, '');
 
-  const buildCitation = (urlRaw: string, title?: string) => {
+  const buildCitation = (
+    urlRaw: string,
+    title?: string,
+    snippet?: string,
+    verified = true
+  ) => {
     try {
       const parsed = new URL(urlRaw);
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
@@ -11439,10 +11891,266 @@ app.post('/api/chat', async (req, res) => {
         title: title?.trim() || domain,
         domain,
         favicon: `https://www.google.com/s2/favicons?domain=${encodeURIComponent(domain)}&sz=32`,
+        ...(snippet?.trim() ? { snippet: snippet.trim().slice(0, 260) } : {}),
+        verified,
       };
     } catch {
       return null;
     }
+  };
+
+  const decodeHtmlText = (raw: string): string =>
+    raw
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;|&#x27;|&apos;/gi, "'")
+      .replace(/&#(\d+);/g, (_m, n) => {
+        const code = Number(n);
+        return Number.isFinite(code) ? String.fromCharCode(code) : '';
+      })
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const extractDirectUrls = (text: string): string[] => {
+    const matches = text.match(/https?:\/\/[^\s<>"')\]]+/gi) || [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const raw of matches) {
+      const cleaned = raw.replace(/[.,;:!?]+$/, '');
+      if (!seen.has(cleaned)) {
+        seen.add(cleaned);
+        out.push(cleaned);
+      }
+      if (out.length >= 2) break;
+    }
+    return out;
+  };
+
+  const shouldAutoWebSearch = (text: string): boolean => {
+    const q = text.trim();
+    if (!q || q.length < 4) return false;
+    // Always inspect when user includes a direct URL
+    if (extractDirectUrls(q).length > 0) return true;
+    // Skip short greetings, acknowledgements, or simple casual chat
+    if (
+      /^(halo|hai|hi|hello|hey|yo|p|test|tes|terima kasih|makasih|thanks|thank you|ok|oke|siap|mantap|keren|good|nice|bye|dadah|selamat\s+(?:pagi|siang|sore|malam))\b/i.test(
+        q
+      ) &&
+      q.length < 36
+    ) {
+      return false;
+    }
+    // Skip pure math expressions or direct meta/persona prompts about the assistant
+    if (/^[\d\s+\-*/().=^%]+$/.test(q)) return false;
+    if (/^(siapa\s+kamu|kamu\s+siapa|apa\s+model\s+asli\s*mu|who\s+are\s+you|what\s+model\s+are\s+you)\b/i.test(q)) {
+      return false;
+    }
+    // Skip code blocks / debugging requests unless explicitly asking for web/docs/latest version
+    const looksLikeCodeDump = q.includes('```') || q.length > 420;
+    const explicitWebIntent =
+      /\b(cari(?:kan)?\s+(?:di\s+)?(?:web|internet|google)|search\s+(?:the\s+)?web|web\s+search|versi\s+terbaru|latest\s+version|dokumentasi\s+resmi|official\s+docs|changelog|release\s+notes?)\b/i.test(
+        q
+      );
+    if (looksLikeCodeDump && !explicitWebIntent) return false;
+
+    // Live, factual, current, news, pricing, weather, sports, official & lookup intents (ID + EN)
+    return (
+      explicitWebIntent ||
+      /\b(berita|news|hari\s+ini|today|minggu\s+ini|this\s+week|bulan\s+ini|this\s+month|tahun\s+ini|this\s+year|sekarang|right\s+now|currently|terbaru|terkini|latest|recent|breaking|trending|viral|cuaca|weather|suhu|ramalan|kurs|nilai\s+tukar|exchange\s+rate|harga|price|biaya|tarif|ongkir|saham|stock|ihsg|bursa|crypto|kripto|bitcoin|btc|eth|solana|usd|rupiah|emas|gold|skor|score|klasemen|standings?|jadwal|schedule|hasil\s+(?:pertandingan|pemilu|pilkada|liga|lomba|kualifikasi)|who\s+won|siapa\s+(?:presiden|wakil\s+presiden|ceo|pemenang|juara|gubernur|menteri|pelatih|pemilik|pendiri)|kapan\s+(?:rilis|tayang|mulai|jadwal|buka|tutup)|release\s+date|update\s+terbaru|what\s+happened|kejadian|gempa|banjir|lalu\s+lintas|macet|pengumuman|resmi|official|link|situs|website|referensi|sumber|source|review|spesifikasi|specs?|bandingkan|perbandingan|vs\.?|2024|2025|2026|2027|2028)\b/i.test(
+        q
+      )
+    );
+  };
+
+  const extractSearchQueries = (text: string): string[] => {
+    const cleaned = text
+      .replace(/https?:\/\/[^\s<>"')\]]+/gi, ' ')
+      .replace(/^(tolong\s+)?(cari(?:kan)?(?:\s+info|\s+informasi|\s+data)?\s+(?:di\s+)?(?:web|internet|google)\s*(?:tentang|mengenai)?|search\s+(?:the\s+)?web\s*(?:for)?)\s*/i, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 140);
+    if (!cleaned) return [];
+    const queries = [cleaned];
+    // For deep research with longer prompts, add a focused concise query variant
+    if (deepResearch && cleaned.split(' ').length > 5) {
+      const compact = cleaned
+        .split(' ')
+        .filter((w) => w.length > 2)
+        .slice(0, 6)
+        .join(' ');
+      if (compact && compact.toLowerCase() !== cleaned.toLowerCase()) {
+        queries.push(compact);
+      }
+    }
+    return queries.slice(0, 2);
+  };
+
+  const resolveDuckDuckGoHref = (rawHref: string): string | null => {
+    const unescaped = rawHref.replace(/&amp;/g, '&').trim();
+    if (!unescaped) return null;
+    try {
+      const normalized = unescaped.startsWith('//') ? `https:${unescaped}` : unescaped;
+      const u = new URL(normalized, 'https://html.duckduckgo.com');
+      const uddg = u.searchParams.get('uddg');
+      if (uddg) return uddg;
+      if (u.hostname.endsWith('duckduckgo.com')) return null;
+      return u.toString();
+    } catch {
+      return null;
+    }
+  };
+
+  type LiveSearchSource = {
+    url: string;
+    title: string;
+    domain: string;
+    favicon: string;
+    snippet?: string;
+    verified?: boolean;
+  };
+
+  const searchDuckDuckGoHtml = async (
+    query: string,
+    maxResults: number,
+    parentSignal: AbortSignal
+  ): Promise<LiveSearchSource[]> => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 7000);
+    const onParentAbort = () => ctrl.abort();
+    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    try {
+      const endpoint = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
+      const r = await fetch(endpoint, {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': language === 'en' ? 'en-US,en;q=0.9' : 'id-ID,id;q=0.9,en;q=0.8',
+        },
+        signal: ctrl.signal,
+      });
+      if (!r.ok) return [];
+      const html = (await r.text()).slice(0, 350_000);
+      const linkRe = /<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+      const snippetRe = /<(?:a|div)[^>]*class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/(?:a|div)>/gi;
+      const snippets: string[] = [];
+      let snMatch: RegExpExecArray | null;
+      while ((snMatch = snippetRe.exec(html)) !== null && snippets.length < 16) {
+        snippets.push(decodeHtmlText(snMatch[1]));
+      }
+      const results: LiveSearchSource[] = [];
+      const seenDomains = new Set<string>();
+      let match: RegExpExecArray | null;
+      let idx = 0;
+      while ((match = linkRe.exec(html)) !== null && results.length < maxResults) {
+        const resolvedUrl = resolveDuckDuckGoHref(match[1]);
+        const titleText = decodeHtmlText(match[2]);
+        const snippetText = snippets[idx] || '';
+        idx++;
+        if (!resolvedUrl || !titleText) continue;
+        const built = buildCitation(resolvedUrl, titleText, snippetText, true);
+        if (!built) continue;
+        if (seenDomains.has(built.url)) continue;
+        seenDomains.add(built.url);
+        results.push(built);
+      }
+      return results;
+    } catch {
+      return [];
+    } finally {
+      clearTimeout(timer);
+      parentSignal.removeEventListener('abort', onParentAbort);
+    }
+  };
+
+  const searchWikipediaFallback = async (
+    query: string,
+    maxResults: number,
+    parentSignal: AbortSignal
+  ): Promise<LiveSearchSource[]> => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 5500);
+    const onParentAbort = () => ctrl.abort();
+    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    try {
+      const host = language === 'en' ? 'en.wikipedia.org' : 'id.wikipedia.org';
+      const apiUrl = `https://${host}/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
+        query
+      )}&srlimit=${maxResults}&format=json&utf8=1`;
+      const r = await fetch(apiUrl, {
+        headers: { 'User-Agent': 'CerraAPI/1.0 (https://cerrapi.web.id)' },
+        signal: ctrl.signal,
+      });
+      if (!r.ok) return [];
+      const data = (await r.json().catch(() => ({}))) as {
+        query?: { search?: Array<{ title?: string; snippet?: string; pageid?: number }> };
+      };
+      const items = data.query?.search || [];
+      const out: LiveSearchSource[] = [];
+      for (const it of items) {
+        if (!it.title) continue;
+        const url = `https://${host}/wiki/${encodeURIComponent(it.title.replace(/\s+/g, '_'))}`;
+        const built = buildCitation(url, it.title, decodeHtmlText(it.snippet || ''), true);
+        if (built) out.push(built);
+        if (out.length >= maxResults) break;
+      }
+      return out;
+    } catch {
+      return [];
+    } finally {
+      clearTimeout(timer);
+      parentSignal.removeEventListener('abort', onParentAbort);
+    }
+  };
+
+  const performLiveWebSearch = async (
+    queries: string[],
+    directUrls: string[],
+    parentSignal: AbortSignal,
+    onQuery?: (q: string) => void,
+    onSource?: (src: LiveSearchSource) => void
+  ): Promise<LiveSearchSource[]> => {
+    const merged: LiveSearchSource[] = [];
+    const seenUrl = new Set<string>();
+    const addSource = (src: LiveSearchSource | null | undefined) => {
+      if (!src || seenUrl.has(src.url) || merged.length >= 8) return;
+      seenUrl.add(src.url);
+      merged.push(src);
+      onSource?.(src);
+    };
+
+    for (const url of directUrls) {
+      if (parentSignal.aborted) break;
+      const diag = await inspectWebpageDiagnostics(url);
+      if (!('error' in diag)) {
+        addSource(
+          buildCitation(
+            diag.url || url,
+            diag.title || diag.ogTitle || url,
+            diag.metaDescription || '',
+            true
+          )
+        );
+      }
+    }
+
+    for (const q of queries) {
+      if (parentSignal.aborted || merged.length >= 8) break;
+      onQuery?.(q);
+      const ddg = await searchDuckDuckGoHtml(q, deepResearch ? 6 : 5, parentSignal);
+      for (const s of ddg) addSource(s);
+    }
+
+    if (merged.length === 0 && queries.length > 0 && !parentSignal.aborted) {
+      const wiki = await searchWikipediaFallback(queries[0], 4, parentSignal);
+      for (const s of wiki) addSource(s);
+    }
+
+    return merged;
   };
 
   const isSafePublicUrl = (urlRaw: string): boolean => {
@@ -11586,7 +12294,7 @@ app.post('/api/chat', async (req, res) => {
       return;
     }
 
-    const upstreamUrl = buildCustomChatEndpoint(customTarget.baseUrl);
+    const candidateEndpoints = buildCandidateCustomChatEndpoints(customTarget.baseUrl);
 
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -11595,12 +12303,139 @@ app.post('/api/chat', async (req, res) => {
     res.setHeader('X-Cerra-Billing', 'pay-as-you-go');
     res.flushHeaders?.();
 
+    const upController = new AbortController();
+    const upTimeout = setTimeout(() => upController.abort(), 120_000);
     let clientClosed = false;
     res.on('close', () => {
-      if (!res.writableEnded) clientClosed = true;
+      if (!res.writableEnded) {
+        clientClosed = true;
+        upController.abort();
+      }
     });
 
     try {
+      // Live web search step (runs on explicit webSearch, deepResearch, or live/current-info queries)
+      const directUrls = extractDirectUrls(latestUserText);
+      const searchQueries = extractSearchQueries(latestUserText);
+      const shouldRunWebSearch =
+        (webSearchRequested || deepResearch || shouldAutoWebSearch(latestUserText)) &&
+        (searchQueries.length > 0 || directUrls.length > 0);
+      let webSearchContextBlock = '';
+      let searchSourcesFound: LiveSearchSource[] = [];
+
+      if (shouldRunWebSearch && !clientClosed && !res.writableEnded) {
+        const searchStartMs = Date.now();
+        res.write(
+          `data: ${JSON.stringify({
+            type: 'search_start',
+            queries: searchQueries,
+            text:
+              language === 'en'
+                ? 'Searching the web...'
+                : 'Mencari di web...',
+          })}\n\n`
+        );
+
+        const queueDelay = (ms: number) =>
+          new Promise<void>((resolve) => {
+            if (clientClosed || upController.signal.aborted) {
+              resolve();
+              return;
+            }
+            const t = setTimeout(resolve, ms);
+            upController.signal.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(t);
+                resolve();
+              },
+              { once: true }
+            );
+          });
+
+        let emittedCount = 0;
+        searchSourcesFound = await performLiveWebSearch(
+          searchQueries,
+          directUrls,
+          upController.signal,
+          (q) => {
+            if (!clientClosed && !res.writableEnded) {
+              res.write(
+                `data: ${JSON.stringify({
+                  type: 'search_query',
+                  query: q,
+                  text:
+                    language === 'en'
+                      ? `Searching "${q.slice(0, 48)}"...`
+                      : `Mencari "${q.slice(0, 48)}"...`,
+                })}\n\n`
+              );
+            }
+          },
+          (src) => {
+            if (!clientClosed && !res.writableEnded) {
+              res.write(
+                `data: ${JSON.stringify({
+                  type: 'search_source',
+                  source: src,
+                  activeDomain: src.domain,
+                  activeFavicon: src.favicon,
+                  text:
+                    language === 'en'
+                      ? `Checking ${src.domain}...`
+                      : `Memeriksa ${src.domain}...`,
+                })}\n\n`
+              );
+              emittedCount++;
+            }
+          }
+        );
+
+        // Brief visual cadence when results arrive instantaneously so favicon morph reads cleanly
+        if (emittedCount > 0 && !clientClosed && !upController.signal.aborted) {
+          await queueDelay(Math.min(480, emittedCount * 110));
+        }
+
+        const durationMs = Date.now() - searchStartMs;
+        if (!clientClosed && !res.writableEnded) {
+          if (searchSourcesFound.length > 0) {
+            res.write(
+              `data: ${JSON.stringify({
+                type: 'sources',
+                sources: searchSourcesFound,
+              })}\n\n`
+            );
+          }
+          res.write(
+            `data: ${JSON.stringify({
+              type: 'search_done',
+              durationMs,
+              queries: searchQueries,
+              sources: searchSourcesFound,
+            })}\n\n`
+          );
+        }
+
+        if (searchSourcesFound.length > 0) {
+          const numbered = searchSourcesFound
+            .map(
+              (s, i) =>
+                `[${i + 1}] ${s.title} (${s.domain})\nURL: ${s.url}${
+                  s.snippet ? `\nExcerpt: ${s.snippet}` : ''
+                }`
+            )
+            .join('\n\n');
+          webSearchContextBlock =
+            language === 'en'
+              ? `Live web search results (retrieved right now — rely on these facts when answering, cite source numbers like [1] naturally when appropriate, and never fabricate URLs):\n\n${numbered}`
+              : `Hasil pencarian web langsung (baru saja diambil — gunakan fakta berikut sebagai rujukan utama dalam jawaban Anda, boleh menyertakan rujukan angka seperti [1] secara natural, dan jangan mengarang URL):\n\n${numbered}`;
+        }
+      }
+
+      const effectiveSystemInstruction = [upstreamSystemInstruction, webSearchContextBlock]
+        .filter(Boolean)
+        .join('\n\n');
+
       const upstreamMessages = messages.map((m, idx) => {
         if (
           idx === messages.length - 1 &&
@@ -11624,29 +12459,72 @@ app.post('/api/chat', async (req, res) => {
         return m;
       });
 
-      const finalMessages = upstreamSystemInstruction
-        ? [{ role: 'system', content: upstreamSystemInstruction }, ...upstreamMessages]
-        : upstreamMessages;
+      const finalMessages = normalizeUpstreamChatMessages(
+        effectiveSystemInstruction
+          ? [{ role: 'system', content: effectiveSystemInstruction }, ...upstreamMessages]
+          : upstreamMessages
+      );
 
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
       };
       applyCustomProviderAuthHeaders(headers, upstreamKey, customTarget.authScheme);
 
-      const upRes = await fetch(upstreamUrl, {
-        method: 'POST',
-        redirect: 'manual',
-        headers,
-        body: JSON.stringify({
-          model: upstreamModel,
-          stream: true,
-          messages: finalMessages,
-        }),
-      });
+      let activeEndpoint = candidateEndpoints[0];
+      let upRes: Response | null = null;
+      let lastErrBody = '';
+      for (let idx = 0; idx < candidateEndpoints.length; idx++) {
+        activeEndpoint = candidateEndpoints[idx];
+        lastErrBody = '';
+        upRes = await fetchWithSafeProviderRedirects(activeEndpoint, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            model: upstreamModel,
+            stream: true,
+            messages: finalMessages,
+          }),
+          signal: upController.signal,
+        });
+        if (upRes.status === 404 || upRes.status === 405) {
+          lastErrBody = await upRes.text().catch(() => '');
+          if (idx < candidateEndpoints.length - 1) continue;
+        }
+        break;
+      }
 
-      if (!upRes.ok || !upRes.body) {
-        const errBody = await upRes.text().catch(() => '');
-        if (upRes.status === 503 || /maintenance|unavailable|offline|overloaded/i.test(errBody)) {
+      if (
+        upRes &&
+        upRes.status === 400 &&
+        finalMessages.some((m) => m.role === 'system')
+      ) {
+        lastErrBody = await upRes.text().catch(() => '');
+        if (/system|developer|role|instruction/i.test(lastErrBody)) {
+          const foldedMessages = foldSystemMessagesIntoUser(finalMessages);
+          lastErrBody = '';
+          upRes = await fetchWithSafeProviderRedirects(activeEndpoint, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              model: upstreamModel,
+              stream: true,
+              messages: foldedMessages,
+            }),
+            signal: upController.signal,
+          });
+        } else {
+          const upErr = new Error(
+            formatModelGatewayError(lastErrBody, upRes.status, language)
+          ) as Error & { code?: number };
+          upErr.code = upRes.status;
+          throw upErr;
+        }
+      }
+
+      if (!upRes || !upRes.ok || !upRes.body) {
+        const errBody = upRes ? lastErrBody || (await upRes.text().catch(() => '')) : '';
+        const errStatus = upRes?.status ?? 502;
+        if (errStatus === 503 || /maintenance|unavailable|offline|overloaded/i.test(errBody)) {
           markModelMaintenance(upstreamModel);
           const maintErr = new Error(
             formatModelGatewayError(
@@ -11661,83 +12539,196 @@ app.post('/api/chat', async (req, res) => {
           throw maintErr;
         }
         const upErr = new Error(
-          formatModelGatewayError(errBody, upRes.status, language)
+          formatModelGatewayError(errBody, errStatus, language)
         ) as Error & { code?: number };
-        upErr.code = upRes.status;
+        upErr.code = errStatus;
         throw upErr;
+      }
+
+      const upContentType = (upRes.headers.get('content-type') || '').toLowerCase();
+      if (upContentType.includes('application/json') && !upContentType.includes('text/event-stream')) {
+        const jsonPayload = (await upRes.json().catch(() => ({}))) as {
+          error?: unknown;
+          choices?: Array<{
+            message?: {
+              content?: string;
+              reasoning?: string;
+              reasoning_content?: string;
+            };
+          }>;
+          citations?: string[];
+          usage?: { prompt_tokens?: number; completion_tokens?: number };
+        };
+        if (jsonPayload.error) {
+          const errMsg = formatModelGatewayError(jsonPayload.error, 502, language);
+          if (!clientClosed && !res.writableEnded) {
+            res.write(
+              `data: ${JSON.stringify({
+                type: 'error',
+                code: 502,
+                url: CERRA_SUPPORT_URL,
+                error: errMsg,
+              })}\n\n`
+            );
+          }
+          if (!res.writableEnded) res.end();
+          return;
+        }
+        const msgObj = jsonPayload.choices?.[0]?.message;
+        const reasoningText = msgObj?.reasoning || msgObj?.reasoning_content || '';
+        if (reasoningText && !clientClosed && !res.writableEnded) {
+          res.write(`data: ${JSON.stringify({ type: 'reasoning', text: stripEmojis(reasoningText) })}\n\n`);
+        }
+        if (Array.isArray(jsonPayload.citations) && jsonPayload.citations.length > 0 && !clientClosed && !res.writableEnded) {
+          const mapped = jsonPayload.citations
+            .map((u) => buildCitation(u))
+            .filter((x): x is NonNullable<typeof x> => Boolean(x));
+          if (mapped.length > 0) {
+            res.write(`data: ${JSON.stringify({ type: 'sources', sources: mapped })}\n\n`);
+          }
+        }
+        const cleanFull = stripEmojis(stripElicitationTags(msgObj?.content || ''));
+        if (!clientClosed && !res.writableEnded) {
+          if (!cleanFull) {
+            res.write(
+              `data: ${JSON.stringify({
+                type: 'error',
+                code: 502,
+                url: CERRA_SUPPORT_URL,
+                error: formatModelGatewayError(
+                  language === 'en'
+                    ? 'Model returned an empty response. No tokens were deducted.'
+                    : 'Model mengembalikan respons kosong. Token tidak dipotong.',
+                  502,
+                  language
+                ),
+              })}\n\n`
+            );
+          } else {
+            res.write(`data: ${JSON.stringify({ type: 'delta', text: cleanFull })}\n\n`);
+            const approxInputTokens =
+              jsonPayload.usage?.prompt_tokens ?? Math.max(12, Math.round(promptInput.length / 4));
+            const approxOutputTokens =
+              jsonPayload.usage?.completion_tokens ?? Math.max(1, Math.round(cleanFull.length / 4));
+            const deducted = await deductTokensForContext(walletCtx, approxInputTokens, approxOutputTokens, {
+              modelId: selectedModel,
+              provider: cachedMatch?.provider || resolvedSource,
+            });
+            res.write(
+              `data: ${JSON.stringify({
+                type: 'done',
+                billing: deducted.billingMode,
+                usage: {
+                  inputTokens: approxInputTokens,
+                  outputTokens: approxOutputTokens,
+                  totalTokens: approxInputTokens + approxOutputTokens,
+                  costIdr: deducted.costIdr,
+                  remainingTokens: getAvailableTokens(deducted.wallet),
+                  freeTokensRemaining: deducted.wallet.freeTokensRemaining,
+                  bonusTokensRemaining: deducted.wallet.bonusTokensRemaining,
+                },
+              })}\n\n`
+            );
+          }
+        }
+        if (!res.writableEnded) res.end();
+        return;
       }
 
       const reader = upRes.body.getReader();
       const decoder = new TextDecoder();
+      const elicitationFilter = createElicitationStreamFilter();
       let buffer = '';
       let totalChars = 0;
+
+      const processChatSseLine = (rawLine: string): boolean => {
+        const line = rawLine.trim();
+        if (!line.startsWith('data:')) return false;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === '[DONE]') return false;
+        try {
+          const parsed = JSON.parse(payload) as {
+            error?: unknown;
+            choices?: Array<{
+              delta?: {
+                content?: string;
+                reasoning?: string;
+                reasoning_content?: string;
+              };
+            }>;
+            citations?: string[];
+          };
+          if (parsed.error) {
+            const streamMsg = formatModelGatewayError(parsed.error, 502, language);
+            if (!clientClosed && !res.writableEnded) {
+              res.write(
+                `data: ${JSON.stringify({
+                  type: 'error',
+                  code: 502,
+                  url: CERRA_SUPPORT_URL,
+                  error: streamMsg,
+                })}\n\n`
+              );
+            }
+            return true;
+          }
+          const deltaObj = parsed.choices?.[0]?.delta;
+          const reasoningChunk = deltaObj?.reasoning || deltaObj?.reasoning_content;
+          if (reasoningChunk && !res.writableEnded) {
+            res.write(
+              `data: ${JSON.stringify({ type: 'reasoning', text: stripEmojis(reasoningChunk) })}\n\n`
+            );
+          }
+          const textChunk = deltaObj?.content;
+          if (textChunk && !res.writableEnded) {
+            const filtered = elicitationFilter.push(textChunk);
+            const cleaned = stripEmojis(filtered);
+            if (cleaned) {
+              totalChars += cleaned.length;
+              res.write(`data: ${JSON.stringify({ type: 'delta', text: cleaned })}\n\n`);
+            }
+          }
+          if (Array.isArray(parsed.citations) && parsed.citations.length > 0 && !res.writableEnded) {
+            const mapped = parsed.citations
+              .map((u) => buildCitation(u))
+              .filter((x): x is NonNullable<typeof x> => Boolean(x));
+            if (mapped.length > 0) {
+              res.write(`data: ${JSON.stringify({ type: 'sources', sources: mapped })}\n\n`);
+            }
+          }
+        } catch {
+          // Skip malformed keep-alive fragments
+        }
+        return false;
+      };
 
       while (!clientClosed) {
         const { value, done } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split('\n');
+        const lines = buffer.split(/\r?\n/);
         buffer = lines.pop() ?? '';
 
         for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line.startsWith('data:')) continue;
-          const payload = line.slice(5).trim();
-          if (!payload || payload === '[DONE]') continue;
-          try {
-            const parsed = JSON.parse(payload) as {
-              error?: unknown;
-              choices?: Array<{
-                delta?: {
-                  content?: string;
-                  reasoning?: string;
-                  reasoning_content?: string;
-                };
-              }>;
-              citations?: string[];
-            };
-            if (parsed.error) {
-              const streamMsg = formatModelGatewayError(parsed.error, 502, language);
-              if (!clientClosed && !res.writableEnded) {
-                res.write(
-                  `data: ${JSON.stringify({
-                    type: 'error',
-                    code: 502,
-                    url: CERRA_SUPPORT_URL,
-                    error: streamMsg,
-                  })}\n\n`
-                );
-              }
-              if (!res.writableEnded) res.end();
-              return;
-            }
-            const deltaObj = parsed.choices?.[0]?.delta;
-            const reasoningChunk = deltaObj?.reasoning || deltaObj?.reasoning_content;
-            if (reasoningChunk && !res.writableEnded) {
-              res.write(
-                `data: ${JSON.stringify({ type: 'reasoning', text: stripEmojis(reasoningChunk) })}\n\n`
-              );
-            }
-            const textChunk = deltaObj?.content;
-            if (textChunk && !res.writableEnded) {
-              const cleaned = stripEmojis(textChunk);
-              if (cleaned) {
-                totalChars += cleaned.length;
-                res.write(`data: ${JSON.stringify({ type: 'delta', text: cleaned })}\n\n`);
-              }
-            }
-            if (Array.isArray(parsed.citations) && parsed.citations.length > 0 && !res.writableEnded) {
-              const mapped = parsed.citations
-                .map((u) => buildCitation(u))
-                .filter((x): x is NonNullable<typeof x> => Boolean(x));
-              if (mapped.length > 0) {
-                res.write(`data: ${JSON.stringify({ type: 'sources', sources: mapped })}\n\n`);
-              }
-            }
-          } catch {
-            // Skip malformed keep-alive fragments
+          if (processChatSseLine(rawLine)) {
+            if (!res.writableEnded) res.end();
+            return;
           }
         }
+      }
+
+      const remainingLine = (buffer + decoder.decode()).trim();
+      if (!clientClosed && remainingLine) {
+        if (processChatSseLine(remainingLine)) {
+          if (!res.writableEnded) res.end();
+          return;
+        }
+      }
+
+      const tailClean = stripEmojis(elicitationFilter.flush());
+      if (!clientClosed && !res.writableEnded && tailClean) {
+        totalChars += tailClean.length;
+        res.write(`data: ${JSON.stringify({ type: 'delta', text: tailClean })}\n\n`);
       }
 
       if (!clientClosed && !res.writableEnded) {
@@ -11782,12 +12773,21 @@ app.post('/api/chat', async (req, res) => {
         }
       }
     } catch (err: unknown) {
-      const errCode =
-        typeof (err as { code?: number })?.code === 'number'
-          ? (err as { code?: number }).code!
-          : 502;
+      const isTimeoutAbort =
+        err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError');
+      const errCode = isTimeoutAbort
+        ? 504
+        : typeof (err as { code?: number })?.code === 'number'
+        ? (err as { code?: number }).code!
+        : 502;
       const message = formatModelGatewayError(
-        err instanceof Error ? err.message : '',
+        isTimeoutAbort
+          ? language === 'en'
+            ? 'Upstream model timed out.'
+            : 'Koneksi ke provider model melebihi batas waktu.'
+          : err instanceof Error
+          ? err.message
+          : '',
         errCode,
         language
       );
@@ -11802,6 +12802,7 @@ app.post('/api/chat', async (req, res) => {
         );
       }
     } finally {
+      clearTimeout(upTimeout);
       if (!res.writableEnded) res.end();
     }
     return;
@@ -11908,6 +12909,7 @@ app.post('/api/chat', async (req, res) => {
       const pendingCalls: Array<{ id: string; name: string; arguments: Record<string, unknown> }> =
         [];
       const completedSteps: unknown[] = [];
+      const geminiElicitationFilter = createElicitationStreamFilter();
       let chars = 0;
 
       const stream = await ai.interactions.create({
@@ -11933,7 +12935,7 @@ app.post('/api/chat', async (req, res) => {
           };
 
           if (delta.type === 'text' && delta.text) {
-            const cleaned = stripEmojis(delta.text);
+            const cleaned = stripEmojis(geminiElicitationFilter.push(delta.text));
             if (cleaned) {
               chars += cleaned.length;
               emitEvent({ type: 'delta', text: cleaned });
@@ -11989,6 +12991,12 @@ app.post('/api/chat', async (req, res) => {
             }
           }
         }
+      }
+
+      const geminiTailClean = stripEmojis(geminiElicitationFilter.flush());
+      if (!clientClosed && geminiTailClean) {
+        chars += geminiTailClean.length;
+        emitEvent({ type: 'delta', text: geminiTailClean });
       }
 
       return { chars, pendingCalls, completedSteps };
@@ -12255,7 +13263,7 @@ app.post('/api/v1/chat/completions', async (req, res) => {
         instructions:
           typeof req.body?.instructions === 'string' ? req.body.instructions : undefined,
       });
-      const blobUrl = storeMediaBlob(speech.buffer, speech.mimeType);
+      const blobUrl = storeMediaBlob(speech.buffer, speech.mimeType, auth.ownerEmail, true);
       const origin = `${req.protocol}://${req.get('host')}`;
       const fullAudioUrl = `${origin}${blobUrl}`;
       const approxIn = Math.max(8, Math.round(lastUserPrompt.length / 4));
@@ -12466,104 +13474,138 @@ app.post('/api/v1/chat/completions', async (req, res) => {
     return;
   }
 
+  const v1Controller = new AbortController();
+  const v1Timeout = setTimeout(() => v1Controller.abort(), 120_000);
+  let v1ClientClosed = false;
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      v1ClientClosed = true;
+      v1Controller.abort();
+    }
+  });
+
   try {
-    const upstreamUrl = buildCustomChatEndpoint(customTarget.baseUrl);
+    const candidateEndpoints = buildCandidateCustomChatEndpoints(customTarget.baseUrl);
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
     };
     applyCustomProviderAuthHeaders(headers, upstreamKey, customTarget.authScheme);
+    const normalizedV1Messages = normalizeUpstreamChatMessages(validMessages);
 
-    const upRes = await fetch(upstreamUrl, {
-      method: 'POST',
-      redirect: 'manual',
-      headers,
-      body: JSON.stringify({
-        model: upstreamModel,
-        messages: validMessages,
-        stream: wantStream,
-        ...optionalParams,
-      }),
-    });
+    let activeEndpoint = candidateEndpoints[0];
+    let upRes: Response | null = null;
+    let lastV1ErrText = '';
+    for (let idx = 0; idx < candidateEndpoints.length; idx++) {
+      activeEndpoint = candidateEndpoints[idx];
+      lastV1ErrText = '';
+      upRes = await fetchWithSafeProviderRedirects(activeEndpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model: upstreamModel,
+          messages: normalizedV1Messages,
+          stream: wantStream,
+          ...optionalParams,
+        }),
+        signal: v1Controller.signal,
+      });
+      if (upRes.status === 404 || upRes.status === 405) {
+        lastV1ErrText = await upRes.text().catch(() => '');
+        if (idx < candidateEndpoints.length - 1) continue;
+      }
+      break;
+    }
 
-    if (wantStream && upRes.ok && upRes.body) {
+    if (
+      upRes &&
+      upRes.status === 400 &&
+      normalizedV1Messages.some((m) => m.role === 'system')
+    ) {
+      lastV1ErrText = await upRes.text().catch(() => '');
+      if (/system|developer|role|instruction/i.test(lastV1ErrText)) {
+        const foldedV1Messages = foldSystemMessagesIntoUser(normalizedV1Messages);
+        lastV1ErrText = '';
+        upRes = await fetchWithSafeProviderRedirects(activeEndpoint, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            model: upstreamModel,
+            messages: foldedV1Messages,
+            stream: wantStream,
+            ...optionalParams,
+          }),
+          signal: v1Controller.signal,
+        });
+      }
+    }
+
+    if (!upRes) {
+      throw new Error('Provider gagal merespons.');
+    }
+
+    const v1ContentType = (upRes.headers.get('content-type') || '').toLowerCase();
+    if (wantStream && upRes.ok && v1ContentType.includes('application/json') && !v1ContentType.includes('text/event-stream')) {
+      const jsonPayload = (await upRes.json().catch(() => ({}))) as {
+        error?: { message?: string };
+        choices?: Array<{
+          message?: {
+            content?: string;
+            reasoning?: string;
+            reasoning_content?: string;
+          };
+          finish_reason?: string;
+        }>;
+        usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+      };
+      if (jsonPayload.error) {
+        const sanitizedMsg = formatModelGatewayError(jsonPayload, 502, 'id');
+        res.status(502).json({
+          error: {
+            message: sanitizedMsg,
+            code: 502,
+            url: CERRA_SUPPORT_URL,
+          },
+        });
+        return;
+      }
+      const msgObj = jsonPayload.choices?.[0]?.message;
+      const cleanContent = stripElicitationTags(msgObj?.content || '');
+      const cleanReasoning = msgObj?.reasoning || msgObj?.reasoning_content || '';
+      const completionId = `chatcmpl_${Date.now()}`;
       res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
       res.setHeader('Cache-Control', 'no-cache, no-transform');
       res.setHeader('Connection', 'keep-alive');
       res.setHeader('X-Accel-Buffering', 'no');
-      const reader = upRes.body.getReader();
-      const decoder = new TextDecoder();
-      let sseBuffer = '';
-      let streamErrored = false;
-      let hasContentDelta = false;
-      let outputChars = 0;
-
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        if (value) {
-          sseBuffer += decoder.decode(value, { stream: true });
-          const lines = sseBuffer.split('\n');
-          sseBuffer = lines.pop() ?? '';
-          for (const rawLine of lines) {
-            const line = rawLine.trim();
-            if (!line.startsWith('data:')) continue;
-            const jsonStr = line.slice(5).trim();
-            if (!jsonStr || jsonStr === '[DONE]') continue;
-            try {
-              const parsedChunk = JSON.parse(jsonStr) as {
-                error?: unknown;
-                choices?: Array<{ delta?: { content?: string; reasoning?: string; reasoning_content?: string } }>;
-              };
-              if (parsedChunk.error) {
-                streamErrored = true;
-              } else {
-                const delta = parsedChunk.choices?.[0]?.delta;
-                const chunkText = (delta?.content || '') + (delta?.reasoning || '') + (delta?.reasoning_content || '');
-                if (chunkText.length > 0) {
-                  hasContentDelta = true;
-                  outputChars += chunkText.length;
-                }
-              }
-            } catch {
-              // ignore non-JSON SSE keep-alive fragments
-            }
-          }
-        }
-        res.write(value);
-      }
-
-      const finalLine = (sseBuffer + decoder.decode()).trim();
-      if (finalLine.startsWith('data:')) {
-        const jsonStr = finalLine.slice(5).trim();
-        if (jsonStr && jsonStr !== '[DONE]') {
-          try {
-            const parsedChunk = JSON.parse(jsonStr) as {
-              error?: unknown;
-              choices?: Array<{ delta?: { content?: string; reasoning?: string; reasoning_content?: string } }>;
-            };
-            if (parsedChunk.error) {
-              streamErrored = true;
-            } else {
-              const delta = parsedChunk.choices?.[0]?.delta;
-              const chunkText = (delta?.content || '') + (delta?.reasoning || '') + (delta?.reasoning_content || '');
-              if (chunkText.length > 0) {
-                hasContentDelta = true;
-                outputChars += chunkText.length;
-              }
-            }
-          } catch {
-            // ignore non-JSON tail
-          }
-        }
-      }
-
-      if (!streamErrored && hasContentDelta) {
-        const promptChars = validMessages.reduce(
-          (s: number, m: { content: string }) => s + m.content.length,
-          0
+      if (cleanContent || cleanReasoning) {
+        const deltaPayload: Record<string, string> = {};
+        if (cleanContent) deltaPayload.content = cleanContent;
+        if (cleanReasoning) deltaPayload.reasoning_content = cleanReasoning;
+        res.write(
+          `data: ${JSON.stringify({
+            id: completionId,
+            object: 'chat.completion.chunk',
+            model: publicModelId,
+            choices: [{ index: 0, delta: deltaPayload, finish_reason: null }],
+          })}\n\n`
         );
-        const approxIn = Math.max(8, Math.round(promptChars / 4));
-        const approxOut = Math.max(1, Math.round(outputChars / 4));
+      }
+      res.write(
+        `data: ${JSON.stringify({
+          id: completionId,
+          object: 'chat.completion.chunk',
+          model: publicModelId,
+          choices: [{ index: 0, delta: {}, finish_reason: jsonPayload.choices?.[0]?.finish_reason || 'stop' }],
+        })}\n\n`
+      );
+      res.write('data: [DONE]\n\n');
+      const promptChars = normalizedV1Messages.reduce(
+        (s, m) => s + (typeof m.content === 'string' ? m.content.length : 0),
+        0
+      );
+      const approxIn = jsonPayload.usage?.prompt_tokens ?? Math.max(8, Math.round(promptChars / 4));
+      const approxOut =
+        jsonPayload.usage?.completion_tokens ?? Math.max(1, Math.round((cleanContent.length + cleanReasoning.length) / 4));
+      if (cleanContent || cleanReasoning) {
         await deductTokensForContext(walletCtx, approxIn, approxOut, {
           modelId: publicModelId,
           provider: publicModelId.includes('/') ? publicModelId.split('/')[0] : 'Cerra Gateway',
@@ -12574,9 +13616,171 @@ app.post('/api/v1/chat/completions', async (req, res) => {
       return;
     }
 
-    const payload = (await upRes.json().catch(() => ({}))) as {
+    if (wantStream && upRes.ok && upRes.body) {
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      const reader = upRes.body.getReader();
+      const decoder = new TextDecoder();
+      const v1Filter = createElicitationStreamFilter();
+      let sseBuffer = '';
+      let streamErrored = false;
+      let hasContentDelta = false;
+      let outputChars = 0;
+      let lastChunkMeta: { id?: string; model?: string } = {};
+
+      const handleV1SseLine = (rawLine: string) => {
+        const line = rawLine.trim();
+        if (!line) return;
+        if (!line.startsWith('data:')) {
+          if (!v1ClientClosed && !res.writableEnded) {
+            res.write(`${rawLine}\n`);
+          }
+          return;
+        }
+        const jsonStr = line.slice(5).trim();
+        if (!jsonStr || jsonStr === '[DONE]') return;
+        try {
+          const parsedChunk = JSON.parse(jsonStr) as {
+            id?: string;
+            model?: string;
+            error?: unknown;
+            choices?: Array<{
+              index?: number;
+              delta?: {
+                content?: string;
+                reasoning?: string;
+                reasoning_content?: string;
+                [k: string]: unknown;
+              };
+              finish_reason?: string | null;
+              [k: string]: unknown;
+            }>;
+            [k: string]: unknown;
+          };
+          if (parsedChunk.id) lastChunkMeta.id = parsedChunk.id;
+          if (parsedChunk.model) lastChunkMeta.model = parsedChunk.model;
+          if (parsedChunk.error) {
+            streamErrored = true;
+            if (!v1ClientClosed && !res.writableEnded) {
+              res.write(`data: ${JSON.stringify(parsedChunk)}\n\n`);
+            }
+            return;
+          }
+          const choices = Array.isArray(parsedChunk.choices) ? parsedChunk.choices : [];
+          let hasVisibleDelta = choices.length === 0;
+          const cleanedChoices = choices.map((ch) => {
+            const delta = ch?.delta ? { ...ch.delta } : undefined;
+            if (delta && typeof delta.content === 'string') {
+              const cleanedText = v1Filter.push(delta.content);
+              if (cleanedText.length > 0) {
+                delta.content = cleanedText;
+                hasVisibleDelta = true;
+                hasContentDelta = true;
+                outputChars += cleanedText.length;
+              } else {
+                delete delta.content;
+              }
+            }
+            const reasoningChunk = (delta?.reasoning || '') + (delta?.reasoning_content || '');
+            if (reasoningChunk.length > 0) {
+              hasVisibleDelta = true;
+              hasContentDelta = true;
+              outputChars += reasoningChunk.length;
+            }
+            if (ch.finish_reason) {
+              hasVisibleDelta = true;
+            }
+            return {
+              ...ch,
+              ...(delta ? { delta } : {}),
+            };
+          });
+          if (hasVisibleDelta && !v1ClientClosed && !res.writableEnded) {
+            res.write(
+              `data: ${JSON.stringify({
+                ...parsedChunk,
+                model: publicModelId,
+                choices: cleanedChoices,
+              })}\n\n`
+            );
+          }
+        } catch {
+          // ignore non-JSON SSE keep-alive fragments
+        }
+      };
+
+      while (!v1ClientClosed) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value) {
+          sseBuffer += decoder.decode(value, { stream: true });
+          const lines = sseBuffer.split(/\r?\n/);
+          sseBuffer = lines.pop() ?? '';
+          for (const rawLine of lines) {
+            handleV1SseLine(rawLine);
+          }
+        }
+      }
+
+      const finalLine = (sseBuffer + decoder.decode()).trim();
+      if (!v1ClientClosed && finalLine) {
+        handleV1SseLine(finalLine);
+      }
+
+      const v1TailClean = v1Filter.flush();
+      if (!v1ClientClosed && !res.writableEnded && v1TailClean) {
+        hasContentDelta = true;
+        outputChars += v1TailClean.length;
+        res.write(
+          `data: ${JSON.stringify({
+            id: lastChunkMeta.id || `chatcmpl_${Date.now()}`,
+            object: 'chat.completion.chunk',
+            model: publicModelId,
+            choices: [{ index: 0, delta: { content: v1TailClean }, finish_reason: null }],
+          })}\n\n`
+        );
+      }
+
+      if (!v1ClientClosed && !res.writableEnded) {
+        res.write('data: [DONE]\n\n');
+      }
+
+      if (!streamErrored && hasContentDelta) {
+        const promptChars = normalizedV1Messages.reduce(
+          (s: number, m) => s + (typeof m.content === 'string' ? m.content.length : 0),
+          0
+        );
+        const approxIn = Math.max(8, Math.round(promptChars / 4));
+        const approxOut = Math.max(1, Math.round(outputChars / 4));
+        await deductTokensForContext(walletCtx, approxIn, approxOut, {
+          modelId: publicModelId,
+          provider: publicModelId.includes('/') ? publicModelId.split('/')[0] : 'Cerra Gateway',
+        });
+        recordSuccessfulApiKeyUsage(auth.keyId);
+      }
+      if (!res.writableEnded) res.end();
+      return;
+    }
+
+    const payload = (await upRes.json().catch(() => {
+      if (lastV1ErrText) {
+        try {
+          return JSON.parse(lastV1ErrText);
+        } catch {
+          return { error: { message: lastV1ErrText } };
+        }
+      }
+      return {};
+    })) as {
       error?: { message?: string };
+      choices?: Array<{
+        message?: { content?: unknown; [k: string]: unknown };
+        [k: string]: unknown;
+      }>;
       usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+      [k: string]: unknown;
     };
     if (
       upRes.status === 503 ||
@@ -12597,6 +13801,21 @@ app.post('/api/v1/chat/completions', async (req, res) => {
       return;
     }
 
+    const sanitizedChoices = Array.isArray(payload.choices)
+      ? payload.choices.map((ch) => {
+          if (ch?.message && typeof ch.message.content === 'string') {
+            return {
+              ...ch,
+              message: {
+                ...ch.message,
+                content: stripElicitationTags(ch.message.content),
+              },
+            };
+          }
+          return ch;
+        })
+      : payload.choices;
+
     const inTok = payload.usage?.prompt_tokens ?? 0;
     const outTok = payload.usage?.completion_tokens ?? 0;
     const deducted = await deductTokensForContext(walletCtx, inTok, outTok, {
@@ -12607,17 +13826,29 @@ app.post('/api/v1/chat/completions', async (req, res) => {
     res.setHeader('X-Cerra-Cost-IDR', String(deducted.costIdr));
     res.status(upRes.status).json({
       ...payload,
+      ...(sanitizedChoices ? { choices: sanitizedChoices } : {}),
       model: publicModelId,
       billing_mode: deducted.billingMode,
       cost_idr: deducted.costIdr,
     });
   } catch (err: unknown) {
+    const isTimeoutAbort =
+      err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError');
+    const errCode = isTimeoutAbort ? 504 : 502;
     const msg = formatModelGatewayError(
-      err instanceof Error ? err.message : 'Layanan model mengalami gangguan.',
-      502,
+      isTimeoutAbort
+        ? 'Koneksi ke provider model melebihi batas waktu.'
+        : err instanceof Error
+        ? err.message
+        : 'Layanan model mengalami gangguan.',
+      errCode,
       'id'
     );
-    res.status(502).json({ error: { message: msg, code: 502, url: CERRA_SUPPORT_URL } });
+    if (!v1ClientClosed && !res.writableEnded) {
+      res.status(errCode).json({ error: { message: msg, code: errCode, url: CERRA_SUPPORT_URL } });
+    }
+  } finally {
+    clearTimeout(v1Timeout);
   }
 });
 
@@ -12714,10 +13945,13 @@ async function startServer() {
   app.use((req, res, next) => {
     if (req.method === 'GET' || req.method === 'HEAD') {
       const reqPath = (req.path || '/').toLowerCase().replace(/\/+$/, '') || '/';
-      if (reqPath === '/' || reqPath === '/terms' || reqPath === '/privacy') {
+      if (reqPath === '/') {
         res.setHeader('X-Robots-Tag', 'index, follow');
+      } else if (reqPath === '/terms' || reqPath === '/privacy') {
+        res.setHeader('X-Robots-Tag', 'noindex, follow');
       } else if (
         reqPath === '/login' ||
+        reqPath === '/forgot-password' ||
         reqPath === '/signup' ||
         reqPath === '/register' ||
         reqPath === '/dashboard' ||
@@ -12762,6 +13996,7 @@ async function startServer() {
         const isValidRoute =
           reqPath === '/' ||
           reqPath === '/login' ||
+          reqPath === '/forgot-password' ||
           reqPath === '/signup' ||
           reqPath === '/register' ||
           reqPath === '/dashboard' ||

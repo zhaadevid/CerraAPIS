@@ -44,7 +44,7 @@ export function NotFoundPage({
             onClick={onGoHome}
             className="inline-flex h-9 shrink-0 items-center whitespace-nowrap rounded-full bg-[#064734] px-5 text-xs font-semibold text-[#F7F7FF] transition-all duration-200 hover:bg-[#043627] active:scale-95"
           >
-            {authenticated ? 'Dashboard' : isEn ? 'Home' : 'Beranda'}
+            {authenticated ? (isEn ? 'Dashboard' : 'Dasbor') : isEn ? 'Home' : 'Beranda'}
           </button>
         </div>
       </header>

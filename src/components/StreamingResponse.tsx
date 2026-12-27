@@ -18,6 +18,7 @@ import {
   useState,
 } from 'react';
 import type { CitationSource, Language } from '../lib/types';
+import { stripElicitationTags } from '../lib/modelGroups';
 
 export type StreamingResponseStatus = 'streaming' | 'complete' | 'error';
 export type StreamingResponseFeedback = 'up' | 'down' | null;
@@ -58,13 +59,28 @@ function SourceFavicon({ source, size = 16 }: { source: CitationSource; size?: n
 }
 
 export function CitationStack({ sources }: { sources: CitationSource[] }) {
-  const shown = sources.slice(0, 4);
+  const shown: CitationSource[] = [];
+  const seenDomains = new Set<string>();
+  for (const s of sources) {
+    const key = (s.domain || s.url).toLowerCase();
+    if (seenDomains.has(key)) continue;
+    seenDomains.add(key);
+    shown.push(s);
+    if (shown.length >= 4) break;
+  }
+  if (shown.length < 4 && shown.length < sources.length) {
+    for (const s of sources) {
+      if (shown.some((x) => x.url === s.url)) continue;
+      shown.push(s);
+      if (shown.length >= 4) break;
+    }
+  }
   return (
-    <span className="inline-flex items-center -space-x-1.5">
+    <span className="inline-flex items-center -space-x-2">
       {shown.map((s) => (
         <span
           key={s.url}
-          className="inline-flex rounded-full bg-white p-[1px] ring-1 ring-[#E2E4EC]"
+          className="inline-flex rounded-full bg-white p-[1.5px] ring-1 ring-[#E2E4EC]"
         >
           <SourceFavicon source={s} size={15} />
         </span>
@@ -145,6 +161,7 @@ export interface StreamingResponseProps {
   metaText?: string;
   costText?: string;
   showActions?: boolean;
+  onOpenSourcesSheet?: () => void;
 }
 
 export function StreamingResponse({
@@ -159,6 +176,7 @@ export function StreamingResponse({
   metaText,
   costText,
   showActions = true,
+  onOpenSourcesSheet,
 }: StreamingResponseProps) {
   const reduce = useReducedMotion() ?? false;
   const baseId = useId();
@@ -206,7 +224,7 @@ export function StreamingResponse({
 
   const handleCopy = useCallback(async () => {
     if (!copyText) return;
-    await navigator.clipboard?.writeText(copyText).catch(() => {});
+    await navigator.clipboard?.writeText(stripElicitationTags(copyText)).catch(() => {});
     setCopied(true);
     if (copyTimer.current) window.clearTimeout(copyTimer.current);
     copyTimer.current = window.setTimeout(() => setCopied(false), 1600);
@@ -269,25 +287,33 @@ export function StreamingResponse({
               {hasSources && (
                 <button
                   type="button"
-                  aria-expanded={sourcesOpen}
-                  aria-controls={sourcesContentId}
-                  onClick={() => setSourcesOpen((v) => !v)}
-                  className="group ml-1 inline-flex h-7 items-center gap-2 rounded-md px-2 text-xs text-[#52605A] outline-none transition-colors hover:bg-[#E6F0EC]/70 hover:text-[#064734] focus-visible:ring-2 focus-visible:ring-[#064734]"
+                  aria-expanded={onOpenSourcesSheet ? undefined : sourcesOpen}
+                  aria-controls={onOpenSourcesSheet ? undefined : sourcesContentId}
+                  onClick={() => {
+                    if (onOpenSourcesSheet) {
+                      onOpenSourcesSheet();
+                    } else {
+                      setSourcesOpen((v) => !v);
+                    }
+                  }}
+                  className="group ml-1.5 inline-flex h-7 items-center gap-2 rounded-full border border-[#E2E4EC] bg-white px-2.5 text-xs text-[#52605A] outline-none transition-all hover:border-[#064734]/40 hover:bg-[#E6F0EC]/70 hover:text-[#064734] focus-visible:ring-2 focus-visible:ring-[#064734]"
                 >
                   <CitationStack sources={sources} />
-                  <span className="tabular-nums">
+                  <span className="font-medium tabular-nums">
                     {sources.length === 1
                       ? labels.source(sources.length)
                       : labels.sources(sources.length)}
                   </span>
-                  <motion.span
-                    aria-hidden="true"
-                    animate={{ rotate: sourcesOpen ? 180 : 0 }}
-                    transition={reduce ? { duration: 0 } : SPRING_SWAP}
-                    className="text-[#52605A]/70 group-hover:text-[#064734]"
-                  >
-                    <ChevronDown className="h-3.5 w-3.5" />
-                  </motion.span>
+                  {!onOpenSourcesSheet && (
+                    <motion.span
+                      aria-hidden="true"
+                      animate={{ rotate: sourcesOpen ? 180 : 0 }}
+                      transition={reduce ? { duration: 0 } : SPRING_SWAP}
+                      className="text-[#52605A]/70 group-hover:text-[#064734]"
+                    >
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    </motion.span>
+                  )}
                 </button>
               )}
 
@@ -300,7 +326,7 @@ export function StreamingResponse({
             </div>
 
             <AnimatePresence initial={false}>
-              {hasSources && sourcesOpen && (
+              {!onOpenSourcesSheet && hasSources && sourcesOpen && (
                 <motion.div
                   id={sourcesContentId}
                   initial={reduce ? { opacity: 0 } : { opacity: 0, height: 0 }}

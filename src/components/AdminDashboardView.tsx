@@ -15,12 +15,11 @@ import {
   Copy,
   Gift,
   KeyRound,
+  Layers,
   LayoutDashboard,
   LogOut,
   Menu,
-  Pause,
   Pencil,
-  Play,
   Plus,
   Power,
   RefreshCw,
@@ -394,6 +393,114 @@ const CAP_LABELS: Record<string, string> = {
   video: 'Video',
 };
 
+function AdminTierDropdown({
+  value,
+  disabled,
+  isOpen,
+  onToggle,
+  onClose,
+  onChange,
+}: {
+  value: 'paid' | 'free';
+  disabled?: boolean;
+  isOpen: boolean;
+  onToggle: () => void;
+  onClose: () => void;
+  onChange: (next: 'paid' | 'free') => void;
+}) {
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handlePointerDown = (ev: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(ev.target as Node)) {
+        onClose();
+      }
+    };
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') onClose();
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isOpen, onClose]);
+
+  const isPaid = value === 'paid';
+
+  return (
+    <div ref={containerRef} className="relative">
+      <button
+        type="button"
+        disabled={disabled}
+        aria-haspopup="listbox"
+        aria-expanded={isOpen}
+        onClick={onToggle}
+        className={`inline-flex h-8 min-w-[104px] items-center justify-between gap-2 rounded-full border px-3 text-[11px] font-bold transition-all disabled:cursor-not-allowed disabled:opacity-60 ${
+          isPaid
+            ? 'border-amber-300/90 bg-amber-50 text-amber-900 hover:border-amber-400'
+            : 'border-emerald-300/90 bg-emerald-50 text-[#064734] hover:border-emerald-500'
+        }`}
+      >
+        <span className="flex items-center gap-1.5">
+          <span
+            className={`h-1.5 w-1.5 rounded-full ${isPaid ? 'bg-amber-500' : 'bg-emerald-500'}`}
+          />
+          <span>{isPaid ? 'Paid' : 'Free'}</span>
+        </span>
+        <ChevronDown
+          className={`h-3.5 w-3.5 shrink-0 transition-transform duration-150 ${
+            isOpen ? 'rotate-180' : ''
+          }`}
+        />
+      </button>
+
+      {isOpen && (
+        <div
+          role="listbox"
+          className="absolute right-0 bottom-full z-40 mb-1.5 w-40 overflow-hidden rounded-2xl border border-[#E2E4EC] bg-white p-1 shadow-[0_14px_34px_-10px_rgba(6,24,18,0.28)]"
+        >
+          {(['paid', 'free'] as const).map((opt) => {
+            const selected = value === opt;
+            const optPaid = opt === 'paid';
+            return (
+              <button
+                key={opt}
+                type="button"
+                role="option"
+                aria-selected={selected}
+                onClick={() => {
+                  onClose();
+                  if (opt !== value) onChange(opt);
+                }}
+                className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-[11px] font-semibold transition-colors ${
+                  selected
+                    ? optPaid
+                      ? 'bg-amber-50 text-amber-900'
+                      : 'bg-[#E6F0EC] text-[#064734]'
+                    : 'text-[#0D1F18] hover:bg-[#F7F7FF]'
+                }`}
+              >
+                <span className="flex items-center gap-2">
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      optPaid ? 'bg-amber-500' : 'bg-emerald-500'
+                    }`}
+                  />
+                  <span>{optPaid ? 'Paid' : 'Free'}</span>
+                </span>
+                {selected && <Check className="h-3.5 w-3.5 shrink-0" />}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 
 function formatExpiry(expiresAt: string | null | undefined, infiniteLabel = 'Tanpa batas'): string {
   if (!expiresAt) return infiniteLabel;
@@ -487,7 +594,7 @@ function ClerkAdminAuthGate({
         const token = await waitForClerkToken(getToken);
         if (!token) {
           syncedIdRef.current = null;
-          setError('Token sesi Google belum siap. Silakan coba klik Login with Google kembali.');
+          setError('Token sesi Google belum siap. Silakan coba klik Masuk dengan Google kembali.');
           return;
         }
         let res = await fetch('/api/admin/auth/clerk-sync', {
@@ -562,7 +669,7 @@ function ClerkAdminAuthGate({
     }
     ssoWatchdogRef.current = window.setTimeout(() => {
       setLoading(false);
-      setError('Koneksi ke Google / Clerk terlalu lama. Silakan coba klik Login with Google kembali.');
+      setError('Koneksi ke Google / Clerk terlalu lama. Silakan coba klik Masuk dengan Google kembali.');
     }, 12_000);
     const clearWatchdog = () => {
       if (ssoWatchdogRef.current !== null) {
@@ -752,7 +859,7 @@ function AdminLoginShell({
           className="mt-6 flex h-12 w-full items-center justify-center gap-3 rounded-full border border-[#E2E4EC] bg-white px-6 text-sm font-semibold text-[#0D1F18] transition-all hover:border-[#064734]/40 hover:bg-[#F7F7FF] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-55"
         >
           <GoogleIcon className="h-5 w-5" />
-          <span>{loading ? 'Memverifikasi...' : 'Login with Google'}</span>
+          <span>{loading ? 'Memverifikasi...' : 'Masuk dengan Google'}</span>
         </button>
 
         {showSwitchAccount && onSwitchAccount && (
@@ -814,7 +921,6 @@ export function AdminDashboardView() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [overview, setOverview] = useState<AdminOverviewResponse | null>(null);
   const [loading, setLoading] = useState(false);
-  const [autoLive, setAutoLive] = useState(true);
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; msg: string } | null>(null);
   const [copiedSqlGrant, setCopiedSqlGrant] = useState(false);
   const mutationEpochRef = useRef(0);
@@ -876,8 +982,20 @@ export function AdminDashboardView() {
   // Admin Models monitoring state
   const [adminModelSearch, setAdminModelSearch] = useState('');
   const [adminModelGroupFilter, setAdminModelGroupFilter] = useState<string>('all');
+  const [adminModelGroupSheetOpen, setAdminModelGroupSheetOpen] = useState(false);
+  const [adminModelGroupSearch, setAdminModelGroupSearch] = useState('');
   const [adminModelStatusFilter, setAdminModelStatusFilter] = useState<'all' | 'active' | 'nonactive'>('all');
   const [adminModelBusyKey, setAdminModelBusyKey] = useState<string | null>(null);
+  const [openTierDropdownKey, setOpenTierDropdownKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!adminModelGroupSheetOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [adminModelGroupSheetOpen]);
 
   const showToast = useCallback((kind: 'ok' | 'err', msg: string) => {
     setToast({ kind, msg });
@@ -925,16 +1043,17 @@ export function AdminDashboardView() {
   }, []);
 
   useEffect(() => {
-    if (!banTarget && !giftConfirmAllOpen) return;
+    if (!banTarget && !giftConfirmAllOpen && !adminModelGroupSheetOpen) return;
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === 'Escape') {
         setBanTarget(null);
         setGiftConfirmAllOpen(false);
+        setAdminModelGroupSheetOpen(false);
       }
     }
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
-  }, [banTarget, giftConfirmAllOpen]);
+  }, [banTarget, giftConfirmAllOpen, adminModelGroupSheetOpen]);
 
   const fetchOverview = useCallback(async (silent = false) => {
     const reqEpoch = mutationEpochRef.current;
@@ -962,12 +1081,12 @@ export function AdminDashboardView() {
   }, [adminUser, fetchOverview]);
 
   useEffect(() => {
-    if (!adminUser || !autoLive) return;
+    if (!adminUser) return;
     const id = window.setInterval(() => {
       void fetchOverview(true);
     }, 5000);
     return () => window.clearInterval(id);
-  }, [adminUser, autoLive, fetchOverview]);
+  }, [adminUser, fetchOverview]);
 
   async function handleLogout() {
     try {
@@ -1326,19 +1445,13 @@ export function AdminDashboardView() {
         );
       }
       if (json.syncOk) {
-        const notes: string[] = [];
-        if ((json.skippedDuplicates ?? 0) > 0) notes.push(`${json.skippedDuplicates} duplikat dilewati`);
-        if ((json.skippedTier ?? 0) > 0) {
-          notes.push(
-            provTier === 'free'
-              ? `${json.skippedTier} non-:free dilewati`
-              : `${json.skippedTier} model :free dilewati`
-          );
-        }
-        const suffix = notes.length > 0 ? ` (${notes.join(', ')})` : '';
+        const suffix =
+          (json.skippedDuplicates ?? 0) > 0
+            ? ` (${json.skippedDuplicates} duplikat dilewati)`
+            : '';
         showToast(
           'ok',
-          `${json.provider?.modelCount ?? 0} model ${provTier === 'free' ? 'Free' : 'Paid'} baru diimpor${suffix}.`
+          `${json.provider?.modelCount ?? 0} model (Free & Paid) berhasil diimpor${suffix}.`
         );
       } else {
         showToast('err', json.syncError || 'Provider tersimpan, tetapi sinkronisasi model gagal.');
@@ -1385,16 +1498,10 @@ export function AdminDashboardView() {
       if (!json.ok) {
         showToast('err', json.error || 'Sinkronisasi gagal.');
       } else {
-        const notes: string[] = [];
-        if ((json.skippedDuplicates ?? 0) > 0) notes.push(`${json.skippedDuplicates} duplikat dilewati`);
-        if ((json.skippedTier ?? 0) > 0) {
-          notes.push(
-            prov.tier === 'free'
-              ? `${json.skippedTier} non-:free dilewati`
-              : `${json.skippedTier} model :free dilewati`
-          );
-        }
-        const suffix = notes.length > 0 ? ` (${notes.join(', ')})` : '';
+        const suffix =
+          (json.skippedDuplicates ?? 0) > 0
+            ? ` (${json.skippedDuplicates} duplikat dilewati)`
+            : '';
         showToast('ok', `${json.provider?.modelCount ?? 0} model disinkronkan${suffix}.`);
       }
       void fetchOverview(true);
@@ -1578,6 +1685,59 @@ export function AdminDashboardView() {
       showToast(
         'ok',
         `${cleanModelName(model.name)} diubah menjadi ${nextStatus} & tersinkron.`
+      );
+      void fetchOverview(true);
+    } catch {
+      showToast('err', 'Gagal terhubung ke server.');
+    } finally {
+      setAdminModelBusyKey(null);
+    }
+  }
+
+  async function handleSetAdminModelTier(
+    model: AdminModelRow,
+    nextTier: 'paid' | 'free'
+  ) {
+    const busyKey = `${model.providerId}::${model.id}`;
+    setAdminModelBusyKey(busyKey);
+    try {
+      const res = await fetch('/api/admin/models/tier', {
+        method: 'PATCH',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          providerId: model.providerId,
+          modelId: model.id,
+          tier: nextTier,
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        provider?: AdminProviderRow;
+        models?: AdminModelRow[];
+      };
+      if (!res.ok || !json.ok) {
+        showToast('err', json.error || 'Gagal mengubah tier model.');
+        return;
+      }
+      mutationEpochRef.current += 1;
+      setOverview((prev) =>
+        prev
+          ? {
+              ...prev,
+              adminModels: json.models ?? prev.adminModels,
+              providers: json.provider
+                ? (prev.providers ?? []).map((p) =>
+                    p.id === json.provider!.id ? json.provider! : p
+                  )
+                : prev.providers,
+            }
+          : prev
+      );
+      showToast(
+        'ok',
+        `${cleanModelName(model.name)} diubah menjadi ${nextTier === 'paid' ? 'Paid' : 'Free'} & tersinkron ke web utama.`
       );
       void fetchOverview(true);
     } catch {
@@ -1832,30 +1992,7 @@ export function AdminDashboardView() {
         })}
       </nav>
 
-      <div className="space-y-2.5 border-t border-[#ECEEF3] p-4">
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setAutoLive((v) => !v)}
-            className={`cerra-admin-btn inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-full border text-xs font-medium ${
-              autoLive
-                ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                : 'border-[#E2E4EC] bg-white text-[#52605A]'
-            }`}
-          >
-            {autoLive ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-            <span>{autoLive ? 'Live 5s' : 'Dijeda'}</span>
-          </button>
-          <button
-            type="button"
-            aria-label="Muat ulang"
-            onClick={() => void fetchOverview(false)}
-            className="cerra-admin-btn flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[#E2E4EC] bg-white text-[#0D1F18] hover:border-[#064734]/40"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 transition-transform duration-300 ${loading ? 'animate-spin' : 'hover:rotate-45'}`} />
-          </button>
-        </div>
-
+      <div className="space-y-2.5 p-4">
         <div className="rounded-2xl bg-[#F7F7FF] px-3 py-2.5">
           <p className="truncate text-xs font-semibold text-[#0D1F18]">
             {adminUser.name || 'Admin'}
@@ -1906,22 +2043,15 @@ export function AdminDashboardView() {
     </div>
   ) : null;
 
+  const activeGroupOption = adminModelGroups.find((g) => g.key === adminModelGroupFilter) ?? null;
+  const filteredAdminModelGroups = adminModelGroups.filter((g) => {
+    const q = adminModelGroupSearch.trim().toLowerCase();
+    if (!q) return true;
+    return g.label.toLowerCase().includes(q) || g.key.toLowerCase().includes(q);
+  });
+
   return (
     <div className="min-h-screen bg-[#F7F7FF] text-[#0D1F18]">
-      {/* Mobile-only minimal header */}
-      <div className="sticky top-0 z-30 flex items-center justify-between border-b border-[#E2E4EC] bg-white/95 px-4 py-3 backdrop-blur-md lg:hidden">
-        <button
-          type="button"
-          aria-label="Buka menu"
-          onClick={() => setSidebarOpen(true)}
-          className="cerra-admin-btn flex h-9 w-9 items-center justify-center rounded-xl border border-[#E2E4EC] bg-white text-[#0D1F18]"
-        >
-          <Menu className="h-4 w-4" />
-        </button>
-        <p className="text-sm font-bold text-[#064734]">{activeNav.label}</p>
-        <span className="h-9 w-9" />
-      </div>
-
       {/* Mobile slide-over drawer */}
       {sidebarOpen && (
         <div
@@ -1942,27 +2072,47 @@ export function AdminDashboardView() {
         {sidebarContent}
       </aside>
 
-      {/* Main Content */}
-      <main className="lg:pl-64">
-        <div className="mx-auto max-w-6xl space-y-6 px-4 py-6 sm:px-8 sm:py-8">
-          <div key={`header-${section}`} className="cerra-admin-section flex flex-wrap items-end justify-between gap-3">
-            <div>
-              <h1 className="text-2xl font-bold tracking-tight text-[#0D1F18]">{activeNav.label}</h1>
-              <p className="mt-0.5 text-xs text-[#52605A]">
-                {section === 'overview' && 'Pantau metrik, trafik, dan kontrol API keys.'}
-                {section === 'users' && 'Seluruh pengguna dari database SQL dan kontrol blokir.'}
-                {section === 'gift' && 'Kirim bonus token langsung ke satu user atau semua pengguna.'}
-                {section === 'promos' && 'Buat dan atur masa berlaku kode promo.'}
-                {section === 'providers' && 'Tambah provider AI khusus Free atau Paid dengan deteksi fitur otomatis.'}
-                {section === 'models' && 'Pantau seluruh model per grup provider dan atur status Aktif, Nonaktif, atau Hapus.'}
-              </p>
+      {/* Main Content Shell with Persistent Sticky Top Header */}
+      <div className="lg:pl-64">
+        <header className="sticky top-0 z-30 border-b border-[#E2E4EC]/90 bg-[#F7F7FF]/92 backdrop-blur-md">
+          <div className="mx-auto flex min-h-16 max-w-6xl items-center justify-between gap-3 px-4 py-2.5 sm:px-8">
+            <div className="flex min-w-0 items-center gap-3">
+              <button
+                type="button"
+                aria-label="Buka menu"
+                onClick={() => setSidebarOpen(true)}
+                className="cerra-admin-btn flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[#E2E4EC] bg-white text-[#0D1F18] lg:hidden"
+              >
+                <Menu className="h-4 w-4" />
+              </button>
+              <div className="min-w-0">
+                <h1 className="truncate text-base font-bold tracking-tight text-[#0D1F18] sm:text-xl">
+                  {activeNav.label}
+                </h1>
+                <p className="hidden truncate text-[11px] text-[#52605A] sm:block">
+                  {section === 'overview' && 'Pantau metrik, trafik, dan kontrol API keys.'}
+                  {section === 'users' && 'Seluruh pengguna dari database SQL dan kontrol blokir.'}
+                  {section === 'gift' && 'Kirim bonus token langsung ke satu user atau semua pengguna.'}
+                  {section === 'promos' && 'Buat dan atur masa berlaku kode promo.'}
+                  {section === 'providers' && 'Tambah provider AI khusus Free atau Paid dengan deteksi fitur otomatis.'}
+                  {section === 'models' && 'Pantau seluruh model per grup provider, ubah tier Paid/Free, atau atur status Aktif.'}
+                </p>
+              </div>
             </div>
+
             {overview?.timestamp && (
-              <p className="font-mono text-[11px] text-[#52605A] tabular-nums">
-                Update {new Date(overview.timestamp).toLocaleTimeString('id-ID')}
-              </p>
+              <div className="inline-flex shrink-0 items-center gap-2 rounded-full border border-[#E2E4EC] bg-white px-3 py-1.5 text-[11px] font-medium text-[#52605A]">
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                <span className="font-mono tabular-nums">
+                  {new Date(overview.timestamp).toLocaleTimeString('id-ID')}
+                </span>
+              </div>
             )}
           </div>
+        </header>
+
+        <main>
+          <div className="mx-auto max-w-6xl space-y-6 px-4 py-6 sm:px-8 sm:py-7">
 
           {toast && (
             <div
@@ -3602,9 +3752,7 @@ export function AdminDashboardView() {
                     </button>
                   </div>
                   <p className="mt-2 text-[11px] text-[#52605A]">
-                    {provTier === 'free'
-                      ? 'Hanya impor model ber-tag :free (tag :free otomatis dihapus di web). Model yang sudah ada tidak diimpor ulang.'
-                      : 'Hanya impor model tanpa tag :free sebagai berbayar. Model yang sudah ada tidak diimpor ulang.'}
+                    Semua model Free maupun Paid (suara, teks, code, gambar, video, dll) diimpor otomatis. Pilihan ini menjadi tier default bagi model tanpa info harga eksplisit.
                   </p>
                 </div>
 
@@ -3871,42 +4019,52 @@ export function AdminDashboardView() {
             </div>
           )}
 
-          {/* MODELS MONITOR (GROUPED BY PROVIDER SOURCE WITH AKTIF / NONAKTIF / HAPUS) */}
+          {/* MODELS MONITOR (GROUPED BY PROVIDER SOURCE WITH PAID/FREE CUSTOM DROPDOWN & AKTIF / NONAKTIF / HAPUS) */}
           {section === 'models' && (
             <div key="section-models" className="cerra-admin-section space-y-5">
               {/* Summary + Filter Card */}
               <section className="cerra-admin-card rounded-3xl border border-[#E2E4EC] bg-white p-5">
-                <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
-                  <div className="flex flex-wrap items-center gap-2 text-xs">
-                    <span className="rounded-full bg-[#F7F7FF] px-3 py-1.5 font-semibold text-[#0D1F18] ring-1 ring-[#E2E4EC]">
-                      Total: <span className="font-mono">{allAdminModels.length}</span>
-                    </span>
-                    <span className="rounded-full bg-[#E6F0EC] px-3 py-1.5 font-semibold text-[#064734]">
-                      Aktif: <span className="font-mono">{allAdminModels.filter((m) => m.status === 'active').length}</span>
-                    </span>
-                    <span className="rounded-full bg-slate-100 px-3 py-1.5 font-semibold text-slate-600">
-                      Nonaktif: <span className="font-mono">{allAdminModels.filter((m) => m.status === 'nonactive').length}</span>
-                    </span>
-                    <span className="rounded-full bg-emerald-50 px-3 py-1.5 font-semibold text-emerald-700">
-                      Live di Web: <span className="font-mono">{allAdminModels.filter((m) => m.effectivelyLive).length}</span>
-                    </span>
+                <div className="flex flex-col gap-3.5 lg:flex-row lg:items-center lg:justify-between">
+                  <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center text-xs">
+                    <div className="flex items-center justify-between gap-2 rounded-2xl bg-[#F7F7FF] px-3.5 py-2 font-semibold text-[#0D1F18] ring-1 ring-[#E2E4EC]">
+                      <span className="text-[#52605A]">Total</span>
+                      <span className="font-mono font-bold tabular-nums">{allAdminModels.length}</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 rounded-2xl bg-[#E6F0EC] px-3.5 py-2 font-semibold text-[#064734]">
+                      <span>Aktif</span>
+                      <span className="font-mono font-bold tabular-nums">
+                        {allAdminModels.filter((m) => m.status === 'active').length}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 rounded-2xl bg-slate-100 px-3.5 py-2 font-semibold text-slate-600">
+                      <span>Nonaktif</span>
+                      <span className="font-mono font-bold tabular-nums">
+                        {allAdminModels.filter((m) => m.status === 'nonactive').length}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 rounded-2xl bg-emerald-50 px-3.5 py-2 font-semibold text-emerald-800 ring-1 ring-emerald-200/60">
+                      <span>Live di Web</span>
+                      <span className="font-mono font-bold tabular-nums">
+                        {allAdminModels.filter((m) => m.effectivelyLive).length}
+                      </span>
+                    </div>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
-                    <div className="relative flex-1 sm:w-64 sm:flex-none">
+                    <div className="relative min-w-0 flex-1 sm:w-64 sm:flex-none">
                       <Search className="pointer-events-none absolute top-1/2 left-3.5 h-3.5 w-3.5 -translate-y-1/2 text-[#52605A]" />
                       <input
                         type="text"
                         value={adminModelSearch}
                         onChange={(e) => setAdminModelSearch(e.target.value)}
-                        placeholder="Cari model atau grup..."
+                        placeholder="Cari nama atau ID model..."
                         className="h-10 w-full rounded-full border border-[#E2E4EC] bg-[#F7F7FF] pr-4 pl-9 text-xs text-[#0D1F18] placeholder:text-[#52605A] focus:border-[#064734] focus:bg-white focus:outline-none"
                       />
                     </div>
                     <button
                       type="button"
                       onClick={() => void fetchOverview(true)}
-                      className="inline-flex h-10 items-center gap-1.5 rounded-full border border-[#E2E4EC] bg-white px-4 text-xs font-semibold text-[#0D1F18] hover:border-[#064734]"
+                      className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-full border border-[#E2E4EC] bg-white px-4 text-xs font-semibold text-[#0D1F18] transition-colors hover:border-[#064734] hover:text-[#064734]"
                     >
                       <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
                       <span>Sinkronkan</span>
@@ -3914,50 +4072,49 @@ export function AdminDashboardView() {
                   </div>
                 </div>
 
-                {/* Group + Status Filter Pills */}
-                <div className="mt-4 flex flex-col gap-2.5 border-t border-[#ECEEF3] pt-3.5 sm:flex-row sm:items-center sm:justify-between">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setAdminModelGroupFilter('all')}
-                      className={`rounded-full px-3 py-1 text-[11px] font-semibold transition-colors ${
-                        adminModelGroupFilter === 'all'
-                          ? 'bg-[#064734] text-white'
-                          : 'border border-[#E2E4EC] bg-[#F7F7FF] text-[#52605A] hover:border-[#064734]/40'
-                      }`}
-                    >
-                      Semua Grup ({allAdminModels.length})
-                    </button>
-                    {adminModelGroups.map((grp) => (
-                      <button
-                        key={grp.key}
-                        type="button"
-                        onClick={() => setAdminModelGroupFilter(grp.key)}
-                        className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-semibold transition-colors ${
-                          adminModelGroupFilter === grp.key
-                            ? 'bg-[#064734] text-white'
-                            : 'border border-[#E2E4EC] bg-[#F7F7FF] text-[#0D1F18] hover:border-[#064734]/40'
-                        }`}
-                      >
-                        <span>{grp.label}</span>
-                        <span className="font-mono opacity-80">({grp.count})</span>
-                      </button>
-                    ))}
-                  </div>
+                {/* Bottom-Sheet Group Picker Trigger + Status Segmented Filter */}
+                <div className="mt-4 flex flex-col gap-3 border-t border-[#ECEEF3] pt-4 sm:flex-row sm:items-center sm:justify-between">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAdminModelGroupSearch('');
+                      setAdminModelGroupSheetOpen(true);
+                    }}
+                    className="inline-flex h-10 w-full items-center justify-between gap-2.5 rounded-full border border-[#E2E4EC] bg-[#F7F7FF] px-3.5 text-xs font-semibold text-[#0D1F18] transition-colors hover:border-[#064734]/45 hover:bg-[#E6F0EC]/45 sm:w-64"
+                  >
+                    <span className="flex min-w-0 items-center gap-2.5">
+                      {adminModelGroupFilter === 'all' ? (
+                        <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-[#E6F0EC] text-[#064734]">
+                          <Layers className="h-3.5 w-3.5" />
+                        </span>
+                      ) : (
+                        <ProviderLogo provider={adminModelGroupFilter} size="sm" />
+                      )}
+                      <span className="truncate">
+                        {activeGroupOption ? activeGroupOption.label : 'Semua Grup'}
+                      </span>
+                    </span>
+                    <span className="flex shrink-0 items-center gap-1.5">
+                      <span className="rounded-full bg-white px-2 py-0.5 font-mono text-[11px] font-semibold text-[#064734] tabular-nums ring-1 ring-[#E2E4EC]">
+                        {activeGroupOption ? activeGroupOption.count : allAdminModels.length}
+                      </span>
+                      <ChevronDown className="h-3.5 w-3.5 text-[#52605A]" />
+                    </span>
+                  </button>
 
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1.5 self-start rounded-full border border-[#E2E4EC] bg-[#F7F7FF] p-1 sm:self-auto">
                     {(['all', 'active', 'nonactive'] as const).map((st) => (
                       <button
                         key={st}
                         type="button"
                         onClick={() => setAdminModelStatusFilter(st)}
-                        className={`rounded-full px-3 py-1 text-[11px] font-semibold transition-colors ${
+                        className={`rounded-full px-3.5 py-1 text-[11px] font-semibold transition-colors ${
                           adminModelStatusFilter === st
-                            ? 'bg-[#0D1F18] text-white'
-                            : 'border border-[#E2E4EC] bg-white text-[#52605A] hover:border-[#0D1F18]/40'
+                            ? 'bg-[#0D1F18] text-white shadow-xs'
+                            : 'text-[#52605A] hover:text-[#0D1F18]'
                         }`}
                       >
-                        {st === 'all' ? 'Semua Status' : st === 'active' ? 'active' : 'nonactive'}
+                        {st === 'all' ? 'Semua Status' : st === 'active' ? 'Aktif' : 'Nonaktif'}
                       </button>
                     ))}
                   </div>
@@ -3989,50 +4146,56 @@ export function AdminDashboardView() {
                 </section>
               )}
 
-              {/* Grouped Model Cards (Xkiro, OpenRouter, etc.) */}
+              {/* Grouped Model Cards */}
               {groupedAdminModels.map((group) => (
                 <section
                   key={group.key}
                   className="cerra-admin-card space-y-4 rounded-3xl border border-[#E2E4EC] bg-white p-5"
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#ECEEF3] pb-3">
-                    <div className="flex items-center gap-2.5">
-                      <ProviderLogo provider={group.key} size="sm" />
+                  <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[#ECEEF3] pb-3.5">
+                    <div className="flex items-center gap-3">
+                      <ProviderLogo provider={group.key} size="md" />
                       <div>
                         <h2 className="text-sm font-bold text-[#0D1F18]">{group.label}</h2>
-                        <p className="text-[11px] text-[#52605A]">
-                          {group.items.length} model · {group.activeCount} active
+                        <p className="text-[11px] text-[#52605A] tabular-nums">
+                          {group.items.length} model · {group.activeCount} aktif
                         </p>
                       </div>
                     </div>
-                    <span className="rounded-full bg-[#F7F7FF] px-3 py-1 font-mono text-[11px] font-semibold text-[#064734] ring-1 ring-[#E2E4EC]">
-                      Grup {group.label}
+                    <span className="rounded-full bg-[#F7F7FF] px-3 py-1 font-mono text-[11px] font-semibold text-[#064734] ring-1 ring-[#E2E4EC] tabular-nums">
+                      {group.items.length} model
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-3">
+                  <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
                     {group.items.map((m) => {
-                      const busy = adminModelBusyKey === `${m.providerId}::${m.id}`;
+                      const cardKey = `${m.providerId}::${m.id}`;
+                      const busy = adminModelBusyKey === cardKey;
                       const isActive = m.status === 'active';
+                      const dropdownOpen = openTierDropdownKey === cardKey;
+
                       return (
                         <div
-                          key={`${m.providerId}:${m.id}`}
-                          className={`flex flex-col justify-between rounded-2xl border p-4 transition-colors ${
+                          key={cardKey}
+                          className={`relative flex flex-col justify-between rounded-2xl border p-4 transition-colors ${
+                            dropdownOpen ? 'z-30' : 'z-0'
+                          } ${
                             isActive
-                              ? 'border-[#E2E4EC] bg-[#F7F7FF]/55'
-                              : 'border-slate-200 bg-slate-100/75 opacity-90'
+                              ? 'border-[#E2E4EC] bg-[#F7F7FF]/65'
+                              : 'border-slate-200 bg-slate-100/80 opacity-90'
                           }`}
                         >
-                          <div>
+                          <div className="space-y-3">
+                            {/* Header Identity */}
                             <div className="flex items-start justify-between gap-2.5">
-                              <div className="flex min-w-0 items-start gap-2.5">
+                              <div className="flex min-w-0 flex-1 items-start gap-2.5">
                                 <ProviderLogo
                                   provider={m.group || m.provider}
                                   modelId={m.id}
                                   size="md"
                                 />
-                                <div className="min-w-0">
-                                  <p className="truncate text-xs font-bold text-[#0D1F18]">
+                                <div className="min-w-0 flex-1">
+                                  <p className="line-clamp-1 text-xs font-bold text-[#0D1F18]">
                                     {cleanModelName(m.name)}
                                   </p>
                                   <p className="truncate font-mono text-[10px] text-[#52605A]">
@@ -4041,95 +4204,119 @@ export function AdminDashboardView() {
                                 </div>
                               </div>
 
-                              <div className="flex shrink-0 flex-col items-end gap-1">
-                                <span
-                                  className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                                    isActive
-                                      ? 'bg-[#E6F0EC] text-[#064734]'
-                                      : 'bg-slate-200 text-slate-600'
-                                  }`}
-                                >
-                                  {isActive ? 'active' : 'nonactive'}
-                                </span>
-                                <span
-                                  className={`rounded-full px-2 py-0.5 text-[9px] font-bold uppercase ${
-                                    m.tier === 'paid'
-                                      ? 'bg-amber-100 text-amber-800'
-                                      : 'bg-emerald-100 text-emerald-800'
-                                  }`}
-                                >
-                                  {m.tier}
-                                </span>
+                              <span
+                                className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-semibold ${
+                                  isActive
+                                    ? 'bg-[#E6F0EC] text-[#064734]'
+                                    : 'bg-slate-200 text-slate-600'
+                                }`}
+                              >
+                                {isActive ? 'Aktif' : 'Nonaktif'}
+                              </span>
+                            </div>
+
+                            {/* Compact Spec Strip */}
+                            <div className="grid grid-cols-3 gap-1.5 rounded-xl border border-[#E2E4EC]/90 bg-white px-2.5 py-2 text-[10px]">
+                              <div className="min-w-0">
+                                <p className="text-[9px] font-medium text-[#52605A]">Konteks</p>
+                                <p className="truncate font-mono font-semibold text-[#0D1F18] tabular-nums">
+                                  {formatTokens(m.contextLength)}
+                                </p>
+                              </div>
+                              <div className="min-w-0">
+                                <p className="text-[9px] font-medium text-[#52605A]">Input/1M</p>
+                                <p className="truncate font-mono font-semibold text-[#064734] tabular-nums">
+                                  {m.tier === 'paid' ? formatPerMillionIdr(m.inputPrice) : 'Gratis'}
+                                </p>
+                              </div>
+                              <div className="min-w-0">
+                                <p className="text-[9px] font-medium text-[#52605A]">Output/1M</p>
+                                <p className="truncate font-mono font-semibold text-[#064734] tabular-nums">
+                                  {m.tier === 'paid' ? formatPerMillionIdr(m.outputPrice) : 'Gratis'}
+                                </p>
                               </div>
                             </div>
 
-                            <div className="mt-3 flex flex-wrap items-center gap-1.5 text-[10px]">
-                              <span className="rounded-md bg-white px-2 py-0.5 font-medium text-[#0D1F18] ring-1 ring-[#E2E4EC]">
+                            {/* Source & Capabilities */}
+                            <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                              <span className="rounded-md bg-white px-2 py-0.5 font-semibold text-[#0D1F18] ring-1 ring-[#E2E4EC]">
                                 {m.providerName}
                               </span>
                               {m.providerStatus === 'nonactive' && (
-                                <span className="rounded-md bg-amber-50 px-2 py-0.5 font-semibold text-amber-700 ring-1 ring-amber-200">
-                                  Provider nonactive
+                                <span className="rounded-md bg-amber-50 px-2 py-0.5 font-semibold text-amber-800 ring-1 ring-amber-200">
+                                  Provider nonaktif
                                 </span>
                               )}
-                              <span className="rounded-md bg-white px-2 py-0.5 font-mono text-[#52605A] ring-1 ring-[#E2E4EC]">
-                                {formatTokens(m.contextLength)} ctx
-                              </span>
-                              {m.tier === 'paid' && (
-                                <span className="rounded-md bg-white px-2 py-0.5 font-mono text-[#064734] ring-1 ring-[#E2E4EC]">
-                                  {formatPerMillionIdr(m.inputPrice)} / {formatPerMillionIdr(m.outputPrice)}
+                              {m.capabilities.slice(0, 4).map((cap) => (
+                                <span
+                                  key={cap}
+                                  className="rounded-md bg-white px-2 py-0.5 font-medium text-[#52605A] ring-1 ring-[#ECEEF3]"
+                                >
+                                  {CAP_LABELS[cap] || cap}
                                 </span>
-                              )}
+                              ))}
                             </div>
-
-                            {m.capabilities.length > 0 && (
-                              <div className="mt-2 flex flex-wrap gap-1">
-                                {m.capabilities.slice(0, 4).map((cap) => (
-                                  <span
-                                    key={cap}
-                                    className="rounded-full bg-white px-2 py-0.5 text-[9px] font-medium text-[#52605A] ring-1 ring-[#ECEEF3]"
-                                  >
-                                    {CAP_LABELS[cap] || cap}
-                                  </span>
-                                ))}
-                              </div>
-                            )}
                           </div>
 
-                          <div className="mt-4 flex items-center gap-1.5 border-t border-[#ECEEF3] pt-3">
-                            <button
-                              type="button"
-                              disabled={busy || isActive}
-                              onClick={() => void handleSetAdminModelStatus(m, 'active')}
-                              className={`flex-1 rounded-full px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
-                                isActive
-                                  ? 'cursor-default bg-[#064734] text-white'
-                                  : 'border border-[#E2E4EC] bg-white text-[#064734] hover:border-[#064734] hover:bg-[#E6F0EC]'
-                              } disabled:opacity-65`}
-                            >
-                              Aktif
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy || !isActive}
-                              onClick={() => void handleSetAdminModelStatus(m, 'nonactive')}
-                              className={`flex-1 rounded-full px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
-                                !isActive
-                                  ? 'cursor-default bg-slate-700 text-white'
-                                  : 'border border-[#E2E4EC] bg-white text-[#52605A] hover:border-slate-400 hover:bg-slate-100'
-                              } disabled:opacity-65`}
-                            >
-                              Nonaktif
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => void handleDeleteAdminModel(m)}
-                              className="inline-flex items-center gap-1 rounded-full border border-red-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-red-700 transition-colors hover:bg-red-50 disabled:opacity-55"
-                            >
-                              <Trash2 className="h-3 w-3" />
-                              <span>Hapus</span>
-                            </button>
+                          {/* Card Footer: Custom Paid/Free Dropdown + Active/Nonactive/Delete Controls */}
+                          <div className="mt-4 space-y-2.5 border-t border-[#ECEEF3] pt-3">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[11px] font-semibold text-[#52605A]">
+                                Status Harga
+                              </span>
+                              <AdminTierDropdown
+                                value={m.tier}
+                                disabled={busy}
+                                isOpen={dropdownOpen}
+                                onToggle={() =>
+                                  setOpenTierDropdownKey((prev) =>
+                                    prev === cardKey ? null : cardKey
+                                  )
+                                }
+                                onClose={() =>
+                                  setOpenTierDropdownKey((prev) =>
+                                    prev === cardKey ? null : prev
+                                  )
+                                }
+                                onChange={(nextTier) => void handleSetAdminModelTier(m, nextTier)}
+                              />
+                            </div>
+
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={busy || isActive}
+                                onClick={() => void handleSetAdminModelStatus(m, 'active')}
+                                className={`flex-1 rounded-full px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
+                                  isActive
+                                    ? 'cursor-default bg-[#064734] text-white'
+                                    : 'border border-[#E2E4EC] bg-white text-[#064734] hover:border-[#064734] hover:bg-[#E6F0EC]'
+                                } disabled:opacity-65`}
+                              >
+                                Aktif
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy || !isActive}
+                                onClick={() => void handleSetAdminModelStatus(m, 'nonactive')}
+                                className={`flex-1 rounded-full px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
+                                  !isActive
+                                    ? 'cursor-default bg-slate-700 text-white'
+                                    : 'border border-[#E2E4EC] bg-white text-[#52605A] hover:border-slate-400 hover:bg-slate-100'
+                                } disabled:opacity-65`}
+                              >
+                                Nonaktif
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleDeleteAdminModel(m)}
+                                className="inline-flex items-center gap-1 rounded-full border border-red-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-red-700 transition-colors hover:bg-red-50 disabled:opacity-55"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                                <span>Hapus</span>
+                              </button>
+                            </div>
                           </div>
                         </div>
                       );
@@ -4139,8 +4326,119 @@ export function AdminDashboardView() {
               ))}
             </div>
           )}
-        </div>
-      </main>
+          </div>
+        </main>
+      </div>
+
+      {/* Bottom-Sheet Modal: Pilih Grup Provider (Admin Models) */}
+      {adminModelGroupSheetOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[80] flex items-end justify-center bg-[#031B13]/30 px-2 pb-2 sm:px-4 sm:pb-4"
+            onClick={() => setAdminModelGroupSheetOpen(false)}
+          >
+            <div
+              className="animate-cerra-sheet flex max-h-[72dvh] w-full max-w-lg flex-col overflow-hidden rounded-3xl bg-white shadow-[0_-12px_40px_-8px_rgba(3,27,19,0.28)]"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex flex-col items-center pt-3 pb-1.5">
+                <span className="h-1 w-10 rounded-full bg-[#D4D9D6]" />
+              </div>
+
+              <div className="flex items-center justify-between px-5 pb-3">
+                <h2 className="text-base font-semibold text-[#0D1F18]">
+                  Pilih Grup Model
+                </h2>
+                <button
+                  type="button"
+                  aria-label="Tutup"
+                  onClick={() => setAdminModelGroupSheetOpen(false)}
+                  className="flex h-9 w-9 items-center justify-center rounded-full bg-[#F7F7FF] text-[#52605A] transition-colors hover:bg-[#E6F0EC] hover:text-[#064734]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="border-b border-[#ECEEF3] px-5 pb-3.5">
+                <div className="relative">
+                  <Search className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-[#52605A]" />
+                  <input
+                    type="text"
+                    value={adminModelGroupSearch}
+                    onChange={(e) => setAdminModelGroupSearch(e.target.value)}
+                    placeholder="Cari grup provider..."
+                    className="h-10 w-full rounded-full border border-[#E2E4EC] bg-[#F7F7FF]/80 pr-4 pl-10 text-sm text-[#0D1F18] placeholder:text-[#52605A]/70 focus:border-[#064734] focus:bg-white focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div
+                className="flex-1 space-y-1 overflow-y-auto px-3.5 py-3"
+                style={{ paddingBottom: 'max(1rem, env(safe-area-inset-bottom, 0px))' }}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAdminModelGroupFilter('all');
+                    setAdminModelGroupSheetOpen(false);
+                  }}
+                  className={`flex w-full items-center gap-3 rounded-2xl px-3.5 py-3 text-left transition-colors ${
+                    adminModelGroupFilter === 'all'
+                      ? 'bg-[#E6F0EC] text-[#064734]'
+                      : 'text-[#0D1F18] hover:bg-[#F7F7FF]'
+                  }`}
+                >
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#064734] text-[#F7F7FF]">
+                    <Layers className="h-4 w-4" />
+                  </span>
+                  <span className="flex-1 text-sm font-semibold">Semua Grup</span>
+                  <span className="font-mono text-xs text-[#52605A] tabular-nums">
+                    {allAdminModels.length}
+                  </span>
+                  {adminModelGroupFilter === 'all' && (
+                    <Check className="h-4 w-4 shrink-0 text-[#064734]" />
+                  )}
+                </button>
+
+                {filteredAdminModelGroups.map((grp) => {
+                  const active = adminModelGroupFilter === grp.key;
+                  return (
+                    <button
+                      key={grp.key}
+                      type="button"
+                      onClick={() => {
+                        setAdminModelGroupFilter(grp.key);
+                        setAdminModelGroupSheetOpen(false);
+                      }}
+                      className={`flex w-full items-center gap-3 rounded-2xl px-3.5 py-2.5 text-left transition-colors ${
+                        active
+                          ? 'bg-[#E6F0EC] text-[#064734]'
+                          : 'text-[#0D1F18] hover:bg-[#F7F7FF]'
+                      }`}
+                    >
+                      <ProviderLogo provider={grp.key} size="md" />
+                      <span className="min-w-0 flex-1 truncate text-sm font-medium">
+                        {grp.label}
+                      </span>
+                      <span className="font-mono text-xs text-[#52605A] tabular-nums">
+                        {grp.count}
+                      </span>
+                      {active && <Check className="h-4 w-4 shrink-0 text-[#064734]" />}
+                    </button>
+                  );
+                })}
+
+                {filteredAdminModelGroups.length === 0 && (
+                  <p className="py-8 text-center text-xs text-[#52605A]">
+                    Grup tidak ditemukan.
+                  </p>
+                )}
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
 
       {/* Ban User Centered Modal */}
       {banTarget &&

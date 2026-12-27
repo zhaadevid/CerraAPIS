@@ -13,6 +13,7 @@ import {
 import type { Language, ModelsTierFilter, TabKey } from '../lib/types';
 import { CERRA_LOGO_URL } from '../lib/assets';
 import { deriveProfileFromEmail } from '../lib/store';
+import { getCopy } from '../lib/i18n';
 
 interface SidebarNavProps {
   activeTab: TabKey;
@@ -45,6 +46,10 @@ export function SidebarNav({
   const [avatarErr, setAvatarErr] = useState<boolean>(false);
 
   useEffect(() => {
+    setAvatarErr(false);
+  }, [profileAvatar]);
+
+  useEffect(() => {
     if (!mobileOpen) return;
     const prev = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
@@ -62,10 +67,11 @@ export function SidebarNav({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [mobileOpen, onCloseMobile]);
 
+  const tNav = getCopy(language).nav;
   const modelSubItems: Array<{ key: ModelsTierFilter; label: string }> = [
-    { key: 'all', label: language === 'en' ? 'All Models' : 'Semua Models' },
-    { key: 'top', label: language === 'en' ? 'Top Models' : 'Teratas' },
-    { key: 'free', label: language === 'en' ? 'Free Models' : 'Gratis' },
+    { key: 'all', label: language === 'en' ? 'All Models' : 'Semua Model' },
+    { key: 'top', label: language === 'en' ? 'Top Models' : 'Model Teratas' },
+    { key: 'free', label: language === 'en' ? 'Free Models' : 'Model Gratis' },
   ];
 
   const derived = deriveProfileFromEmail(profileEmail);
@@ -188,7 +194,7 @@ export function SidebarNav({
               className={navItemClass(activeTab === 'dashboard')}
             >
               <LayoutDashboard className="h-4 w-4 shrink-0 transition-transform duration-200 group-hover:scale-110" />
-              <span className="truncate">Dashboard</span>
+              <span className="truncate">{tNav.dashboard}</span>
             </button>
           </div>
 
@@ -206,7 +212,7 @@ export function SidebarNav({
             >
               <span className="flex min-w-0 items-center gap-3">
                 <Boxes className="h-4 w-4 shrink-0 transition-transform duration-200 group-hover:scale-110" />
-                <span className="truncate">Models</span>
+                <span className="truncate">{tNav.models}</span>
               </span>
               <ChevronDown
                 className={`h-4 w-4 shrink-0 transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
@@ -296,7 +302,7 @@ export function SidebarNav({
               className={navItemClass(activeTab === 'topup')}
             >
               <Wallet className="h-4 w-4 shrink-0 transition-transform duration-200 group-hover:scale-110" />
-              <span className="truncate">Topup</span>
+              <span className="truncate">{tNav.topup}</span>
             </button>
           </div>
 
@@ -304,7 +310,7 @@ export function SidebarNav({
             className={`px-3 pt-4 pb-1.5 text-[10px] font-semibold tracking-wider text-[#52605A]/75 uppercase ${m4.className}`}
             style={m4.style}
           >
-            Developer
+            {language === 'en' ? 'Developer' : 'Pengembang'}
           </p>
 
           <div className={m5.className} style={m5.style}>
@@ -314,7 +320,7 @@ export function SidebarNav({
               className={navItemClass(activeTab === 'apikeys')}
             >
               <KeyRound className="h-4 w-4 shrink-0 transition-transform duration-200 group-hover:scale-110" />
-              <span className="truncate">API Keys</span>
+              <span className="truncate">{language === 'en' ? 'API Keys' : 'Kunci API'}</span>
             </button>
           </div>
 
@@ -336,7 +342,7 @@ export function SidebarNav({
               className={navItemClass(activeTab === 'profile')}
             >
               <User className="h-4 w-4 shrink-0 transition-transform duration-200 group-hover:scale-110" />
-              <span className="truncate">Profile</span>
+              <span className="truncate">{tNav.profile}</span>
             </button>
           </div>
         </nav>

@@ -131,6 +131,7 @@ function isKnownPathname(pathname: string): boolean {
   return (
     clean === '/' ||
     clean === '/login' ||
+    clean === '/forgot-password' ||
     clean === '/signup' ||
     clean === '/register' ||
     clean === '/terms' ||
@@ -166,7 +167,7 @@ type AppView = 'landing' | 'auth' | 'app' | 'terms' | 'privacy';
 
 function readInitialView(isAuthenticated: boolean): {
   view: AppView;
-  authMode: 'login' | 'signup';
+  authMode: 'login' | 'signup' | 'forgot';
   tab: TabKey;
 } {
   try {
@@ -203,6 +204,13 @@ function readInitialView(isAuthenticated: boolean): {
       }
       return { view: 'auth', authMode: 'signup', tab: 'dashboard' };
     }
+    if (cleanPath === '/forgot-password') {
+      if (isAuthenticated) {
+        window.history.replaceState({}, '', '/dashboard');
+        return { view: 'app', authMode: 'login', tab: 'dashboard' };
+      }
+      return { view: 'auth', authMode: 'forgot', tab: 'dashboard' };
+    }
     if (cleanPath === '/login') {
       if (isAuthenticated) {
         window.history.replaceState({}, '', '/dashboard');
@@ -227,7 +235,7 @@ export default function App() {
   const [state, setState] = useState<CerraState>(() => createInitialState());
   const [initialRoute] = useState(() => readInitialView(false));
   const [appView, setAppView] = useState<AppView>(initialRoute.view);
-  const [authMode, setAuthMode] = useState<'login' | 'signup'>(initialRoute.authMode);
+  const [authMode, setAuthMode] = useState<'login' | 'signup' | 'forgot'>(initialRoute.authMode);
   const [activeTab, setActiveTab] = useState<TabKey>(initialRoute.tab);
   const [modelsFilter, setModelsFilter] = useState<ModelsTierFilter>('all');
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(false);
@@ -439,6 +447,7 @@ export default function App() {
         const cleanPath = window.location.pathname.toLowerCase().replace(/\/+$/, '') || '/';
         if (
           cleanPath === '/login' ||
+          cleanPath === '/forgot-password' ||
           cleanPath === '/signup' ||
           cleanPath === '/register' ||
           cleanPath === '/sso-callback'
@@ -579,6 +588,14 @@ export default function App() {
             setAuthMode('signup');
             setAppView('auth');
           }
+        } else if (cleanLower === '/forgot-password') {
+          if (state.authenticated) {
+            setAppView('app');
+            setActiveTab('dashboard');
+          } else {
+            setAuthMode('forgot');
+            setAppView('auth');
+          }
         } else if (cleanLower === '/login') {
           if (state.authenticated) {
             setAppView('app');
@@ -630,7 +647,11 @@ export default function App() {
     return () => window.removeEventListener('hashchange', onHashChange);
   }, [state.authenticated]);
 
-  function navigateView(next: AppView, targetTab?: TabKey, nextAuthMode?: 'login' | 'signup') {
+  function navigateView(
+    next: AppView,
+    targetTab?: TabKey,
+    nextAuthMode?: 'login' | 'signup' | 'forgot'
+  ) {
     const resolvedNext: AppView =
       next === 'auth' && state.authenticated
         ? 'app'
@@ -648,14 +669,17 @@ export default function App() {
     }
     setAppView(resolvedNext);
     try {
+      const effectiveAuthMode = nextAuthMode || authMode;
       const targetUrl =
         resolvedNext === 'terms'
           ? '/terms'
           : resolvedNext === 'privacy'
           ? '/privacy'
           : resolvedNext === 'auth'
-          ? (nextAuthMode || authMode) === 'signup'
+          ? effectiveAuthMode === 'signup'
             ? '/signup'
+            : effectiveAuthMode === 'forgot'
+            ? '/forgot-password'
             : '/login'
           : resolvedNext === 'app'
           ? TAB_PATHS[nextTab] || '/dashboard'
@@ -1402,42 +1426,48 @@ export default function App() {
   useEffect(() => {
     if (typeof document === 'undefined' || isAdminPortalLocation()) return;
     if (appView === 'terms' || appView === 'privacy') return;
+    const isEn = state.profile.language === 'en';
     if (resetFlow) {
-      document.title = 'Reset Password — Cerra API';
+      document.title = isEn
+        ? 'Reset Password — Cerra API'
+        : 'Atur Ulang Kata Sandi — Cerra API';
       return;
     }
     if (notFoundPath) {
-      document.title =
-        state.profile.language === 'en'
-          ? 'Page Not Found — Cerra API'
-          : 'Halaman Tidak Ditemukan — Cerra API';
+      document.title = isEn
+        ? 'Page Not Found — Cerra API'
+        : 'Halaman Tidak Ditemukan — Cerra API';
       return;
     }
     if (appView === 'landing') {
-      document.title = 'Cerra API';
+      document.title = 'Cerra API — AI Gateway Indonesia';
       return;
     }
     if (appView === 'auth') {
       document.title =
         authMode === 'signup'
-          ? state.profile.language === 'en'
+          ? isEn
             ? 'Sign Up — Cerra API'
             : 'Daftar — Cerra API'
-          : state.profile.language === 'en'
+          : authMode === 'forgot'
+          ? isEn
+            ? 'Forgot Password — Cerra API'
+            : 'Lupa Kata Sandi — Cerra API'
+          : isEn
           ? 'Sign In — Cerra API'
           : 'Masuk — Cerra API';
       return;
     }
     const tabTitleMap: Record<TabKey, string> = {
-      dashboard: 'Dashboard — Cerra API',
-      models: 'Models — Cerra API',
+      dashboard: isEn ? 'Dashboard — Cerra API' : 'Dasbor — Cerra API',
+      models: isEn ? 'Models — Cerra API' : 'Model — Cerra API',
       chat: 'Cerra AI — Cerra API',
-      topup: 'Topup — Cerra API',
-      profile: 'Profile — Cerra API',
-      docs: state.profile.language === 'en' ? 'Documentation — Cerra API' : 'Dokumentasi — Cerra API',
-      apikeys: 'API Keys — Cerra API',
+      topup: isEn ? 'Topup — Cerra API' : 'Isi Saldo — Cerra API',
+      profile: isEn ? 'Profile — Cerra API' : 'Profil — Cerra API',
+      docs: isEn ? 'Documentation — Cerra API' : 'Dokumentasi — Cerra API',
+      apikeys: isEn ? 'API Keys — Cerra API' : 'Kunci API — Cerra API',
     };
-    document.title = tabTitleMap[activeTab] || 'Cerra API';
+    document.title = tabTitleMap[activeTab] || 'Cerra API — AI Gateway Indonesia';
   }, [appView, authMode, activeTab, resetFlow, notFoundPath, state.profile.language]);
 
   const shouldMountAutoSync =
@@ -1529,6 +1559,7 @@ export default function App() {
       <Suspense fallback={<ScreenSkeleton page="auth" />}>
         <AuthPage
           initialMode="login"
+          language={state.profile.language}
           signingOut={clerkSignOutPending}
           onSuccess={handleAuthSuccess}
           onOpenLegal={(type) => navigateView(type)}
@@ -1586,10 +1617,12 @@ export default function App() {
         <Suspense fallback={<ScreenSkeleton page="auth" />}>
           <AuthPage
             initialMode={authMode}
+            language={state.profile.language}
             signingOut={clerkSignOutPending}
             onSuccess={handleAuthSuccess}
             onOpenLegal={(type) => navigateView(type)}
             onBackToLanding={() => navigateView('landing')}
+            onModeChange={(nextMode) => setAuthMode(nextMode)}
           />
         </Suspense>
       </>
@@ -1604,10 +1637,12 @@ export default function App() {
         <Suspense fallback={<ScreenSkeleton page="auth" />}>
           <AuthPage
             initialMode={authMode}
+            language={state.profile.language}
             signingOut={clerkSignOutPending}
             onSuccess={handleAuthSuccess}
             onOpenLegal={(type) => navigateView(type)}
             onBackToLanding={() => navigateView('landing')}
+            onModeChange={(nextMode) => setAuthMode(nextMode)}
           />
         </Suspense>
       </>
@@ -1713,28 +1748,34 @@ export default function App() {
                 {resetFlow
                   ? state.profile.language === 'en'
                     ? 'Reset Password'
-                    : 'Reset Password'
+                    : 'Atur Ulang Kata Sandi'
                   : activeTab === 'dashboard'
-                  ? 'Dashboard'
+                  ? state.profile.language === 'en'
+                    ? 'Dashboard'
+                    : 'Dasbor'
                   : activeTab === 'models'
                   ? modelsFilter === 'top'
                     ? state.profile.language === 'en'
                       ? 'Models · Top'
-                      : 'Models · Teratas'
+                      : 'Model · Teratas'
                     : modelsFilter === 'free'
                     ? state.profile.language === 'en'
                       ? 'Models · Free'
-                      : 'Models · Gratis'
+                      : 'Model · Gratis'
                     : state.profile.language === 'en'
                     ? 'Models · All'
-                    : 'Models · Semua Models'
+                    : 'Model · Semua'
                   : activeTab === 'topup'
-                  ? 'Topup'
+                  ? state.profile.language === 'en'
+                    ? 'Topup'
+                    : 'Isi Saldo'
                   : activeTab === 'docs'
                   ? state.profile.language === 'en'
                     ? 'Documentation'
                     : 'Dokumentasi'
-                  : 'Profile'}
+                  : state.profile.language === 'en'
+                  ? 'Profile'
+                  : 'Profil'}
               </h1>
             </div>
 
@@ -1767,11 +1808,7 @@ export default function App() {
                   onGoModels={() => handleSelectModelsFilter('all')}
                   onGoChat={() => handleTabChange('chat')}
                   onGoApiKeys={openApiKeysPage}
-                  onGoDocs={() => {
-                    setPageDir('up');
-                    setActiveTab('docs');
-                    window.scrollTo({ top: 0, behavior: 'smooth' });
-                  }}
+                  onGoDocs={() => handleTabChange('docs')}
                 />
               )}
               {activeTab === 'docs' && (

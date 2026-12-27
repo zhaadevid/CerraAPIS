@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
+import { motion, AnimatePresence, useReducedMotion } from 'motion/react';
 import {
   ArrowRight,
   ArrowUpRight,
@@ -210,8 +210,8 @@ function AnimatedCounter({
 
 const FAQ_ID = [
   {
-    q: 'Bagaimana cara mendapatkan API key pertama saya?',
-    a: 'Buat akun gratis, buka halaman API Keys dari dashboard, lalu buat kunci baru yang langsung siap dipakai.',
+    q: 'Bagaimana cara mendapatkan kunci API pertama saya?',
+    a: 'Buat akun gratis, buka halaman Kunci API dari dasbor, lalu buat kunci baru yang langsung siap dipakai.',
   },
   {
     q: 'Apakah ada biaya langganan bulanan?',
@@ -255,6 +255,12 @@ export function LandingPage({
     totalRequestsProcessed: 0,
     totalUsers: 0,
   });
+  const prefersReducedMotion = useReducedMotion();
+  const [heroShimmerActive, setHeroShimmerActive] = useState<boolean>(false);
+
+  useEffect(() => {
+    setHeroShimmerActive(Boolean(prefersReducedMotion));
+  }, [language, prefersReducedMotion]);
 
   useEffect(() => {
     let active = true;
@@ -312,12 +318,12 @@ export function LandingPage({
         },
         {
           value: liveStats.totalRequestsProcessed,
-          label: 'Request Processed',
+          label: 'Requests Processed',
           accent: false,
         },
         {
           value: liveStats.totalUsers,
-          label: 'Total User',
+          label: 'Total Users',
           accent: false,
         },
       ]
@@ -329,12 +335,12 @@ export function LandingPage({
         },
         {
           value: liveStats.totalRequestsProcessed,
-          label: 'Request Processed',
+          label: 'Permintaan Diproses',
           accent: false,
         },
         {
           value: liveStats.totalUsers,
-          label: 'Total User',
+          label: 'Total Pengguna',
           accent: false,
         },
       ];
@@ -413,7 +419,13 @@ export function LandingPage({
               }
               className="hidden h-9 shrink-0 items-center whitespace-nowrap rounded-full bg-[#064734] px-5 text-xs font-semibold text-[#F7F7FF] transition-all duration-200 hover:bg-[#043627] active:scale-95 sm:inline-flex"
             >
-              {isAuthenticated ? 'Dashboard' : isEn ? 'Sign In' : 'Masuk'}
+              {isAuthenticated
+                ? isEn
+                  ? 'Dashboard'
+                  : 'Dasbor'
+                : isEn
+                ? 'Sign In'
+                : 'Masuk'}
             </button>
 
             <button
@@ -465,7 +477,13 @@ export function LandingPage({
                   }}
                   className="mt-2 flex h-11 w-full items-center justify-center rounded-full bg-[#064734] text-sm font-semibold text-[#F7F7FF] transition-transform active:scale-98"
                 >
-                  {isAuthenticated ? 'Dashboard' : isEn ? 'Sign In' : 'Masuk'}
+                  {isAuthenticated
+                    ? isEn
+                      ? 'Dashboard'
+                      : 'Dasbor'
+                    : isEn
+                    ? 'Sign In'
+                    : 'Masuk'}
                 </button>
               </nav>
             </motion.div>
@@ -478,29 +496,69 @@ export function LandingPage({
         <section className="mx-auto max-w-6xl px-4 pt-12 pb-14 sm:px-6 sm:pt-16 lg:px-8 lg:pt-20 lg:pb-16">
           <div className="grid grid-cols-1 items-stretch gap-10 lg:grid-cols-12 lg:gap-12">
             <div className="flex flex-col justify-center lg:col-span-6">
-              <motion.h1
-                {...fadeUpHero(0.04)}
-                className="font-bold tracking-tight text-[#0D1F18]"
-                style={{
-                  fontSize: 'clamp(2.25rem, 4.1vw, 3.45rem)',
-                  lineHeight: 1.08,
-                  textWrap: 'balance',
-                }}
-              >
-                {isEn ? (
-                  <>
-                    All AI Models
-                    <br />
-                    In One API Key
-                  </>
-                ) : (
-                  <>
-                    Kumpulan Model AI
-                    <br />
-                    Dalam Satu API Keys
-                  </>
-                )}
-              </motion.h1>
+              {(() => {
+                const heroLines = isEn
+                  ? [
+                      ['All', 'AI', 'Models'],
+                      ['In', 'One', 'API', 'Key'],
+                    ]
+                  : [
+                      ['Kumpulan', 'Model', 'AI'],
+                      ['Dalam', 'Satu', 'Kunci', 'API'],
+                    ];
+                const totalHeroWords = heroLines.reduce((sum, words) => sum + words.length, 0);
+                let runningIdx = 0;
+                return (
+                  <h1
+                    className="font-bold tracking-tight text-[#0D1F18]"
+                    style={{
+                      fontSize: 'clamp(2.25rem, 4.1vw, 3.45rem)',
+                      lineHeight: 1.12,
+                      textWrap: 'balance',
+                    }}
+                  >
+                    {heroLines.map((lineWords, lineIdx) => (
+                      <span
+                        key={`${language}-line-${lineIdx}`}
+                        className="block"
+                      >
+                        {lineWords.map((word, wordIdx) => {
+                          const currentIdx = runningIdx++;
+                          const isLastWord = currentIdx === totalHeroWords - 1;
+                          return (
+                            <motion.span
+                              key={`${language}-${lineIdx}-${wordIdx}-${word}`}
+                              initial={
+                                prefersReducedMotion ? { opacity: 1, y: 0 } : { opacity: 0, y: 18 }
+                              }
+                              animate={{ opacity: 1, y: 0 }}
+                              transition={
+                                prefersReducedMotion
+                                  ? { duration: 0 }
+                                  : {
+                                      duration: 0.48,
+                                      delay: 0.05 + currentIdx * 0.08,
+                                      ease: EASE_OUT,
+                                    }
+                              }
+                              onAnimationComplete={() => {
+                                if (isLastWord) {
+                                  setHeroShimmerActive(true);
+                                }
+                              }}
+                              className={`inline-block pb-[0.06em] align-bottom ${
+                                wordIdx < lineWords.length - 1 ? 'mr-[0.26em]' : ''
+                              } ${heroShimmerActive && !prefersReducedMotion ? 'cerra-hero-shimmer-text' : ''}`}
+                            >
+                              {word}
+                            </motion.span>
+                          );
+                        })}
+                      </span>
+                    ))}
+                  </h1>
+                );
+              })()}
 
               <motion.p
                 {...fadeUpHero(0.11)}
@@ -528,7 +586,7 @@ export function LandingPage({
                     {isAuthenticated
                       ? isEn
                         ? 'Open Dashboard'
-                        : 'Buka Dashboard'
+                        : 'Buka Dasbor'
                       : isEn
                       ? 'Create Account'
                       : 'Mulai Sekarang'}
@@ -893,7 +951,7 @@ export function LandingPage({
                       {isAuthenticated
                         ? isEn
                           ? 'Open Dashboard'
-                          : 'Buka Dashboard'
+                          : 'Buka Dasbor'
                         : isEn
                         ? 'Create Free Account'
                         : 'Daftar Sekarang'}
@@ -1003,7 +1061,7 @@ export function LandingPage({
               }}
               className="transition-colors hover:text-[#064734]"
             >
-              Terms
+              {isEn ? 'Terms' : 'Ketentuan'}
             </a>
             <a
               href="/privacy"
@@ -1013,7 +1071,7 @@ export function LandingPage({
               }}
               className="transition-colors hover:text-[#064734]"
             >
-              Privacy
+              {isEn ? 'Privacy' : 'Privasi'}
             </a>
             <button
               type="button"
@@ -1022,7 +1080,13 @@ export function LandingPage({
               }
               className="font-semibold text-[#064734] hover:underline"
             >
-              {isAuthenticated ? 'Dashboard' : isEn ? 'Sign In' : 'Masuk'}
+              {isAuthenticated
+                ? isEn
+                  ? 'Dashboard'
+                  : 'Dasbor'
+                : isEn
+                ? 'Sign In'
+                : 'Masuk'}
             </button>
           </div>
         </div>

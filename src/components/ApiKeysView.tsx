@@ -81,6 +81,15 @@ export function ApiKeysView({ language, onBack, onSessionExpired }: ApiKeysViewP
   } | null>(null);
   const [copiedSecret, setCopiedSecret] = useState<boolean>(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const loadKeys = useCallback(async () => {
     setLoading(true);
@@ -101,25 +110,40 @@ export function ApiKeysView({ language, onBack, onSessionExpired }: ApiKeysViewP
       if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
       setKeys(Array.isArray(json.items) ? json.items : []);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Gagal memuat daftar API key.');
+      setError(
+        err instanceof Error
+          ? err.message
+          : isEn
+          ? 'Failed to load API keys.'
+          : 'Gagal memuat daftar kunci API.'
+      );
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [isEn]);
 
   useEffect(() => {
     void loadKeys();
   }, [loadKeys]);
 
-  // Prevent background scroll when centered modal is open
+  // Prevent background scroll and allow Escape to close any open modal
   useEffect(() => {
-    if (!modalOpen && !createdSecret) return;
+    if (!modalOpen && !createdSecret && !confirmDeleteId) return;
     const prev = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (confirmDeleteId) setConfirmDeleteId(null);
+        else if (createdSecret) setCreatedSecret(null);
+        else if (modalOpen) setModalOpen(false);
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
     return () => {
       document.body.style.overflow = prev;
+      document.removeEventListener('keydown', onKeyDown);
     };
-  }, [modalOpen, createdSecret]);
+  }, [modalOpen, createdSecret, confirmDeleteId]);
 
   // Close open custom downward dropdowns when clicking outside
   useEffect(() => {
@@ -142,13 +166,17 @@ export function ApiKeysView({ language, onBack, onSessionExpired }: ApiKeysViewP
   }, [rateDropdownOpen, expiryDropdownOpen]);
 
   const rateOptions: Array<{ id: RatePreset; label: string; badge?: string }> = [
-    { id: 'unlimited', label: 'No Limit', badge: isEn ? 'Unlimited' : 'Tanpa Batas' },
-    { id: '30', label: isEn ? '30 req / minute' : '30 req / menit' },
-    { id: '60', label: isEn ? '60 req / minute' : '60 req / menit' },
-    { id: '120', label: isEn ? '120 req / minute' : '120 req / menit' },
-    { id: '300', label: isEn ? '300 req / minute' : '300 req / menit' },
-    { id: '1000', label: isEn ? '1.000 req / minute' : '1.000 req / menit' },
-    { id: 'custom', label: isEn ? 'Custom...' : 'Kustom...' },
+    {
+      id: 'unlimited',
+      label: isEn ? 'No Limit' : 'Tanpa Batas',
+      badge: isEn ? 'Unlimited' : 'Tak Terbatas',
+    },
+    { id: '30', label: isEn ? '30 req / minute' : '30 permintaan / menit' },
+    { id: '60', label: isEn ? '60 req / minute' : '60 permintaan / menit' },
+    { id: '120', label: isEn ? '120 req / minute' : '120 permintaan / menit' },
+    { id: '300', label: isEn ? '300 req / minute' : '300 permintaan / menit' },
+    { id: '1000', label: isEn ? '1.000 req / minute' : '1.000 permintaan / menit' },
+    { id: 'custom', label: isEn ? 'Custom...' : 'Khusus...' },
   ];
 
   const expiryOptions: Array<{ id: ExpiryPreset; label: string }> = isEn
@@ -170,13 +198,15 @@ export function ApiKeysView({ language, onBack, onSessionExpired }: ApiKeysViewP
         { id: '90d', label: '90 Hari' },
         { id: '365d', label: '1 Tahun' },
         { id: 'never', label: 'Tidak Pernah' },
-        { id: 'custom', label: 'Kustom...' },
+        { id: 'custom', label: 'Khusus...' },
       ];
 
   const activeRateLabel =
-    rateOptions.find((o) => o.id === ratePreset)?.label ?? '60 req / menit';
+    rateOptions.find((o) => o.id === ratePreset)?.label ??
+    (isEn ? '60 req / minute' : '60 permintaan / menit');
   const activeExpiryLabel =
-    expiryOptions.find((o) => o.id === expiryPreset)?.label ?? '30 Hari';
+    expiryOptions.find((o) => o.id === expiryPreset)?.label ??
+    (isEn ? '30 Days' : '30 Hari');
 
   function resetCreateModal() {
     setFormError('');
@@ -203,7 +233,7 @@ export function ApiKeysView({ language, onBack, onSessionExpired }: ApiKeysViewP
         setFormError(
           isEn
             ? 'Rate limit must be between 1 and 100,000 req/min.'
-            : 'Rate limit harus antara 1 sampai 100.000 req/menit.'
+            : 'Batas laju harus antara 1 sampai 100.000 permintaan/menit.'
         );
         return;
       }
@@ -246,7 +276,10 @@ export function ApiKeysView({ language, onBack, onSessionExpired }: ApiKeysViewP
         error?: string;
       };
       if (!res.ok || !json.item || !json.secretKey) {
-        throw new Error(json.error || 'Gagal membuat API key.');
+        throw new Error(
+          json.error ||
+            (isEn ? 'Failed to create API key.' : 'Gagal membuat kunci API.')
+        );
       }
 
       setKeys((prev) => [json.item!, ...prev]);
@@ -266,7 +299,13 @@ export function ApiKeysView({ language, onBack, onSessionExpired }: ApiKeysViewP
         expiresAt: json.item.expiresAt,
       });
     } catch (err: unknown) {
-      setFormError(err instanceof Error ? err.message : 'Gagal membuat API key.');
+      setFormError(
+        err instanceof Error
+          ? err.message
+          : isEn
+          ? 'Failed to create API key.'
+          : 'Gagal membuat kunci API.'
+      );
     } finally {
       setCreating(false);
     }
@@ -288,10 +327,21 @@ export function ApiKeysView({ language, onBack, onSessionExpired }: ApiKeysViewP
         item?: ApiKeyRecord;
         error?: string;
       };
-      if (!res.ok || !json.item) throw new Error(json.error || 'Gagal mengubah status key.');
+      if (!res.ok || !json.item) {
+        throw new Error(
+          json.error ||
+            (isEn ? 'Failed to update key status.' : 'Gagal mengubah status kunci.')
+        );
+      }
       setKeys((prev) => prev.map((k) => (k.id === key.id ? json.item! : k)));
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Gagal mengubah status key.');
+      setError(
+        err instanceof Error
+          ? err.message
+          : isEn
+          ? 'Failed to update key status.'
+          : 'Gagal mengubah status kunci.'
+      );
     }
   }
 
@@ -308,12 +358,21 @@ export function ApiKeysView({ language, onBack, onSessionExpired }: ApiKeysViewP
       }
       if (!res.ok) {
         const json = (await res.json().catch(() => ({}))) as { error?: string };
-        throw new Error(json.error || 'Gagal menghapus API key.');
+        throw new Error(
+          json.error ||
+            (isEn ? 'Failed to delete API key.' : 'Gagal menghapus kunci API.')
+        );
       }
       setKeys((prev) => prev.filter((k) => k.id !== id));
       setConfirmDeleteId(null);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Gagal menghapus API key.');
+      setError(
+        err instanceof Error
+          ? err.message
+          : isEn
+          ? 'Failed to delete API key.'
+          : 'Gagal menghapus kunci API.'
+      );
     }
   }
 
@@ -321,12 +380,18 @@ export function ApiKeysView({ language, onBack, onSessionExpired }: ApiKeysViewP
     if (!createdSecret) return;
     navigator.clipboard?.writeText(createdSecret.secretKey).catch(() => {});
     setCopiedSecret(true);
-    window.setTimeout(() => setCopiedSecret(false), 1800);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopiedSecret(false);
+    }, 1800);
   }
 
   function formatRateLabel(limit: number | null): string {
-    if (limit === null) return 'No Limit';
-    return `${limit.toLocaleString(isEn ? 'en-US' : 'id-ID')} / min`;
+    if (limit === null) return isEn ? 'No Limit' : 'Tanpa Batas';
+    return `${limit.toLocaleString(isEn ? 'en-US' : 'id-ID')} / ${isEn ? 'min' : 'mnt'}`;
   }
 
   return (
@@ -337,7 +402,7 @@ export function ApiKeysView({ language, onBack, onSessionExpired }: ApiKeysViewP
           <button
             type="button"
             onClick={onBack}
-            aria-label={isEn ? 'Back to Profile' : 'Kembali ke Profile'}
+            aria-label={isEn ? 'Back to Profile' : 'Kembali ke Profil'}
             className="cerra-back-btn flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-[#E2E4EC] bg-white text-[#0D1F18] hover:border-[#064734]/40 hover:text-[#064734]"
           >
             <ArrowLeft className="cerra-back-icon h-4 w-4" />
@@ -345,7 +410,7 @@ export function ApiKeysView({ language, onBack, onSessionExpired }: ApiKeysViewP
           <div className="flex items-center gap-2">
             <KeyRound className="h-4 w-4 text-[#064734]" />
             <h1 className="text-base font-semibold tracking-tight text-[#0D1F18] sm:text-lg">
-              API Keys
+              {isEn ? 'API Keys' : 'Kunci API'}
             </h1>
           </div>
         </div>
@@ -356,7 +421,7 @@ export function ApiKeysView({ language, onBack, onSessionExpired }: ApiKeysViewP
           className="inline-flex h-10 items-center gap-1.5 rounded-full bg-[#064734] px-4 text-xs font-semibold text-[#F7F7FF] whitespace-nowrap transition-colors hover:bg-[#043627] active:scale-95 sm:px-5 sm:text-sm"
         >
           <Plus className="h-4 w-4" />
-          <span>Create Keys</span>
+          <span>{isEn ? 'Create Key' : 'Buat Kunci'}</span>
         </button>
       </header>
 
@@ -378,12 +443,12 @@ export function ApiKeysView({ language, onBack, onSessionExpired }: ApiKeysViewP
                 <KeyRound className="h-7 w-7" />
               </span>
               <h2 className="mt-4 text-lg font-semibold text-[#0D1F18]">
-                {isEn ? 'No API keys yet' : 'Belum ada API Key'}
+                {isEn ? 'No API keys yet' : 'Belum ada kunci API'}
               </h2>
               <p className="mt-1.5 max-w-sm text-sm text-[#52605A]">
                 {isEn
                   ? 'Create a key with custom rate limits and expiration enforced automatically by the server.'
-                  : 'Buat API key dengan batas rate limit dan masa berlaku yang dijaga otomatis oleh server.'}
+                  : 'Buat kunci API dengan batas laju permintaan dan masa berlaku yang dijaga otomatis oleh server.'}
               </p>
               <button
                 type="button"
@@ -391,7 +456,7 @@ export function ApiKeysView({ language, onBack, onSessionExpired }: ApiKeysViewP
                 className="mt-6 inline-flex h-11 items-center gap-2 rounded-full bg-[#064734] px-6 text-sm font-semibold text-[#F7F7FF] transition-colors hover:bg-[#043627]"
               >
                 <Plus className="h-4 w-4" />
-                <span>Create Keys</span>
+                <span>{isEn ? 'Create Key' : 'Buat Kunci'}</span>
               </button>
             </div>
           ) : (
@@ -450,7 +515,7 @@ export function ApiKeysView({ language, onBack, onSessionExpired }: ApiKeysViewP
                         <div>
                           <p className="flex items-center gap-1.5 text-[#52605A]">
                             <Gauge className="h-3.5 w-3.5 text-[#064734]" />
-                            <span>Rate Limit</span>
+                            <span>{isEn ? 'Rate Limit' : 'Batas Laju'}</span>
                           </p>
                           <p className="mt-1 flex items-center gap-1.5 font-mono font-semibold text-[#0D1F18] tabular-nums">
                             {item.rateLimitPerMin === null && (
@@ -462,7 +527,7 @@ export function ApiKeysView({ language, onBack, onSessionExpired }: ApiKeysViewP
                         <div>
                           <p className="flex items-center gap-1.5 text-[#52605A]">
                             <Activity className="h-3.5 w-3.5 text-[#064734]" />
-                            <span>Request</span>
+                            <span>{isEn ? 'Requests' : 'Permintaan'}</span>
                           </p>
                           <p className="mt-1 font-mono font-semibold text-[#0D1F18] tabular-nums">
                             {item.requestCount.toLocaleString(isEn ? 'en-US' : 'id-ID')}
@@ -566,12 +631,12 @@ export function ApiKeysView({ language, onBack, onSessionExpired }: ApiKeysViewP
                     <KeyRound className="h-4 w-4" />
                   </span>
                   <h2 className="text-base font-semibold text-[#0D1F18]">
-                    Create Keys
+                    {isEn ? 'Create API Key' : 'Buat Kunci API'}
                   </h2>
                 </div>
                 <button
                   type="button"
-                  aria-label="Close"
+                  aria-label={isEn ? 'Close' : 'Tutup'}
                   onClick={() => setModalOpen(false)}
                   className="flex h-8 w-8 items-center justify-center rounded-full text-[#52605A] hover:bg-[#F7F7FF] hover:text-[#0D1F18]"
                 >
@@ -580,13 +645,13 @@ export function ApiKeysView({ language, onBack, onSessionExpired }: ApiKeysViewP
               </div>
 
               <div className="mt-5 space-y-4">
-                {/* Nama Keys */}
+                {/* Nama Kunci */}
                 <div>
                   <label
                     htmlFor="api-key-name"
                     className="mb-1.5 block text-xs font-medium text-[#52605A]"
                   >
-                    {isEn ? 'Key Name' : 'Nama Keys'}
+                    {isEn ? 'Key Name' : 'Nama Kunci'}
                   </label>
                   <input
                     id="api-key-name"
@@ -600,10 +665,10 @@ export function ApiKeysView({ language, onBack, onSessionExpired }: ApiKeysViewP
                   />
                 </div>
 
-                {/* Rate Limit — Custom Downward Dropdown (with No Limit) */}
+                {/* Rate Limit — Custom Downward Dropdown */}
                 <div ref={rateDropdownRef} className="relative">
                   <span className="mb-1.5 block text-xs font-medium text-[#52605A]">
-                    Rate Limit
+                    {isEn ? 'Rate Limit' : 'Batas Laju'}
                   </span>
                   <button
                     type="button"
@@ -679,7 +744,7 @@ export function ApiKeysView({ language, onBack, onSessionExpired }: ApiKeysViewP
                       required
                       value={customRate}
                       onChange={(e) => setCustomRate(e.target.value)}
-                      placeholder={isEn ? 'Requests per minute' : 'Jumlah request per menit'}
+                      placeholder={isEn ? 'Requests per minute' : 'Jumlah permintaan per menit'}
                       className="mt-2 h-11 w-full rounded-xl border border-[#E2E4EC] bg-[#F7F7FF]/70 px-3.5 font-mono text-sm text-[#0D1F18] focus:border-[#064734] focus:bg-white focus:outline-none"
                     />
                   )}
@@ -802,7 +867,7 @@ export function ApiKeysView({ language, onBack, onSessionExpired }: ApiKeysViewP
                 </h2>
                 <button
                   type="button"
-                  aria-label="Close"
+                  aria-label={isEn ? 'Close' : 'Tutup'}
                   onClick={() => setCreatedSecret(null)}
                   className="flex h-8 w-8 items-center justify-center rounded-full text-[#52605A] hover:bg-[#F7F7FF]"
                 >
@@ -823,7 +888,7 @@ export function ApiKeysView({ language, onBack, onSessionExpired }: ApiKeysViewP
                 <button
                   type="button"
                   onClick={copyFullSecret}
-                  aria-label="Copy API key"
+                  aria-label={isEn ? 'Copy API key' : 'Salin kunci API'}
                   className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#064734] text-[#F7F7FF] transition-colors hover:bg-[#043627]"
                 >
                   {copiedSecret ? (
@@ -838,8 +903,10 @@ export function ApiKeysView({ language, onBack, onSessionExpired }: ApiKeysViewP
                 <span className="font-medium text-[#0D1F18]">{createdSecret.name}</span>
                 <span className="font-mono tabular-nums">
                   {createdSecret.rateLimitPerMin === null
-                    ? 'No Limit'
-                    : `${createdSecret.rateLimitPerMin} req/min`}
+                    ? isEn
+                      ? 'No Limit'
+                      : 'Tanpa Batas'
+                    : `${createdSecret.rateLimitPerMin} ${isEn ? 'req/min' : 'permintaan/mnt'}`}
                 </span>
               </div>
 
