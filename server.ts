@@ -954,6 +954,14 @@ function isBlockedModel(id?: string, name?: string): boolean {
   const combined = `${id || ''} ${name || ''}`.toLowerCase();
   if (combined.includes('iceman')) return true;
   if (
+    /gpt[\s._-]*6[\s._-]*luna|\bluna\b.*gpt[\s._-]*6/i.test(combined) ||
+    combined.includes('gpt-6-luna') ||
+    combined.includes('gpt 6 luna') ||
+    combined.includes('gpt6-luna')
+  ) {
+    return true;
+  }
+  if (
     combined.includes('gemini-3.1-flash-lite-image') ||
     combined.includes('gemini-nano-banana-3') ||
     combined.includes('gemini-3-pro-image') ||
@@ -982,10 +990,27 @@ function deriveCapabilities(opts: {
   reasoning?: boolean;
   tools?: boolean;
   webSearch?: boolean;
+  isEmbedding?: boolean;
+  isTts?: boolean;
+  isStt?: boolean;
+  isMusicGen?: boolean;
 }): string[] {
   const caps = new Set<string>();
   const lower = `${opts.id} ${opts.name || ''}`.toLowerCase();
-  if (opts.inputModalities.includes('text') || opts.outputModalities.includes('text')) {
+  const outputsText = opts.outputModalities.includes('text');
+  const outputsMediaOnly =
+    !outputsText &&
+    (opts.outputModalities.includes('image') ||
+      opts.outputModalities.includes('video') ||
+      opts.outputModalities.includes('audio'));
+  if (
+    outputsText &&
+    !opts.isEmbedding &&
+    !opts.isStt &&
+    !opts.isTts &&
+    !opts.isMusicGen &&
+    !outputsMediaOnly
+  ) {
     caps.add('chat');
   }
   if (opts.vision || opts.inputModalities.includes('image')) {
@@ -994,20 +1019,37 @@ function deriveCapabilities(opts: {
   if (opts.inputModalities.includes('video') || opts.outputModalities.includes('video')) {
     caps.add('video');
   }
-  if (opts.inputModalities.includes('audio') || opts.outputModalities.includes('audio') || lower.includes('lyria') || lower.includes('lyra')) {
+  if (
+    opts.inputModalities.includes('audio') ||
+    opts.outputModalities.includes('audio') ||
+    opts.isTts ||
+    opts.isStt ||
+    opts.isMusicGen
+  ) {
     caps.add('audio');
   }
-  if (opts.reasoning || /r1|reason|think|intellect/i.test(lower)) {
-    caps.add('reasoning');
-  }
-  if (/coder|codestral|devstral|starcoder|codellama|\bcode\b/i.test(lower)) {
-    caps.add('code');
-  }
-  if (/tts|text-to-speech|elevenlabs|fish-audio|kokoro|playht|piper/i.test(lower)) {
+  if (opts.isTts) {
     caps.add('tts');
     caps.add('audio');
   }
-  if (opts.tools) {
+  if (opts.isStt) {
+    caps.add('stt');
+    caps.add('audio');
+  }
+  if (opts.isMusicGen) {
+    caps.add('music_gen');
+    caps.add('audio');
+  }
+  if (opts.isEmbedding) {
+    caps.add('embedding');
+  }
+  if (opts.reasoning) {
+    caps.add('reasoning');
+  }
+  if (/coder|codestral|devstral|starcoder|codellama|\bcode\b/i.test(lower) && !opts.isEmbedding) {
+    caps.add('code');
+  }
+  if (opts.tools && !opts.isEmbedding && !outputsMediaOnly) {
     caps.add('tools');
   }
   if (opts.webSearch) {
@@ -2317,23 +2359,78 @@ interface ReferenceModelMetadata {
 const cachedReferenceMetadataMap = new Map<string, ReferenceModelMetadata>();
 let cachedAt = 0;
 let cachedUsdToIdr = 18000;
-const CACHE_TTL_MS = 20 * 1000;
+const CACHE_TTL_MS = 2 * 1000;
+let catalogRevision = 1;
+let lastProviderHealthCheckAt: string | null = null;
 
-// Tracks runtime maintenance detected directly from upstream 503/maintenance errors (10 min TTL)
+type MaintenanceSource = 'upstream_error' | 'provider_health';
 const runtimeMaintenanceMap = new Map<string, string>();
+const runtimeMaintenanceSourceMap = new Map<string, MaintenanceSource>();
 const RUNTIME_MAINT_MS = 10 * 60 * 1000;
+const HEALTH_MAINT_MS = 60 * 1000;
 
-function markModelMaintenance(modelId: string, untilIso?: string | null) {
+function bumpCatalogRevision(purgeIds?: string[]) {
+  catalogRevision += 1;
+  cachedAt = 0;
+  if (purgeIds && purgeIds.length > 0) {
+    const normalized = new Set(purgeIds.map((id) => id.trim().toLowerCase()).filter(Boolean));
+    for (const id of normalized) {
+      runtimeMaintenanceMap.delete(id);
+      runtimeMaintenanceSourceMap.delete(id);
+    }
+    cachedModels = cachedModels.filter((m) => {
+      const mId = (m.id || '').trim().toLowerCase();
+      const mUp = (m.upstreamId || '').trim().toLowerCase();
+      return !normalized.has(mId) && !normalized.has(mUp);
+    });
+  }
+}
+
+function markModelMaintenance(
+  modelId: string,
+  untilIso?: string | null,
+  source: MaintenanceSource = 'upstream_error'
+): boolean {
+  const cleanKey = (modelId || '').trim();
+  if (!cleanKey) return false;
+  const fallbackMs = source === 'provider_health' ? HEALTH_MAINT_MS : RUNTIME_MAINT_MS;
   const until =
     untilIso && Number.isFinite(Date.parse(untilIso))
       ? new Date(Date.parse(untilIso)).toISOString()
-      : new Date(Date.now() + RUNTIME_MAINT_MS).toISOString();
-  runtimeMaintenanceMap.set(modelId, until);
-  const target = cachedModels.find((m) => m.id === modelId);
+      : new Date(Date.now() + fallbackMs).toISOString();
+  const prevUntil = runtimeMaintenanceMap.get(cleanKey);
+  const wasMaint = Boolean(prevUntil && Date.now() < Date.parse(prevUntil));
+  runtimeMaintenanceMap.set(cleanKey, until);
+  runtimeMaintenanceSourceMap.set(cleanKey, source);
+  const target = cachedModels.find(
+    (m) => m.id === cleanKey || m.upstreamId === cleanKey
+  );
   if (target) {
     target.status = 'maintenance';
     target.maintenanceUntil = until;
   }
+  return !wasMaint;
+}
+
+function clearModelMaintenance(
+  modelId: string,
+  onlySource?: MaintenanceSource
+): boolean {
+  const cleanKey = (modelId || '').trim();
+  if (!cleanKey || !runtimeMaintenanceMap.has(cleanKey)) return false;
+  if (onlySource && runtimeMaintenanceSourceMap.get(cleanKey) !== onlySource) {
+    return false;
+  }
+  runtimeMaintenanceMap.delete(cleanKey);
+  runtimeMaintenanceSourceMap.delete(cleanKey);
+  const target = cachedModels.find(
+    (m) => m.id === cleanKey || m.upstreamId === cleanKey
+  );
+  if (target) {
+    target.status = 'active';
+    target.maintenanceUntil = null;
+  }
+  return true;
 }
 
 function getRuntimeMaintenanceUntil(modelId: string): string | null {
@@ -2341,10 +2438,23 @@ function getRuntimeMaintenanceUntil(modelId: string): string | null {
   if (!iso) return null;
   if (Date.now() >= Date.parse(iso)) {
     runtimeMaintenanceMap.delete(modelId);
+    runtimeMaintenanceSourceMap.delete(modelId);
     return null;
   }
   return iso;
 }
+
+const providerHealthMap = new Map<
+  string,
+  {
+    ok: boolean;
+    statusCode: number;
+    latencyMs: number;
+    checkedAt: string;
+    error?: string;
+  }
+>();
+let providerHealthInFlight = false;
 
 function isZeroPrice(val?: string | number): boolean {
   if (val === undefined || val === null || val === '') return false;
@@ -2701,31 +2811,8 @@ function isAlwaysFreeFamily(modelId: string, name?: string, group?: string): boo
 async function fetchAllFreeModels(): Promise<CerraModel[]> {
   await hydrateCustomProvidersFromSupabase();
   const now = Date.now();
-  if (cachedAt > 0 && now - cachedAt < CACHE_TTL_MS) {
-    // Keep runtime maintenance flags live and honor Admin-configured free/paid tier directly
-    return cachedModels
-      .filter(
-        (m) =>
-          m.source === 'custom' &&
-          !isBlockedModel(m.id, m.name) &&
-          (m.tier === 'free' || m.tier === 'paid')
-      )
-      .map((m) => {
-        const strictTier: 'free' | 'paid' = m.tier === 'paid' ? 'paid' : 'free';
-        const rt = getRuntimeMaintenanceUntil(m.id);
-        return {
-          ...m,
-          tier: strictTier,
-          inputPrice: strictTier === 'free' ? '0' : m.inputPrice || '0',
-          outputPrice: strictTier === 'free' ? '0' : m.outputPrice || '0',
-          status: rt && m.status !== 'maintenance' ? 'maintenance' : m.status,
-          maintenanceUntil: rt && m.status !== 'maintenance' ? rt : m.maintenanceUntil,
-        };
-      });
-  }
-
-  // Models come strictly from enabled (active) Admin-imported custom providers.
-  // If no custom providers are imported or all are disabled (nonactive), catalog stays empty (0 models).
+  // Always derive strictly from active, enabled Admin-imported custom providers
+  // so deleted/disabled models never linger in cache.
   const customModels = getEnabledCustomProviderModels();
 
   const seenDupKeys = new Set<string>();
@@ -3568,10 +3655,13 @@ app.get('/api/models', async (req, res) => {
       totalPages,
       providers,
       usdToIdr: cachedUsdToIdr,
+      revision: catalogRevision,
+      checkedAt: lastProviderHealthCheckAt,
     });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Failed to fetch free models';
-    if (cachedModels.length > 0) {
+    const liveOnly = getEnabledCustomProviderModels().filter((m) => !isBlockedModel(m.id, m.name));
+    if (liveOnly.length > 0) {
       const sanitizeItem = ({
         upstreamId: _upstreamId,
         source: _source,
@@ -3579,14 +3669,16 @@ app.get('/api/models', async (req, res) => {
         ...rest
       }: CerraModel) => rest;
       res.status(200).json({
-        items: cachedModels.slice(0, 20).map(sanitizeItem),
-        total: cachedModels.length,
-        totalAll: cachedModels.length,
+        items: liveOnly.slice(0, 20).map(sanitizeItem),
+        total: liveOnly.length,
+        totalAll: liveOnly.length,
         page: 1,
         limit: 20,
-        totalPages: Math.max(1, Math.ceil(cachedModels.length / 20)),
+        totalPages: Math.max(1, Math.ceil(liveOnly.length / 20)),
         providers: [],
         usdToIdr: cachedUsdToIdr,
+        revision: catalogRevision,
+        checkedAt: lastProviderHealthCheckAt,
         stale: true,
       });
       return;
@@ -3596,6 +3688,32 @@ app.get('/api/models', async (req, res) => {
       supportUrl: CERRA_SUPPORT_URL,
     });
   }
+});
+
+// GET /api/models/health — Ultra-lightweight 2s live maintenance & catalog revision endpoint
+app.get('/api/models/health', async (_req, res) => {
+  await hydrateCustomProvidersFromSupabase();
+  const activeModels = getEnabledCustomProviderModels().filter(
+    (m) => !isBlockedModel(m.id, m.name)
+  );
+  const statuses: Record<
+    string,
+    { status: 'active' | 'maintenance'; maintenanceUntil: string | null }
+  > = {};
+  for (const m of activeModels) {
+    statuses[m.id] = {
+      status: m.status === 'maintenance' ? 'maintenance' : 'active',
+      maintenanceUntil: m.maintenanceUntil ?? null,
+    };
+  }
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    ok: true,
+    revision: catalogRevision,
+    totalActive: activeModels.length,
+    checkedAt: lastProviderHealthCheckAt,
+    statuses,
+  });
 });
 
 // GET /api/v1/models — OpenAI-compatible pay-as-you-go gateway model list
@@ -7287,7 +7405,7 @@ function normalizeStoredCustomProvider(item: StoredCustomProvider): StoredCustom
   const statusVal: 'active' | 'nonactive' = enabledBool ? 'active' : 'nonactive';
   const normalizedModels: CerraModel[] = Array.isArray(item.importedModels)
     ? item.importedModels
-        .filter((m) => Boolean(m) && typeof m.id === 'string')
+        .filter((m) => Boolean(m) && typeof m.id === 'string' && !isBlockedModel(m.id, m.name))
         .map((m) => {
           const rawUpstream =
             typeof m.upstreamId === 'string' && m.upstreamId.trim() ? m.upstreamId.trim() : m.id.trim();
@@ -7609,6 +7727,7 @@ function buildAdminModelsList() {
       prov.enabled && prov.status !== 'nonactive' ? 'active' : 'nonactive';
     const sourceGroup = resolveProviderSourceGroup(prov);
     for (const m of prov.importedModels || []) {
+      if (isBlockedModel(m.id, m.name)) continue;
       const modelStatus: 'active' | 'nonactive' =
         m.adminStatus === 'nonactive' || (m.status as string) === 'nonactive'
           ? 'nonactive'
@@ -8337,6 +8456,10 @@ function autoDetectCustomModel(
     rawItem.model_info && typeof rawItem.model_info === 'object'
       ? (rawItem.model_info as Record<string, unknown>)
       : {};
+  const modalitiesObj =
+    rawItem.modalities && typeof rawItem.modalities === 'object' && !Array.isArray(rawItem.modalities)
+      ? (rawItem.modalities as Record<string, unknown>)
+      : {};
   const inputSet = new Set<string>();
   const outputSet = new Set<string>();
 
@@ -8347,6 +8470,10 @@ function autoDetectCustomModel(
         const cleanMod = mod.trim().toLowerCase();
         if (cleanMod === 'file' || cleanMod === 'pdf' || cleanMod === 'document') {
           target.add('file');
+        } else if (cleanMod === 'vision') {
+          target.add('image');
+        } else if (cleanMod === 'speech' || cleanMod === 'sound' || cleanMod === 'music') {
+          target.add('audio');
         } else {
           target.add(cleanMod);
         }
@@ -8356,9 +8483,11 @@ function autoDetectCustomModel(
   collectModalities(arch.input_modalities, inputSet);
   collectModalities(rawItem.input_modalities, inputSet);
   collectModalities(modelInfoObj.input_modalities, inputSet);
+  collectModalities(modalitiesObj.input, inputSet);
   collectModalities(arch.output_modalities, outputSet);
   collectModalities(rawItem.output_modalities, outputSet);
   collectModalities(modelInfoObj.output_modalities, outputSet);
+  collectModalities(modalitiesObj.output, outputSet);
 
   const modalityStr = [
     typeof arch.modality === 'string' ? arch.modality : '',
@@ -8373,7 +8502,7 @@ function autoDetectCustomModel(
     if (left.includes('image')) inputSet.add('image');
     if (left.includes('audio')) inputSet.add('audio');
     if (left.includes('video')) inputSet.add('video');
-    if (left.includes('file')) inputSet.add('file');
+    if (left.includes('file') || left.includes('pdf')) inputSet.add('file');
     if (right.includes('text')) outputSet.add('text');
     if (right.includes('image')) outputSet.add('image');
     if (right.includes('audio')) outputSet.add('audio');
@@ -8390,30 +8519,78 @@ function autoDetectCustomModel(
     if (modalityStr.includes('video')) inputSet.add('video');
   }
 
+  const modeHint = [
+    typeof rawItem.type === 'string' ? rawItem.type : '',
+    typeof rawItem.task === 'string' ? rawItem.task : '',
+    typeof rawItem.mode === 'string' ? rawItem.mode : '',
+    typeof modelInfoObj.mode === 'string' ? modelInfoObj.mode : '',
+  ]
+    .join(' ')
+    .toLowerCase();
+
+  const hasExplicitInputModalities = inputSet.size > 0;
+  const hasExplicitOutputModalities = outputSet.size > 0;
+
   const supportedParams = Array.isArray(rawItem.supported_parameters)
     ? rawItem.supported_parameters
         .filter((p): p is string => typeof p === 'string')
         .map((p) => p.trim().toLowerCase())
     : [];
+  const hasExplicitSupportedParams = supportedParams.length > 0;
 
-  const isEmbeddingOnly = /embed|embedding|rerank|bge-|e5-/i.test(lower);
+  const isEmbeddingOnly =
+    /\b(embed|embedding|rerank)\b/.test(modeHint) ||
+    /embed|embedding|rerank|bge-|e5-|voyage-/i.test(lower);
+  const isModerationOnly =
+    modeHint.includes('moderation') || /moderation|llama-guard|omni-moderation/i.test(lower);
   const hasImageGen =
     outputSet.has('image') ||
-    /dall-e|imagen|flux|stable-diffusion|sdxl|sd3|midjourney|image-gen|seedream|ideogram|gpt-image|recraft/i.test(lower);
+    modeHint.includes('image_generation') ||
+    modeHint.includes('text-to-image') ||
+    (!hasExplicitOutputModalities &&
+      /dall-e|imagen|flux|stable-diffusion|sdxl|sd3|midjourney|image-gen|seedream|ideogram|gpt-image|recraft/i.test(
+        lower
+      ));
+  const hasMusicGen =
+    modeHint.includes('music') ||
+    (!hasExplicitOutputModalities &&
+      /\b(suno|udio|lyria|lyra|musicgen|ace-step|minimax-music)\b/i.test(lower));
   const hasTts =
-    /tts|text-to-speech|elevenlabs|fish-audio|kokoro|playht|piper/i.test(lower);
+    modeHint.includes('audio_speech') ||
+    modeHint.includes('text-to-speech') ||
+    modeHint.includes('tts') ||
+    (!hasExplicitOutputModalities &&
+      /\b(tts|text-to-speech|elevenlabs|fish-audio|kokoro|playht|piper)\b/i.test(lower));
+  const hasStt =
+    modeHint.includes('audio_transcription') ||
+    modeHint.includes('speech-to-text') ||
+    modeHint.includes('asr') ||
+    (!hasExplicitInputModalities &&
+      /\b(whisper|transcribe|asr|speech-to-text|stt|deepgram|parakeet)\b/i.test(lower));
   const hasAudio =
     hasTts ||
+    hasStt ||
+    hasMusicGen ||
     inputSet.has('audio') ||
-    outputSet.has('audio') ||
-    /whisper|transcribe|suno|udio|lyria/i.test(lower);
+    outputSet.has('audio');
   const hasVideo =
     inputSet.has('video') ||
     outputSet.has('video') ||
-    /sora|veo|kling|runway|luma|hailuo|pika|vidu|seedance|wanx|wan-\d/i.test(lower);
+    modeHint.includes('video') ||
+    (!hasExplicitOutputModalities &&
+      /sora|veo|kling|runway|luma|hailuo|pika|vidu|seedance|wanx|wan-\d/i.test(lower));
   const hasVision =
     inputSet.has('image') ||
-    /vision|\bvl\b|-vl-|gpt-4o|gpt-4\.1|gpt-4\.5|gpt-5|claude-3|claude-4|gemini-|gemma-3|pixtral|llava|internvl|qwen.*vl|molmo|glm-4v|kimi-vl|grok-2-vision|grok-3|grok-4/i.test(lower);
+    (!hasExplicitInputModalities &&
+      !isEmbeddingOnly &&
+      !isModerationOnly &&
+      !hasTts &&
+      !hasStt &&
+      !hasMusicGen &&
+      !hasImageGen &&
+      /vision|\bvl\b|-vl-|gpt-4o|gpt-4\.1|gpt-4\.5|gpt-5|claude-3|claude-4|gemini-|gemma-3|pixtral|llava|internvl|qwen.*vl|molmo|glm-4v|kimi-vl|grok-2-vision|grok-3|grok-4/i.test(
+        lower
+      ));
 
   const rawCaps = rawItem.capabilities;
   const rawCapObj =
@@ -8430,8 +8607,19 @@ function autoDetectCustomModel(
     supportedParams.includes('reasoning') ||
     supportedParams.includes('include_reasoning') ||
     Boolean(modelInfoObj.supports_reasoning) ||
-    /\br1\b|\bo1\b|\bo3\b|\bo4\b|reason|thinking|-think\b|deepseek-r|qwq|intellect/i.test(lower);
-  const isPureMediaOrEmbed = isEmbeddingOnly || ((hasImageGen || hasTts || hasVideo) && !outputSet.has('text'));
+    (!hasExplicitSupportedParams &&
+      !isEmbeddingOnly &&
+      !isModerationOnly &&
+      /\br1\b|\bo1\b|\bo3\b|\bo4\b|reason|thinking|-think\b|deepseek-r|qwq|intellect/i.test(lower));
+
+  const isPureMediaOrEmbed =
+    isEmbeddingOnly ||
+    isModerationOnly ||
+    hasStt ||
+    hasTts ||
+    hasMusicGen ||
+    ((hasImageGen || hasVideo) && !outputSet.has('text'));
+
   const detectTools =
     Boolean(rawCapObj.tools) ||
     Boolean(rawCapObj.function_calling) ||
@@ -8439,21 +8627,33 @@ function autoDetectCustomModel(
     supportedParams.includes('tools') ||
     supportedParams.includes('tool_choice') ||
     Boolean(modelInfoObj.supports_function_calling) ||
-    (!isPureMediaOrEmbed && /gpt-4|gpt-5|claude-|gemini-|mistral|llama-3|deepseek|qwen/i.test(lower));
+    (!hasExplicitSupportedParams &&
+      !isPureMediaOrEmbed &&
+      !/deepseek-r1|\bqwq\b/i.test(lower) &&
+      /gpt-4|gpt-5|claude-|gemini-|mistral|llama-3|deepseek|qwen/i.test(lower));
+
   const detectWebSearch =
     Boolean(rawCapObj.web_search) ||
     rawCapArr.includes('web_search') ||
     supportedParams.includes('web_search_options') ||
     Boolean(modelInfoObj.supports_web_search) ||
-    /sonar|perplexity|online|search/i.test(lower);
+    (!hasExplicitSupportedParams && /sonar|perplexity|online|search/i.test(lower));
 
-  if (inputSet.size === 0) inputSet.add('text');
-  if (hasVision) inputSet.add('image');
-  if (hasAudio && !hasTts) inputSet.add('audio');
-  if (outputSet.size === 0) {
+  // Populate missing modalities cleanly without overriding explicit provider metadata
+  if (!hasExplicitInputModalities) {
+    if (hasStt) {
+      inputSet.add('audio');
+    } else {
+      inputSet.add('text');
+      if (hasVision) inputSet.add('image');
+    }
+  }
+  if (!hasExplicitOutputModalities) {
     if (hasImageGen) outputSet.add('image');
-    else if (hasTts) outputSet.add('audio');
+    else if (hasTts || hasMusicGen) outputSet.add('audio');
     else if (hasVideo) outputSet.add('video');
+    else if (hasStt) outputSet.add('text');
+    else if (isEmbeddingOnly) outputSet.add('embedding');
     else outputSet.add('text');
   }
 
@@ -8467,11 +8667,23 @@ function autoDetectCustomModel(
       reasoning: detectReasoning,
       tools: detectTools,
       webSearch: detectWebSearch,
+      isEmbedding: isEmbeddingOnly,
+      isTts: hasTts,
+      isStt: hasStt,
+      isMusicGen: hasMusicGen,
     })
   );
   if (hasImageGen) caps.add('image_gen');
   if (hasTts) {
     caps.add('tts');
+    caps.add('audio');
+  }
+  if (hasStt) {
+    caps.add('stt');
+    caps.add('audio');
+  }
+  if (hasMusicGen) {
+    caps.add('music_gen');
     caps.add('audio');
   }
   if (hasAudio) caps.add('audio');
@@ -8481,7 +8693,14 @@ function autoDetectCustomModel(
   }
 
   const meta = extractCustomModelMetadata(rawItem, cachedUsdToIdr);
-  const isTaggedFree = hasFreeTag(rawId);
+  const explicitTierFlag = String(rawItem.tier ?? rawItem.pricing_tier ?? '').trim().toLowerCase();
+  const isTaggedFree =
+    hasFreeTag(rawId) ||
+    /\(\s*free\s*\)|\[\s*free\s*\]/i.test(rawId) ||
+    rawItem.is_free === true ||
+    rawItem.free === true ||
+    explicitTierFlag === 'free';
+  const isTaggedPaid = explicitTierFlag === 'paid' || rawItem.is_paid === true;
   const hasPositiveExplicitPrice =
     meta.hasExplicitPricing &&
     (Number(meta.inputPrice) > 0 ||
@@ -8496,7 +8715,7 @@ function autoDetectCustomModel(
     ? 'free'
     : hasZeroExplicitPrice
     ? 'free'
-    : hasPositiveExplicitPrice
+    : hasPositiveExplicitPrice || isTaggedPaid
     ? 'paid'
     : prov.tier === 'paid'
     ? 'paid'
@@ -8509,15 +8728,18 @@ function autoDetectCustomModel(
       ? lookupReferenceModelMetadata(rawId, publicId)
       : null;
 
+  const defaultContextByKind = isEmbeddingOnly
+    ? 8192
+    : hasImageGen || hasTts || hasMusicGen || hasVideo
+    ? 4096
+    : 128000;
   const resolvedContextLength = meta.hasExplicitContext
     ? meta.contextLength
     : refMeta && refMeta.contextLength > 0
     ? refMeta.contextLength
-    : 128000;
+    : defaultContextByKind;
   const resolvedMaxOut =
     meta.maxOutputTokens ?? (refMeta?.maxOutputTokens && refMeta.maxOutputTokens > 0 ? refMeta.maxOutputTokens : null);
-  // Preserve underlying extracted/reference pricing in storage even when tier === 'free'
-  // (public APIs expose '0' when free, so toggling Free -> Paid preserves accurate prices)
   const resolvedInputPrice = meta.hasExplicitPricing
     ? meta.inputPrice
     : refMeta?.inputPrice || '0';
@@ -8586,7 +8808,8 @@ function extractUpstreamErrorSummary(rawBody: string): string {
 }
 
 async function syncCustomProviderModels(
-  prov: StoredCustomProvider
+  prov: StoredCustomProvider,
+  options?: { resetTiersToProvider?: boolean }
 ): Promise<
   | { ok: true; count: number; skippedDuplicates: number; skippedTier: number }
   | { ok: false; error: string }
@@ -8836,18 +9059,20 @@ async function syncCustomProviderModels(
 
       const detected: CerraModel[] = [];
       const seenBatchKeys = new Set<string>();
-      const skippedTier = 0;
+      let skippedTier = 0;
       let skippedDuplicates = 0;
+      const strictProviderTier = prov.tier === 'paid' ? 'paid' : 'free';
+      const resetTiers = Boolean(options?.resetTiersToProvider);
 
       // Order items gently so if a provider exposes both `:free` and paid for the exact same ID,
-      // the provider's preferred default tier registers first without skipping other unique Free/Paid models.
+      // the provider's preferred default tier registers first without skipping other unique models.
       const orderedRawList = [...rawList].sort((a, b) => {
         const aId = a && typeof a === 'object' ? String((a as Record<string, unknown>).id || '') : '';
         const bId = b && typeof b === 'object' ? String((b as Record<string, unknown>).id || '') : '';
         const aFree = hasFreeTag(aId) ? 1 : 0;
         const bFree = hasFreeTag(bId) ? 1 : 0;
         if (aFree === bFree) return 0;
-        return prov.tier === 'free' ? bFree - aFree : aFree - bFree;
+        return strictProviderTier === 'free' ? bFree - aFree : aFree - bFree;
       });
 
       for (const item of orderedRawList) {
@@ -8881,6 +9106,23 @@ async function syncCustomProviderModels(
           { id: model.id, upstreamId: rawId, name: model.name },
           { includeName: false }
         );
+        const lookupKeys = candidateKeys;
+        const preservedStatus = lookupKeys
+          .map((k) => prevStatusByKey.get(k))
+          .find((s): s is 'active' | 'nonactive' => Boolean(s));
+        const preservedTier = resetTiers
+          ? undefined
+          : lookupKeys
+              .map((k) => prevTierByKey.get(k))
+              .find((t): t is 'paid' | 'free' => Boolean(t));
+
+        const resolvedTier: 'paid' | 'free' = preservedTier ?? model.tier;
+        // Strictly enforce provider tier so switching Free -> Paid -> Free drops old-tier models completely
+        if (resolvedTier !== strictProviderTier) {
+          skippedTier += 1;
+          continue;
+        }
+
         if (
           candidateKeys.some(
             (key) => existingMatchKeys.has(key) || seenBatchKeys.has(key)
@@ -8893,20 +9135,8 @@ async function syncCustomProviderModels(
         for (const key of candidateKeys) {
           seenBatchKeys.add(key);
         }
-        const lookupKeys = getModelDuplicateKeys(
-          { id: model.id, upstreamId: rawId, name: model.name },
-          { includeName: false }
-        );
-        const preservedStatus = lookupKeys
-          .map((k) => prevStatusByKey.get(k))
-          .find((s): s is 'active' | 'nonactive' => Boolean(s));
-        const preservedTier = lookupKeys
-          .map((k) => prevTierByKey.get(k))
-          .find((t): t is 'paid' | 'free' => Boolean(t));
         model.adminStatus = preservedStatus ?? 'active';
-        if (preservedTier) {
-          model.tier = preservedTier;
-        }
+        model.tier = resolvedTier;
         detected.push(model);
       }
 
@@ -9325,6 +9555,11 @@ app.patch('/api/admin/providers/:id', async (req, res) => {
     }
   }
   let shouldResync = false;
+  let tierChanged = false;
+  const previousImportedIds = (target.importedModels || []).flatMap((m) => [
+    m.id,
+    m.upstreamId || '',
+  ]);
   if (req.body?.tier !== undefined) {
     const nextTier = typeof req.body.tier === 'string' ? req.body.tier.trim().toLowerCase() : '';
     if (nextTier !== 'paid' && nextTier !== 'free') {
@@ -9334,6 +9569,7 @@ app.patch('/api/admin/providers/:id', async (req, res) => {
     if (nextTier !== target.tier) {
       target.tier = nextTier;
       shouldResync = true;
+      tierChanged = true;
     }
   }
   if (typeof req.body?.name === 'string' && req.body.name.trim()) {
@@ -9366,7 +9602,9 @@ app.patch('/api/admin/providers/:id', async (req, res) => {
   let syncOk = true;
   let syncError: string | null = null;
   if (shouldResync) {
-    const resync = await syncCustomProviderModels(target);
+    const resync = await syncCustomProviderModels(target, {
+      resetTiersToProvider: tierChanged,
+    });
     syncOk = resync.ok;
     if (resync.ok) {
       syncStats = {
@@ -9375,6 +9613,13 @@ app.patch('/api/admin/providers/:id', async (req, res) => {
       };
     } else {
       syncError = resync.error;
+      // Even if upstream sync fails when switching provider tier, immediately remove mismatched-tier models
+      if (tierChanged) {
+        target.importedModels = (target.importedModels || []).filter(
+          (m) => (m.tier === 'paid' ? 'paid' : 'free') === target.tier
+        );
+        target.modelCount = target.importedModels.length;
+      }
     }
   }
 
@@ -9397,7 +9642,17 @@ app.patch('/api/admin/providers/:id', async (req, res) => {
     }
     console.warn('[Providers] Local cache write skipped:', err instanceof Error ? err.message : err);
   }
-  cachedAt = 0;
+  const currentIds = new Set(
+    (target.importedModels || []).flatMap((m) => [m.id, m.upstreamId || ''])
+  );
+  const removedOnPatch = previousImportedIds.filter((id) => id && !currentIds.has(id));
+  const purgeIds =
+    !target.enabled || target.status === 'nonactive'
+      ? [...previousImportedIds, ...Array.from(currentIds)]
+      : removedOnPatch.length > 0
+      ? removedOnPatch
+      : undefined;
+  bumpCatalogRevision(purgeIds);
   await fetchAllFreeModels().catch(() => []);
   res.json({
     ok: true,
@@ -9406,6 +9661,7 @@ app.patch('/api/admin/providers/:id', async (req, res) => {
     skippedDuplicates: syncStats?.skippedDuplicates ?? 0,
     skippedTier: syncStats?.skippedTier ?? 0,
     provider: toPublicCustomProvider(target),
+    models: buildAdminModelsList(),
   });
 });
 
@@ -9443,7 +9699,7 @@ app.post('/api/admin/providers/:id/sync', async (req, res) => {
     }
     console.warn('[Providers] Local cache write skipped:', err instanceof Error ? err.message : err);
   }
-  cachedAt = 0;
+  bumpCatalogRevision();
   await fetchAllFreeModels().catch(() => []);
   res.json({
     ok: syncRes.ok,
@@ -9477,7 +9733,10 @@ app.delete('/api/admin/providers/:id', async (req, res) => {
       return;
     }
   }
+  const removedProv = customProvidersStore.find((p) => p.id === id);
+  const purgeProvIds = (removedProv?.importedModels || []).flatMap((m) => [m.id, m.upstreamId || '']);
   deletedCustomProviderIds.add(id);
+  providerHealthMap.delete(id);
   customProvidersStore = customProvidersStore.filter((p) => p.id !== id);
   try {
     saveCustomProviders(customProvidersStore);
@@ -9488,7 +9747,7 @@ app.delete('/api/admin/providers/:id', async (req, res) => {
     }
     console.warn('[Providers] Local cache write skipped:', err instanceof Error ? err.message : err);
   }
-  cachedAt = 0;
+  bumpCatalogRevision(purgeProvIds);
   await fetchAllFreeModels().catch(() => []);
   res.json({ ok: true });
 });
@@ -9525,8 +9784,20 @@ app.patch('/api/admin/models/status', async (req, res) => {
     res.status(404).json({ ok: false, error: 'Provider tidak ditemukan.' });
     return;
   }
-  const targetModel = (targetProv.importedModels || []).find(
-    (m) => m.id === modelId || m.upstreamId === modelId
+  const matchModelId = (m: CerraModel, targetRaw: string) => {
+    const cleanTarget = stripFreeSuffix(targetRaw).toLowerCase();
+    const rawTarget = targetRaw.trim().toLowerCase();
+    const mId = (m.id || '').trim().toLowerCase();
+    const mUp = (m.upstreamId || '').trim().toLowerCase();
+    return (
+      mId === rawTarget ||
+      mUp === rawTarget ||
+      stripFreeSuffix(mId) === cleanTarget ||
+      stripFreeSuffix(mUp) === cleanTarget
+    );
+  };
+  const targetModel = (targetProv.importedModels || []).find((m) =>
+    matchModelId(m, modelId)
   );
   if (!targetModel) {
     res.status(404).json({ ok: false, error: 'Model tidak ditemukan pada provider ini.' });
@@ -9554,7 +9825,11 @@ app.patch('/api/admin/models/status', async (req, res) => {
     }
     console.warn('[AdminModels] Local cache write skipped:', err instanceof Error ? err.message : err);
   }
-  cachedAt = 0;
+  bumpCatalogRevision(
+    nextStatus === 'nonactive'
+      ? [targetModel.id, targetModel.upstreamId || '', modelId]
+      : undefined
+  );
   await fetchAllFreeModels().catch(() => []);
   res.json({
     ok: true,
@@ -9628,7 +9903,7 @@ app.patch('/api/admin/models/tier', async (req, res) => {
     }
     console.warn('[AdminModels] Local cache write skipped:', err instanceof Error ? err.message : err);
   }
-  cachedAt = 0;
+  bumpCatalogRevision();
   await fetchAllFreeModels().catch(() => []);
   res.json({
     ok: true,
@@ -9665,11 +9940,24 @@ async function handleDeleteAdminModel(req: express.Request, res: express.Respons
     return;
   }
 
-  const beforeLen = (targetProv.importedModels || []).length;
-  targetProv.importedModels = (targetProv.importedModels || []).filter(
-    (m) => m.id !== cleanModelId && m.upstreamId !== cleanModelId
-  );
-  if (targetProv.importedModels.length === beforeLen) {
+  const cleanTarget = stripFreeSuffix(cleanModelId).toLowerCase();
+  const rawTarget = cleanModelId.toLowerCase();
+  const removedModels: CerraModel[] = [];
+  targetProv.importedModels = (targetProv.importedModels || []).filter((m) => {
+    const mId = (m.id || '').trim().toLowerCase();
+    const mUp = (m.upstreamId || '').trim().toLowerCase();
+    const isMatch =
+      mId === rawTarget ||
+      mUp === rawTarget ||
+      stripFreeSuffix(mId) === cleanTarget ||
+      stripFreeSuffix(mUp) === cleanTarget;
+    if (isMatch) {
+      removedModels.push(m);
+      return false;
+    }
+    return true;
+  });
+  if (removedModels.length === 0) {
     res.status(404).json({ ok: false, error: 'Model tidak ditemukan.' });
     return;
   }
@@ -9694,7 +9982,10 @@ async function handleDeleteAdminModel(req: express.Request, res: express.Respons
     }
     console.warn('[AdminModels] Local cache write skipped:', err instanceof Error ? err.message : err);
   }
-  cachedAt = 0;
+  bumpCatalogRevision([
+    cleanModelId,
+    ...removedModels.flatMap((m) => [m.id, m.upstreamId || '']),
+  ]);
   await fetchAllFreeModels().catch(() => []);
   res.json({
     ok: true,
@@ -14032,6 +14323,176 @@ async function startServer() {
     }
     setTimeout(() => {
       void startTelegramBotPollerIfNeeded();
+    }, 2000);
+    // Real-time 2-second provider maintenance probe
+    const runProviderHealthProbe = async () => {
+      if (providerHealthInFlight) return;
+      const activeProviders = customProvidersStore.filter(
+        (p) => p.enabled && p.status !== 'nonactive' && Array.isArray(p.importedModels) && p.importedModels.length > 0
+      );
+      if (activeProviders.length === 0) {
+        lastProviderHealthCheckAt = new Date().toISOString();
+        return;
+      }
+      providerHealthInFlight = true;
+      let changedAny = false;
+      try {
+        await Promise.allSettled(
+          activeProviders.map(async (prov) => {
+            const started = Date.now();
+            const activeModels = (prov.importedModels || []).filter(
+              (m) => m.adminStatus !== 'nonactive' && !isBlockedModel(m.id, m.name)
+            );
+            if (activeModels.length === 0) return;
+
+            const urlCheck = await validateProviderBaseUrl(prov.baseUrl);
+            if (!urlCheck.ok) return;
+
+            let apiKey = '';
+            try {
+              apiKey = sanitizeProviderApiKey(decryptProviderSecret(prov.apiKeyEncrypted));
+            } catch {
+              return;
+            }
+            if (!apiKey) return;
+
+            const endpoint = buildCandidateCustomModelsEndpoints(urlCheck.normalizedUrl)[0];
+            if (!endpoint) return;
+
+            const headers: Record<string, string> = {
+              Accept: 'application/json',
+              'User-Agent': 'Cerra-API-Health/1.0',
+            };
+            applyCustomProviderAuthHeaders(headers, apiKey, prov.authScheme || 'bearer');
+
+            try {
+              const probeRes = await fetchWithSafeProviderRedirects(endpoint, {
+                method: 'GET',
+                headers,
+                signal: AbortSignal.timeout(3500),
+              });
+              const latencyMs = Date.now() - started;
+              const checkedAt = new Date().toISOString();
+
+              if (probeRes.ok) {
+                providerHealthMap.set(prov.id, {
+                  ok: true,
+                  statusCode: probeRes.status,
+                  latencyMs,
+                  checkedAt,
+                });
+                const payload = await probeRes.json().catch(() => null);
+                const rawList = Array.isArray(payload)
+                  ? payload
+                  : Array.isArray((payload as { data?: unknown[] } | null)?.data)
+                  ? ((payload as { data: unknown[] }).data)
+                  : Array.isArray((payload as { models?: unknown[] } | null)?.models)
+                  ? ((payload as { models: unknown[] }).models)
+                  : null;
+
+                const modelMaintFlags = new Map<string, boolean>();
+                if (rawList) {
+                  for (const item of rawList) {
+                    if (!item || typeof item !== 'object') continue;
+                    const rec = item as Record<string, unknown>;
+                    const rawId = String(rec.id ?? rec.model ?? rec.name ?? '').trim().toLowerCase();
+                    if (!rawId) continue;
+                    const statusStr = String(rec.status ?? '').toLowerCase();
+                    const isDown =
+                      statusStr === 'maintenance' ||
+                      statusStr === 'down' ||
+                      statusStr === 'offline' ||
+                      statusStr === 'unavailable' ||
+                      rec.available === false ||
+                      rec.maintenance === true;
+                    modelMaintFlags.set(rawId, isDown);
+                    modelMaintFlags.set(stripFreeSuffix(rawId), isDown);
+                  }
+                }
+
+                for (const m of activeModels) {
+                  const idLower = (m.id || '').trim().toLowerCase();
+                  const upLower = (m.upstreamId || '').trim().toLowerCase();
+                  const flaggedDown =
+                    modelMaintFlags.get(idLower) === true ||
+                    modelMaintFlags.get(upLower) === true ||
+                    modelMaintFlags.get(stripFreeSuffix(idLower)) === true ||
+                    modelMaintFlags.get(stripFreeSuffix(upLower)) === true;
+                  if (flaggedDown) {
+                    if (markModelMaintenance(m.id, null, 'provider_health')) changedAny = true;
+                    if (m.upstreamId && markModelMaintenance(m.upstreamId, null, 'provider_health')) {
+                      changedAny = true;
+                    }
+                  } else {
+                    if (clearModelMaintenance(m.id, 'provider_health')) changedAny = true;
+                    if (m.upstreamId && clearModelMaintenance(m.upstreamId, 'provider_health')) {
+                      changedAny = true;
+                    }
+                  }
+                }
+              } else if (
+                probeRes.status === 502 ||
+                probeRes.status === 503 ||
+                probeRes.status === 504 ||
+                probeRes.status === 521 ||
+                probeRes.status === 522 ||
+                probeRes.status === 524
+              ) {
+                providerHealthMap.set(prov.id, {
+                  ok: false,
+                  statusCode: probeRes.status,
+                  latencyMs,
+                  checkedAt,
+                  error: `HTTP ${probeRes.status}`,
+                });
+                for (const m of activeModels) {
+                  if (markModelMaintenance(m.id, null, 'provider_health')) changedAny = true;
+                  if (m.upstreamId && markModelMaintenance(m.upstreamId, null, 'provider_health')) {
+                    changedAny = true;
+                  }
+                }
+              } else {
+                // Non-5xx responses (e.g. 401/403/404/429) keep last status recorded without falsely toggling maintenance
+                providerHealthMap.set(prov.id, {
+                  ok: probeRes.status !== 404,
+                  statusCode: probeRes.status,
+                  latencyMs,
+                  checkedAt,
+                  error: `HTTP ${probeRes.status}`,
+                });
+              }
+            } catch (err) {
+              const latencyMs = Date.now() - started;
+              const checkedAt = new Date().toISOString();
+              providerHealthMap.set(prov.id, {
+                ok: false,
+                statusCode: 0,
+                latencyMs,
+                checkedAt,
+                error: err instanceof Error ? err.message : 'timeout',
+              });
+              for (const m of activeModels) {
+                if (markModelMaintenance(m.id, null, 'provider_health')) changedAny = true;
+                if (m.upstreamId && markModelMaintenance(m.upstreamId, null, 'provider_health')) {
+                  changedAny = true;
+                }
+              }
+            }
+          })
+        );
+        lastProviderHealthCheckAt = new Date().toISOString();
+        if (changedAny) {
+          bumpCatalogRevision();
+        }
+      } finally {
+        providerHealthInFlight = false;
+      }
+    };
+    setTimeout(() => {
+      void runProviderHealthProbe();
+    }, 1500);
+    setInterval(() => {
+      void runProviderHealthProbe();
     }, 2000);
   });
   // Slowloris / hanging connection timeouts

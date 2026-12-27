@@ -1,30 +1,51 @@
--- Cerra API Supabase PostgreSQL Schema (FULL & IDEMPOTENT)
+-- Cerra API Supabase PostgreSQL Schema (FULL, LATEST & IDEMPOTENT)
 -- Jalankan SELURUH script ini sekaligus dari baris pertama sampai terakhir
 -- di Supabase Dashboard -> SQL Editor (aman untuk database baru maupun lama).
 
 create extension if not exists "pgcrypto";
 
--- 1. Users table (akun email + password scrypt & dukungan Google/Clerk)
+-- Helper trigger function untuk memperbarui kolom updated_at otomatis
+create or replace function public.set_updated_at()
+returns trigger
+language plpgsql
+as $$
+begin
+  new.updated_at = now();
+  return new;
+end;
+$$;
+
+-- 1. Users table (akun email + password scrypt, dukungan Google/Clerk, preferensi, & moderasi ban)
 create table if not exists public.users (
   id uuid primary key default gen_random_uuid(),
   clerk_user_id text unique,
   name text not null,
   email text not null unique,
+  username text,
+  language text not null default 'id',
+  theme text not null default 'light',
   password_salt text,
   password_hash text,
   avatar_url text,
   terms_accepted_at timestamptz,
+  banned boolean not null default false,
+  ban_reason text,
+  banned_until timestamptz,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
 
-create index if not exists idx_users_email on public.users (lower(email));
-create index if not exists idx_users_clerk_id on public.users (clerk_user_id);
-
 alter table public.users
   add column if not exists username text,
   add column if not exists language text not null default 'id',
-  add column if not exists theme text not null default 'light';
+  add column if not exists theme text not null default 'light',
+  add column if not exists banned boolean not null default false,
+  add column if not exists ban_reason text,
+  add column if not exists banned_until timestamptz;
+
+create index if not exists idx_users_email on public.users (lower(email));
+create index if not exists idx_users_clerk_id on public.users (clerk_user_id);
+create index if not exists idx_users_banned on public.users (banned) where banned = true;
 
 -- 2. Password reset tokens (slug 20 karakter, sekali pakai, tanpa batas waktu)
 create table if not exists public.password_reset_tokens (
@@ -152,9 +173,15 @@ create table if not exists public.api_keys (
   created_at timestamptz not null default now()
 );
 
-create index if not exists idx_api_keys_user on public.api_keys (user_id, created_at desc);
+alter table public.api_keys
+  add column if not exists rate_limit_per_min integer,
+  add column if not exists expires_at timestamptz,
+  add column if not exists last_used_at timestamptz;
 
--- 7. Cerra AI Conversations
+create index if not exists idx_api_keys_user on public.api_keys (user_id, created_at desc);
+create index if not exists idx_api_keys_active on public.api_keys (revoked, expires_at);
+
+-- 7. Cerra AI Conversations (termasuk sumber & trace pencarian web otomatis di messages jsonb)
 create table if not exists public.conversations (
   id text primary key,
   user_id uuid not null references public.users(id) on delete cascade,
@@ -166,6 +193,11 @@ create table if not exists public.conversations (
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+
+alter table public.conversations
+  add column if not exists selected_model text,
+  add column if not exists focus_model text,
+  add column if not exists messages jsonb not null default '[]'::jsonb;
 
 create index if not exists idx_conversations_user_updated on public.conversations (user_id, updated_at desc);
 
@@ -193,8 +225,9 @@ create table if not exists public.usage_logs (
 );
 
 create index if not exists idx_usage_logs_user_created on public.usage_logs (user_id, created_at desc);
+create index if not exists idx_usage_logs_model_created on public.usage_logs (model_id, created_at desc);
 
--- 10. Custom Providers (provider AI kustom dari Admin Dashboard agar tersimpan permanen)
+-- 10. Custom Providers (provider AI kustom dari Admin Dashboard + pemantauan kesehatan 2 detik)
 create table if not exists public.custom_providers (
   id text primary key,
   name text not null,
@@ -208,19 +241,101 @@ create table if not exists public.custom_providers (
   model_count integer not null default 0 check (model_count >= 0),
   last_synced_at timestamptz,
   last_error text,
+  health_status text not null default 'unknown' check (health_status in ('unknown', 'healthy', 'maintenance', 'error')),
+  health_latency_ms integer,
+  health_checked_at timestamptz,
+  health_error text,
   imported_models jsonb not null default '[]'::jsonb,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
 
 alter table public.custom_providers
-  add column if not exists status text not null default 'active';
+  add column if not exists status text not null default 'active',
+  add column if not exists health_status text not null default 'unknown',
+  add column if not exists health_latency_ms integer,
+  add column if not exists health_checked_at timestamptz,
+  add column if not exists health_error text;
 
 update public.custom_providers
   set status = case when enabled then 'active' else 'nonactive' end
   where status is null or status not in ('active', 'nonactive');
 
+-- Sinkronkan jumlah model dengan panjang array imported_models & buang model terblokir (iceman / gpt-6-luna)
+update public.custom_providers
+  set
+    imported_models = coalesce(
+      (
+        select jsonb_agg(elem)
+        from jsonb_array_elements(
+          case
+            when jsonb_typeof(imported_models) = 'array' then imported_models
+            else '[]'::jsonb
+          end
+        ) as elem
+        where
+          lower(coalesce(elem->>'id', '') || ' ' || coalesce(elem->>'name', '')) not like '%iceman%'
+          and lower(coalesce(elem->>'id', '') || ' ' || coalesce(elem->>'name', '')) not like '%gpt-6-luna%'
+          and lower(coalesce(elem->>'id', '') || ' ' || coalesce(elem->>'name', '')) not like '%gpt 6 luna%'
+          and lower(coalesce(elem->>'id', '') || ' ' || coalesce(elem->>'name', '')) not like '%gpt6-luna%'
+          and (
+            case
+              when elem->>'tier' = 'paid' then 'paid'
+              else 'free'
+            end
+          ) = tier
+      ),
+      '[]'::jsonb
+    ),
+    updated_at = now()
+  where jsonb_typeof(imported_models) = 'array';
+
+update public.custom_providers
+  set model_count = case
+    when jsonb_typeof(imported_models) = 'array' then jsonb_array_length(imported_models)
+    else 0
+  end;
+
 create index if not exists idx_custom_providers_created on public.custom_providers (created_at desc);
+create index if not exists idx_custom_providers_tier_status on public.custom_providers (tier, status);
+
+-- 11. Token Gifts Audit Table (riwayat gift token dari Admin Dashboard)
+create table if not exists public.token_gifts (
+  id text primary key,
+  mode text not null check (mode in ('single', 'all')),
+  recipient_email text,
+  recipient_count integer not null default 0 check (recipient_count >= 0),
+  amount_per_user bigint not null check (amount_per_user > 0),
+  total_gifted bigint not null default 0 check (total_gifted >= 0),
+  note text,
+  created_by text,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_token_gifts_created on public.token_gifts (created_at desc);
+
+-- Auto-update trigger updated_at pada tabel yang memiliki kolom updated_at
+do $$
+declare
+  tbl text;
+begin
+  foreach tbl in array array[
+    'users',
+    'wallets',
+    'telegram_verifications',
+    'promo_codes',
+    'conversations',
+    'custom_providers'
+  ]
+  loop
+    execute format('drop trigger if exists trg_%I_updated_at on public.%I', tbl, tbl);
+    execute format(
+      'create trigger trg_%I_updated_at before update on public.%I for each row execute function public.set_updated_at()',
+      tbl,
+      tbl
+    );
+  end loop;
+end $$;
 
 -- Aktifkan Row Level Security (RLS) pada seluruh tabel
 alter table public.users enable row level security;
@@ -234,6 +349,7 @@ alter table public.conversations enable row level security;
 alter table public.memories enable row level security;
 alter table public.usage_logs enable row level security;
 alter table public.custom_providers enable row level security;
+alter table public.token_gifts enable row level security;
 
 -- Kunci akses langsung dari browser (anon / authenticated) agar semua mutasi & query sensitif
 -- hanya diproses melalui backend Express dengan SUPABASE_SERVICE_ROLE_KEY yang terparameterisasi.
@@ -248,6 +364,7 @@ revoke all on table public.conversations from anon, authenticated;
 revoke all on table public.memories from anon, authenticated;
 revoke all on table public.usage_logs from anon, authenticated;
 revoke all on table public.custom_providers from anon, authenticated;
+revoke all on table public.token_gifts from anon, authenticated;
 
 -- Pastikan role server (service_role) selalu memiliki akses penuh ke seluruh tabel meski RLS aktif
 grant usage on schema public to service_role;
@@ -255,3 +372,6 @@ grant all privileges on all tables in schema public to service_role;
 grant all privileges on all sequences in schema public to service_role;
 alter default privileges in schema public grant all on tables to service_role;
 alter default privileges in schema public grant all on sequences to service_role;
+
+-- Muat ulang schema cache PostgREST Supabase agar kolom baru langsung aktif
+notify pgrst, 'reload schema';

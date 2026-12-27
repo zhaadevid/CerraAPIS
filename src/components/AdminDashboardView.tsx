@@ -1532,21 +1532,25 @@ export function AdminDashboardView() {
         skippedDuplicates?: number;
         skippedTier?: number;
         provider?: AdminProviderRow;
+        models?: AdminModelRow[];
       };
       if (!res.ok || !json.ok) {
         showToast('err', json.error || 'Gagal memperbarui provider.');
         return false;
       }
       mutationEpochRef.current += 1;
-      if (json.provider) {
+      if (json.provider || json.models) {
         const updatedProvider = json.provider;
         setOverview((prev) =>
           prev
             ? {
                 ...prev,
-                providers: (prev.providers ?? []).map((p) =>
-                  p.id === updatedProvider.id ? updatedProvider : p
-                ),
+                providers: updatedProvider
+                  ? (prev.providers ?? []).map((p) =>
+                      p.id === updatedProvider.id ? updatedProvider : p
+                    )
+                  : prev.providers,
+                adminModels: json.models ?? prev.adminModels,
               }
             : prev
         );
@@ -1555,10 +1559,18 @@ export function AdminDashboardView() {
         showToast('err', json.syncError);
       } else if (patch.tier) {
         const dup = json.skippedDuplicates ?? 0;
-        const suffix = dup > 0 ? ` (${dup} duplikat dilewati)` : '';
+        const skippedTier = json.skippedTier ?? 0;
+        const notes: string[] = [];
+        if (skippedTier > 0) {
+          notes.push(
+            `${skippedTier} model ${patch.tier === 'free' ? 'paid' : 'free'} dilewati`
+          );
+        }
+        if (dup > 0) notes.push(`${dup} duplikat dilewati`);
+        const suffix = notes.length > 0 ? ` (${notes.join(' · ')})` : '';
         showToast(
           'ok',
-          `Diubah ke ${patch.tier === 'free' ? 'Free' : 'Paid'} · ${json.provider?.modelCount ?? 0} model baru${suffix}.`
+          `Diubah ke ${patch.tier === 'free' ? 'Free' : 'Paid'} · ${json.provider?.modelCount ?? 0} model aktif${suffix}.`
         );
       } else if (patch.apiKey || patch.baseUrl) {
         const dup = json.skippedDuplicates ?? 0;

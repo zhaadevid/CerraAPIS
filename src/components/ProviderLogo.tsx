@@ -115,16 +115,19 @@ export function ProviderLogo({
     bgClass = 'bg-white',
     imgClass = 'h-full w-full object-cover',
     useLightRing = true
-  ) => (
-    <span
-      className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden ${bgClass} shadow-sm ${
-        useLightRing ? lightRing : ''
-      }`}
-      title={title}
-    >
-      <img src={src} alt={alt} draggable={false} className={imgClass} />
-    </span>
-  );
+  ) => {
+    const keepLightTile = bgClass === 'bg-white' || bgClass === 'bg-[#F5F5F5]' || bgClass === 'bg-[#F5F4EE]' || bgClass === 'bg-[#FFFBEB]';
+    return (
+      <span
+        className={`inline-flex ${boxCls} shrink-0 items-center justify-center overflow-hidden ${bgClass} ${
+          keepLightTile ? 'cerra-logo-tile-light' : ''
+        } shadow-sm ${useLightRing ? lightRing : ''}`}
+        title={title}
+      >
+        <img src={src} alt={alt} draggable={false} className={imgClass} />
+      </span>
+    );
+  };
 
   // Cerra AI platform / YuianAI special mark
   if (key === 'cerra' || key === 'cerra-ai' || key.includes('yuianai') || id.startsWith('yuianai/')) {
@@ -133,12 +136,12 @@ export function ProviderLogo({
 
   // Lyria / Lyra (Google DeepMind)
   if (id.includes('lyria') || id.includes('lyra') || key.includes('lyria') || key.includes('lyra')) {
-    return renderLogo(LYRIA_LOGO_URL, 'Google DeepMind Lyria', 'Lyria', 'bg-white', 'h-full w-full object-contain p-0.5');
+    return renderLogo(LYRIA_LOGO_URL, 'Google DeepMind Lyria', 'Lyria', 'bg-white', 'h-full w-full object-contain p-[14%]');
   }
 
   // Gemma
   if (id.includes('gemma') || key.includes('gemma')) {
-    return renderLogo(GEMMA_LOGO_URL, 'Gemma', 'Gemma', 'bg-white', 'h-full w-full object-contain p-0.5');
+    return renderLogo(GEMMA_LOGO_URL, 'Gemma', 'Gemma', 'bg-white', 'h-full w-full object-contain p-[12%]');
   }
 
   // Gemini & Google (Imagen / Veo / LearnLM)
@@ -158,7 +161,7 @@ export function ProviderLogo({
       useGoogleG ? 'Google' : 'Google Gemini',
       useGoogleG ? 'Google' : 'Gemini',
       'bg-white',
-      useGoogleG ? 'h-full w-full object-contain p-1' : 'h-full w-full object-cover'
+      useGoogleG ? 'h-full w-full object-contain p-[16%]' : 'h-full w-full object-contain p-[14%]'
     );
   }
 
@@ -179,23 +182,28 @@ export function ProviderLogo({
 
   // Grok model vs xAI provider
   if (id.includes('grok')) {
-    return renderLogo(GROK_LOGO_URL, 'xAI Grok', 'Grok', 'bg-black', 'h-full w-full object-cover', false);
+    return renderLogo(GROK_LOGO_URL, 'xAI Grok', 'Grok', 'bg-white', 'h-full w-full object-contain p-[14%]');
   }
   if (key === 'x-ai' || key === 'xai' || id.startsWith('x-ai/')) {
-    return renderLogo(XAI_LOGO_URL, 'xAI', 'xAI', 'bg-black', 'h-full w-full object-cover', false);
+    return renderLogo(XAI_LOGO_URL, 'xAI', 'xAI', 'bg-white', 'h-full w-full object-contain p-[16%]');
   }
 
   // Kimi model vs Moonshot AI provider
   if (id.includes('kimi') || key === 'kimi') {
-    return renderLogo(KIMI_LOGO_URL, 'Moonshot Kimi', 'Kimi', 'bg-white', 'h-full w-full object-cover');
+    return renderLogo(KIMI_LOGO_URL, 'Moonshot Kimi', 'Kimi', 'bg-white', 'h-full w-full object-contain p-[14%]');
   }
   if (key.includes('moonshot') || id.startsWith('moonshot')) {
-    return renderLogo(MOONSHOT_LOGO_URL, 'Moonshot AI', 'Moonshot AI', 'bg-[#0B0F19]', 'h-full w-full object-cover', false);
+    return renderLogo(MOONSHOT_LOGO_URL, 'Moonshot AI', 'Moonshot AI', 'bg-white', 'h-full w-full object-contain p-[14%]');
   }
 
-  // NVIDIA
-  if (key.includes('nvidia') || id.startsWith('nvidia/') || id.includes('nemotron')) {
-    return renderLogo(NVIDIA_LOGO_URL, 'NVIDIA', 'NVIDIA', 'bg-[#76B900]', 'h-full w-full object-cover', false);
+  // NVIDIA & Nemotron
+  if (
+    key.includes('nvidia') ||
+    key.includes('nemotron') ||
+    id.startsWith('nvidia/') ||
+    id.includes('nemotron')
+  ) {
+    return renderLogo(NVIDIA_LOGO_URL, 'NVIDIA Nemotron', 'NVIDIA', 'bg-white', 'h-full w-full object-contain p-[10%]');
   }
 
   // Prime Intellect
@@ -210,7 +218,7 @@ export function ProviderLogo({
 
   // Z.ai (Zhipu GLM)
   if (key.includes('z-ai') || key === 'zai' || key.includes('zhipu') || id.includes('glm')) {
-    return renderLogo(ZHIPU_LOGO_URL, 'Z.ai / Zhipu GLM', 'Zhipu GLM', 'bg-black', 'h-full w-full object-cover', false);
+    return renderLogo(ZHIPU_LOGO_URL, 'Z.ai / Zhipu GLM', 'Zhipu GLM', 'bg-white', 'h-full w-full object-contain p-[12%]');
   }
 
   // Subquadratic
@@ -220,40 +228,40 @@ export function ProviderLogo({
 
   // Cohere / Command
   if (key.includes('cohere') || id.startsWith('cohere/') || id.includes('command')) {
-    return renderLogo(COHERE_LOGO_URL, 'Cohere', 'Cohere', 'bg-white', 'h-full w-full object-cover');
+    return renderLogo(COHERE_LOGO_URL, 'Cohere', 'Cohere', 'bg-white', 'h-full w-full object-contain p-[12%]');
   }
 
   // Qwen / Alibaba Cloud
   if (key.includes('qwen') || id.startsWith('qwen/') || id.includes('qwq')) {
-    return renderLogo(QWEN_LOGO_URL, 'Qwen', 'Qwen', 'bg-[#184BFF]', 'h-full w-full object-cover', false);
+    return renderLogo(QWEN_LOGO_URL, 'Qwen', 'Qwen', 'bg-white', 'h-full w-full object-contain p-[14%]');
   }
   if (key.includes('alibaba') || id.includes('alibaba') || key.includes('dashscope')) {
-    return renderLogo(ALIBABA_LOGO_URL, 'Alibaba Cloud', 'Alibaba', 'bg-white', 'h-full w-full object-cover');
+    return renderLogo(ALIBABA_LOGO_URL, 'Alibaba Cloud', 'Alibaba', 'bg-white', 'h-full w-full object-contain p-[12%]');
   }
 
   // DeepSeek
   if (key.includes('deepseek') || id.includes('deepseek')) {
-    return renderLogo(DEEPSEEK_LOGO_URL, 'DeepSeek', 'DeepSeek', 'bg-white', 'h-full w-full object-contain p-0.5');
+    return renderLogo(DEEPSEEK_LOGO_URL, 'DeepSeek', 'DeepSeek', 'bg-white', 'h-full w-full object-contain p-[12%]');
   }
 
   // Meta / Llama
   if (key.includes('meta') || key.includes('llama') || id.includes('meta-llama/') || id.includes('llama')) {
-    return renderLogo(META_LOGO_URL, 'Meta Llama', 'Meta', 'bg-white', 'h-full w-full object-contain p-0.5');
+    return renderLogo(META_LOGO_URL, 'Meta Llama', 'Meta', 'bg-white', 'h-full w-full object-contain p-[12%]');
   }
 
   // Mistral AI
   if (key.includes('mistral') || id.includes('mistral') || id.includes('mixtral') || id.includes('codestral') || id.includes('pixtral')) {
-    return renderLogo(MISTRAL_LOGO_URL, 'Mistral AI', 'Mistral', 'bg-white', 'h-full w-full object-contain p-0.5');
+    return renderLogo(MISTRAL_LOGO_URL, 'Mistral AI', 'Mistral', 'bg-white', 'h-full w-full object-contain p-[14%]');
   }
 
   // OpenAI
   if (key.includes('openai') || id.startsWith('openai/') || /\b(gpt|chatgpt|whisper|tts-|dall-e|codex)\b/.test(id)) {
-    return renderLogo(OPENAI_LOGO_URL, 'OpenAI', 'OpenAI', 'bg-white', 'h-full w-full object-contain p-0.5');
+    return renderLogo(OPENAI_LOGO_URL, 'OpenAI', 'OpenAI', 'bg-white', 'h-full w-full object-contain p-[18%]');
   }
 
   // Anthropic / Claude
   if (key.includes('anthropic') || id.includes('claude') || id.includes('haiku') || id.includes('sonnet') || id.includes('opus')) {
-    return renderLogo(ANTHROPIC_LOGO_URL, 'Anthropic Claude', 'Anthropic', 'bg-white', 'h-full w-full object-contain p-0.5');
+    return renderLogo(ANTHROPIC_LOGO_URL, 'Anthropic Claude', 'Anthropic', 'bg-white', 'h-full w-full object-contain p-[14%]');
   }
 
   // Microsoft
@@ -323,15 +331,15 @@ export function ProviderLogo({
 
   // FLUX vs Black Forest Labs
   if (id.includes('flux') || key.includes('flux')) {
-    return renderLogo(FLUX_LOGO_URL, 'FLUX', 'FLUX', 'bg-[#111113]', 'h-full w-full object-cover', false);
+    return renderLogo(FLUX_LOGO_URL, 'FLUX', 'FLUX', 'bg-white', 'h-full w-full object-contain p-[14%]');
   }
   if (key.includes('black-forest') || key === 'bfl' || id.includes('black-forest')) {
-    return renderLogo(BFL_LOGO_URL, 'Black Forest Labs', 'BFL', 'bg-[#111113]', 'h-full w-full object-cover', false);
+    return renderLogo(BFL_LOGO_URL, 'Black Forest Labs', 'BFL', 'bg-white', 'h-full w-full object-contain p-[14%]');
   }
 
   // Midjourney
   if (key.includes('midjourney') || id.includes('midjourney')) {
-    return renderLogo(MIDJOURNEY_LOGO_URL, 'Midjourney', 'Midjourney', 'bg-[#0B1220]', 'h-full w-full object-cover', false);
+    return renderLogo(MIDJOURNEY_LOGO_URL, 'Midjourney', 'Midjourney', 'bg-white', 'h-full w-full object-contain p-[12%]');
   }
 
   // Ideogram
@@ -389,15 +397,15 @@ export function ProviderLogo({
 
   // Udio vs Suno Music AI
   if (key.includes('udio') || id.includes('udio')) {
-    return renderLogo(UDIO_LOGO_URL, 'Udio', 'Udio', 'bg-[#141416]', 'h-full w-full object-cover', false);
+    return renderLogo(UDIO_LOGO_URL, 'Udio', 'Udio', 'bg-white', 'h-full w-full object-contain p-[14%]');
   }
   if (key.includes('suno') || id.includes('suno')) {
-    return renderLogo(SUNO_LOGO_URL, 'Suno AI', 'Suno AI', 'bg-[#141416]', 'h-full w-full object-cover', false);
+    return renderLogo(SUNO_LOGO_URL, 'Suno AI', 'Suno AI', 'bg-white', 'h-full w-full object-contain p-[14%]');
   }
 
   // ElevenLabs
   if (key.includes('elevenlabs') || id.includes('elevenlabs')) {
-    return renderLogo(ELEVENLABS_LOGO_URL, 'ElevenLabs', 'ElevenLabs', 'bg-white', 'h-full w-full object-cover');
+    return renderLogo(ELEVENLABS_LOGO_URL, 'ElevenLabs', 'ElevenLabs', 'bg-white', 'h-full w-full object-contain p-[18%]');
   }
 
   // Xkiro vs Kiro
@@ -410,7 +418,7 @@ export function ProviderLogo({
 
   // Inference infrastructure & cloud providers
   if (key === 'groq' || id.startsWith('groq/')) {
-    return renderLogo(GROQ_LOGO_URL, 'Groq', 'Groq', 'bg-[#F55036]', 'h-full w-full object-cover', false);
+    return renderLogo(GROQ_LOGO_URL, 'Groq', 'Groq', 'bg-white', 'h-full w-full object-contain p-[14%]');
   }
   if (key.includes('cerebras') || id.startsWith('cerebras/')) {
     return renderLogo(CEREBRAS_LOGO_URL, 'Cerebras', 'Cerebras', 'bg-white', 'h-full w-full object-cover');
@@ -425,7 +433,7 @@ export function ProviderLogo({
     return renderLogo(SAMBANOVA_LOGO_URL, 'SambaNova', 'SambaNova', 'bg-white', 'h-full w-full object-cover');
   }
   if (key.includes('ollama') || id.includes('ollama')) {
-    return renderLogo(OLLAMA_LOGO_URL, 'Ollama', 'Ollama', 'bg-white', 'h-full w-full object-contain p-0.5');
+    return renderLogo(OLLAMA_LOGO_URL, 'Ollama', 'Ollama', 'bg-white', 'h-full w-full object-contain p-[12%]');
   }
   if (key.includes('together') || id.includes('together')) {
     return renderLogo(TOGETHER_LOGO_URL, 'Together AI', 'Together AI', 'bg-[#0F172A]', 'h-full w-full object-cover', false);
@@ -433,7 +441,7 @@ export function ProviderLogo({
 
   // Perplexity / Sonar
   if (key.includes('perplexity') || id.includes('perplexity') || id.includes('sonar')) {
-    return renderLogo(PERPLEXITY_LOGO_URL, 'Perplexity', 'Perplexity', 'bg-[#0F1E24]', 'h-full w-full object-cover', false);
+    return renderLogo(PERPLEXITY_LOGO_URL, 'Perplexity', 'Perplexity', 'bg-white', 'h-full w-full object-contain p-[12%]');
   }
 
   // Distinct Chinese / Asian AI Labs: StepFun, Baidu, 01.AI, Baichuan, Upstage, Reka
@@ -458,12 +466,12 @@ export function ProviderLogo({
 
   // AllenAI / Olmo
   if (key.includes('allenai') || id.includes('allenai') || id.includes('olmo') || id.includes('molmo')) {
-    return renderLogo(ALLENAI_LOGO_URL, 'AllenAI', 'AllenAI', 'bg-[#0F4C81]', 'h-full w-full object-cover', false);
+    return renderLogo(ALLENAI_LOGO_URL, 'AllenAI', 'AllenAI', 'bg-white', 'h-full w-full object-contain p-[12%]');
   }
 
   // Nous Research / Hermes
   if (key.includes('nous') || id.includes('nous') || id.includes('hermes')) {
-    return renderLogo(NOUS_LOGO_URL, 'Nous Research', 'Nous Research', 'bg-[#18181B]', 'h-full w-full object-cover', false);
+    return renderLogo(NOUS_LOGO_URL, 'Nous Research', 'Nous Research', 'bg-white', 'h-full w-full object-contain p-[10%]');
   }
 
   // Arcee AI

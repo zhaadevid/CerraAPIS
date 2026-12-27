@@ -354,11 +354,14 @@ export function ModelsView({
     void loadModels(page, searchQuery, provider, tierFilter);
   }, [page, searchQuery, provider, tierFilter, loadModels]);
 
-  // Sync catalog live every 25s (refreshes maintenance status, newly added models, & deleted models)
+  // Poll real-time provider health & catalog revision every 2s
   useEffect(() => {
     let cancelled = false;
-    const timer = window.setInterval(() => {
-      if (document.visibilityState !== 'visible') return;
+    let lastRevision: number | null = null;
+    let lastTotalActive: number | null = null;
+    let inFlight = false;
+
+    const refetchCatalogPage = () => {
       const params = new URLSearchParams({
         page: String(page),
         limit: String(MODELS_PER_PAGE),
@@ -367,9 +370,9 @@ export function ModelsView({
       if (searchQuery) params.set('q', searchQuery);
       if (provider && provider !== 'all') params.set('provider', provider);
 
-      fetch(`/api/models?${params.toString()}`)
+      fetch(`/api/models?${params.toString()}`, { cache: 'no-store' })
         .then((r) => (r.ok ? r.json() : null))
-        .then((json: ModelsResponse | null) => {
+        .then((json: (ModelsResponse & { revision?: number }) | null) => {
           if (!cancelled && json && Array.isArray(json.items)) {
             setData(json);
           }
@@ -378,25 +381,117 @@ export function ModelsView({
           // Silent background sync
         });
 
-      // Keep currently opened full-screen model synced with live catalog
       if (selectedModel) {
-        fetch('/api/models?page=1&limit=1000')
+        fetch('/api/models?page=1&limit=1000', { cache: 'no-store' })
           .then((r) => (r.ok ? r.json() : null))
           .then((allJson: ModelsResponse | null) => {
             if (cancelled || !allJson || !Array.isArray(allJson.items)) return;
             const liveMatch = allJson.items.find((m) => m.id === selectedModel.id);
-            if (!liveMatch) {
-              setSelectedModel(null);
-            } else {
-              setSelectedModel(liveMatch);
-            }
+            setSelectedModel(liveMatch ?? null);
           })
           .catch(() => {});
       }
-    }, 25_000);
+    };
+
+    const probeHealth = () => {
+      if (cancelled || inFlight || document.visibilityState !== 'visible') return;
+      inFlight = true;
+      fetch('/api/models/health', { cache: 'no-store' })
+        .then((r) => (r.ok ? r.json() : null))
+        .then(
+          (
+            health: {
+              ok?: boolean;
+              revision?: number;
+              totalActive?: number;
+              statuses?: Record<
+                string,
+                { status: 'active' | 'maintenance'; maintenanceUntil: string | null }
+              >;
+            } | null
+          ) => {
+            if (cancelled || !health?.ok) return;
+            const nextRev = typeof health.revision === 'number' ? health.revision : null;
+            const nextCount = typeof health.totalActive === 'number' ? health.totalActive : null;
+            const catalogChanged =
+              (lastRevision !== null && nextRev !== null && nextRev !== lastRevision) ||
+              (lastTotalActive !== null && nextCount !== null && nextCount !== lastTotalActive);
+
+            if (nextRev !== null) lastRevision = nextRev;
+            if (nextCount !== null) lastTotalActive = nextCount;
+
+            if (health.statuses) {
+              const statuses = health.statuses;
+              setData((prev) => {
+                if (!prev) return prev;
+                let anyRemoved = false;
+                let anyStatusDiff = false;
+                const nextItems = prev.items
+                  .filter((m) => {
+                    if (!(m.id in statuses)) {
+                      anyRemoved = true;
+                      return false;
+                    }
+                    return true;
+                  })
+                  .map((m) => {
+                    const live = statuses[m.id];
+                    if (
+                      live &&
+                      (live.status !== m.status ||
+                        (live.maintenanceUntil ?? null) !== (m.maintenanceUntil ?? null))
+                    ) {
+                      anyStatusDiff = true;
+                      return {
+                        ...m,
+                        status: live.status,
+                        maintenanceUntil: live.maintenanceUntil,
+                      };
+                    }
+                    return m;
+                  });
+                if (!anyRemoved && !anyStatusDiff) return prev;
+                return { ...prev, items: nextItems };
+              });
+
+              if (selectedModel) {
+                const liveSel = statuses[selectedModel.id];
+                if (!liveSel) {
+                  setSelectedModel(null);
+                } else if (
+                  liveSel.status !== selectedModel.status ||
+                  (liveSel.maintenanceUntil ?? null) !== (selectedModel.maintenanceUntil ?? null)
+                ) {
+                  setSelectedModel((curr) =>
+                    curr && curr.id === selectedModel.id
+                      ? { ...curr, status: liveSel.status, maintenanceUntil: liveSel.maintenanceUntil }
+                      : curr
+                  );
+                }
+              }
+            }
+
+            if (catalogChanged) {
+              refetchCatalogPage();
+            }
+          }
+        )
+        .catch(() => {})
+        .finally(() => {
+          inFlight = false;
+        });
+    };
+
+    probeHealth();
+    const timer = window.setInterval(probeHealth, 2000);
+    const onFocus = () => probeHealth();
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onFocus);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onFocus);
     };
   }, [page, searchQuery, provider, tierFilter, selectedModel]);
 

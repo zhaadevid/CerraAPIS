@@ -384,6 +384,9 @@ html[data-theme="dark"] .bg-white\/80,
 html[data-theme="dark"] .bg-white\/75 {
   background-color: #101D18 !important;
 }
+html[data-theme="dark"] .cerra-logo-tile-light {
+  background-color: #FFFFFF !important;
+}
 html[data-theme="dark"] .border-\[\#E2E4EC\],
 html[data-theme="dark"] .border-\[\#E2E4EC\]\/80,
 html[data-theme="dark"] .border-\[\#ECEEF3\],

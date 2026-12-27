@@ -402,20 +402,35 @@ export function CerraAIView({
     .map((w) => w[0]?.toUpperCase() ?? '')
     .join('');
 
-  // Fetch complete live catalog of free models and sync every 25s (adds, removals, maintenance)
+  // Fetch complete live catalog and sync every 2s via /api/models/health (adds, removals, maintenance)
   useEffect(() => {
     let active = true;
+    let lastRevision: number | null = null;
+    let lastTotalActive: number | null = null;
+    let inFlight = false;
+
+    const isBlockedClientModel = (id: string, name: string) => {
+      const combined = `${id} ${name}`.toLowerCase();
+      return (
+        combined.includes('iceman') ||
+        /gpt[\s._-]*6[\s._-]*luna|\bluna\b.*gpt[\s._-]*6/i.test(combined) ||
+        combined.includes('gpt-6-luna') ||
+        combined.includes('gpt 6 luna') ||
+        combined.includes('gpt6-luna')
+      );
+    };
+
     const fetchCatalog = () => {
-      fetch('/api/models?page=1&limit=1000')
+      fetch('/api/models?page=1&limit=1000', { cache: 'no-store' })
         .then((r) => r.json())
-        .then((json: ModelsResponse) => {
+        .then((json: ModelsResponse & { revision?: number }) => {
           if (!active || !Array.isArray(json?.items)) return;
+          if (typeof json.revision === 'number') lastRevision = json.revision;
           const cleanedItems = json.items
             .filter(
               (m) =>
                 (m.tier === 'free' || m.tier === 'paid') &&
-                !m.id.toLowerCase().includes('iceman') &&
-                !m.name.toLowerCase().includes('iceman')
+                !isBlockedClientModel(m.id, m.name)
             )
             .map((m) => {
               const group = normalizeGroupSlug(m.group || m.provider, m.id);
@@ -430,6 +445,7 @@ export function CerraAIView({
                 name: cleanModelName(m.name || m.id) || m.id,
               };
             });
+          lastTotalActive = cleanedItems.length;
           setAvailableModels(cleanedItems);
           const chatDefaults = cleanedItems.filter(
             (m) => !(m.outputModalities?.length === 1 && (m.outputModalities[0] === 'image' || m.outputModalities[0] === 'video'))
@@ -448,13 +464,92 @@ export function CerraAIView({
           // Keep current catalog list on transient error
         });
     };
+
+    const probeHealth = () => {
+      if (!active || inFlight || document.visibilityState !== 'visible') return;
+      inFlight = true;
+      fetch('/api/models/health', { cache: 'no-store' })
+        .then((r) => (r.ok ? r.json() : null))
+        .then(
+          (
+            health: {
+              ok?: boolean;
+              revision?: number;
+              totalActive?: number;
+              statuses?: Record<
+                string,
+                { status: 'active' | 'maintenance'; maintenanceUntil: string | null }
+              >;
+            } | null
+          ) => {
+            if (!active || !health?.ok) return;
+            const nextRev = typeof health.revision === 'number' ? health.revision : null;
+            const nextCount = typeof health.totalActive === 'number' ? health.totalActive : null;
+            const changed =
+              (lastRevision !== null && nextRev !== null && nextRev !== lastRevision) ||
+              (lastTotalActive !== null && nextCount !== null && nextCount !== lastTotalActive);
+
+            if (health.statuses) {
+              const statuses = health.statuses;
+              setAvailableModels((prev) => {
+                let anyDiff = false;
+                const next = prev
+                  .filter((m) => {
+                    if (!(m.id in statuses) || isBlockedClientModel(m.id, m.name)) {
+                      anyDiff = true;
+                      return false;
+                    }
+                    return true;
+                  })
+                  .map((m) => {
+                    const live = statuses[m.id];
+                    if (
+                      live &&
+                      (live.status !== m.status ||
+                        (live.maintenanceUntil ?? null) !== (m.maintenanceUntil ?? null))
+                    ) {
+                      anyDiff = true;
+                      return {
+                        ...m,
+                        status: live.status,
+                        maintenanceUntil: live.maintenanceUntil,
+                      };
+                    }
+                    return m;
+                  });
+                return anyDiff ? next : prev;
+              });
+              setSelectedModelId((curr) => {
+                if (!curr) return curr;
+                if (!(curr in statuses)) return '';
+                return curr;
+              });
+            }
+
+            if (changed) {
+              fetchCatalog();
+            } else {
+              if (nextRev !== null) lastRevision = nextRev;
+              if (nextCount !== null) lastTotalActive = nextCount;
+            }
+          }
+        )
+        .catch(() => {})
+        .finally(() => {
+          inFlight = false;
+        });
+    };
+
     fetchCatalog();
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') fetchCatalog();
-    }, 25_000);
+    const timer = window.setInterval(probeHealth, 2000);
+    const onFocus = () => probeHealth();
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onFocus);
     return () => {
       active = false;
       window.clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onFocus);
     };
   }, []);
 
