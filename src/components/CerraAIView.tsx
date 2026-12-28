@@ -176,19 +176,185 @@ function formatClientModelError(raw: string, language: Language): string {
   return text;
 }
 
+function normalizeMarkdownFormatting(input: string): string {
+  const lines = input.replace(/\r\n?/g, '\n').split('\n');
+  const out: string[] = [];
+  let inFence = false;
+
+  const isTableRow = (line: string) => {
+    const t = line.trim();
+    return t.startsWith('|') && t.includes('|', 1);
+  };
+  const isTableSep = (line: string) => {
+    const t = line.trim();
+    return /^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?$/.test(t);
+  };
+  const isHorizontalRule = (line: string) => {
+    const t = line.trim();
+    return /^(?:-{3,}|\*{3,}|_{3,})$/.test(t);
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (/^```/.test(trimmed)) {
+      inFence = !inFence;
+      out.push(line);
+      continue;
+    }
+
+    if (inFence) {
+      out.push(line);
+      continue;
+    }
+
+    // Remove stray markdown divider lines (--- / *** / ___)
+    if (isHorizontalRule(trimmed)) {
+      continue;
+    }
+
+    const prev = out.length > 0 ? out[out.length - 1].trim() : '';
+    const next = i + 1 < lines.length ? lines[i + 1].trim() : '';
+
+    // Ensure a blank line before a GFM table header so remark-gfm always parses it
+    if (isTableRow(trimmed) && isTableSep(next) && prev !== '' && !isTableRow(prev)) {
+      out.push('');
+    }
+
+    // Ensure a blank line before markdown headings following text or table rows
+    if (/^#{1,6}\s+/.test(trimmed) && prev !== '' && !/^#{1,6}\s+/.test(prev)) {
+      out.push('');
+    }
+
+    // Ensure separator row starts & ends with pipe cleanly
+    if (isTableSep(trimmed)) {
+      const fixed = `${trimmed.startsWith('|') ? '' : '|'}${trimmed}${trimmed.endsWith('|') ? '' : '|'}`;
+      out.push(fixed);
+      continue;
+    }
+
+    // Ensure blank line right after the last row of a table before regular prose
+    if (
+      prev !== '' &&
+      isTableRow(prev) &&
+      trimmed !== '' &&
+      !isTableRow(trimmed) &&
+      !isTableSep(trimmed)
+    ) {
+      out.push('');
+    }
+
+    out.push(line);
+  }
+
+  return out.join('\n').replace(/\n{3,}/g, '\n\n');
+}
+
+function resolveSourceForUrl(
+  href: string,
+  sources?: CitationSource[]
+): { title?: string; domain: string; favicon: string; url: string } | null {
+  try {
+    const parsed = new URL(href);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const domain = parsed.hostname.replace(/^www\./i, '');
+    const normalizedHref = parsed.origin + parsed.pathname.replace(/\/+$/, '');
+    const match = sources?.find((s) => {
+      try {
+        const sp = new URL(s.url);
+        const normS = sp.origin + sp.pathname.replace(/\/+$/, '');
+        return (
+          normS === normalizedHref ||
+          sp.hostname.replace(/^www\./i, '') === domain
+        );
+      } catch {
+        return false;
+      }
+    });
+    const cleanTitle =
+      match?.title && !/^https?:\/\//i.test(match.title.trim())
+        ? match.title.trim()
+        : undefined;
+    return {
+      url: parsed.toString(),
+      domain,
+      title: cleanTitle,
+      favicon:
+        match?.favicon ||
+        `https://www.google.com/s2/favicons?domain=${encodeURIComponent(domain)}&sz=32`,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function InlineSiteChip({
+  href,
+  children,
+  sources,
+}: {
+  href?: string;
+  children?: ReactNode;
+  sources?: CitationSource[];
+}) {
+  const [favFailed, setFavFailed] = useState(false);
+  const resolved = href ? resolveSourceForUrl(href, sources) : null;
+  if (!resolved) {
+    return <span>{children}</span>;
+  }
+  const childText =
+    typeof children === 'string'
+      ? children.trim()
+      : Array.isArray(children)
+      ? children.map((c) => (typeof c === 'string' ? c : '')).join('').trim()
+      : '';
+  const childIsRawUrl =
+    !childText ||
+    /^https?:\/\//i.test(childText) ||
+    childText.replace(/\/+$/, '') === resolved.domain;
+  const label = childIsRawUrl ? resolved.title || resolved.domain : children;
+
+  return (
+    <a
+      href={resolved.url}
+      target="_blank"
+      rel="noopener noreferrer"
+      className="cerra-site-chip"
+    >
+      {favFailed ? (
+        <Globe className="h-3.5 w-3.5 shrink-0 text-[#064734]" />
+      ) : (
+        <img
+          src={resolved.favicon}
+          alt=""
+          className="h-3.5 w-3.5 shrink-0 rounded-sm bg-white object-cover"
+          onError={() => setFavFailed(true)}
+        />
+      )}
+      <span className="truncate">{label}</span>
+    </a>
+  );
+}
+
 const MarkdownRenderer = memo(function MarkdownRenderer({
   content,
   uiLanguage,
   streaming = false,
+  sources,
 }: {
   content: string;
   uiLanguage: Language;
   streaming?: boolean;
+  sources?: CitationSource[];
 }) {
   const components = useMemo<Components>(
     () => ({
       pre({ children }: { children?: ReactNode }) {
         return <>{children}</>;
+      },
+      hr() {
+        return null;
       },
       code({ className, children, ...props }) {
         const match = /language-([^\s]+)/.exec(className || '');
@@ -210,25 +376,28 @@ const MarkdownRenderer = memo(function MarkdownRenderer({
           </code>
         );
       },
-      a({ href, children, ...props }) {
+      a({ href, children }) {
         return (
-          <a href={href} target="_blank" rel="noopener noreferrer" {...props}>
+          <InlineSiteChip href={href} sources={sources}>
             {children}
-          </a>
+          </InlineSiteChip>
         );
       },
       table({ children, ...props }) {
         return (
-          <div className="my-3 overflow-x-auto rounded-xl border border-[#E2E4EC]">
+          <div className="cerra-table-wrap">
             <table {...props}>{children}</table>
           </div>
         );
       },
     }),
-    [uiLanguage, streaming]
+    [uiLanguage, streaming, sources]
   );
 
-  const safeContent = useMemo(() => stripElicitationTags(content), [content]);
+  const safeContent = useMemo(
+    () => normalizeMarkdownFormatting(stripElicitationTags(content)),
+    [content]
+  );
 
   return (
     <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
@@ -2317,15 +2486,35 @@ export function CerraAIView({
                     </div>
                   ) : null;
 
-                  // Image generation & live webpage screenshot box (with shimmer skeleton loading & 3-dot Download/Bagikan menu)
+                  // Image generation & live webpage screenshot box (click to open fullscreen overlay)
                   if (msg.mediaLoading === 'image' || msg.media?.kind === 'image') {
+                    const isWebScreenshot = Boolean(
+                      msg.media?.label && /^https?:\/\//i.test(msg.media.label)
+                    );
+                    const matchedSite = isWebScreenshot && msg.media?.label
+                      ? resolveSourceForUrl(msg.media.label, msg.sources)
+                      : null;
+                    const openImageSources = () => {
+                      const sheetSources =
+                        (msg.sources && msg.sources.length > 0
+                          ? msg.sources
+                          : msg.search?.sources) ?? [];
+                      if (sheetSources.length === 0) return;
+                      setSourcesSheetTarget({
+                        sources: sheetSources,
+                        queries: msg.search?.queries ?? [],
+                      });
+                    };
                     return (
-                      <div key={msg.id} className="animate-cerra-panel w-full space-y-2.5 bg-transparent">
+                      <div key={msg.id} className="animate-cerra-panel w-full space-y-3 bg-transparent">
                         <AiImageCard
                           url={msg.media?.url}
                           alt={msg.media?.prompt}
                           loading={msg.mediaLoading === 'image'}
                           language={language}
+                          variant={isWebScreenshot ? 'screenshot' : 'image'}
+                          title={matchedSite?.title || matchedSite?.domain}
+                          favicon={matchedSite?.favicon}
                         />
                         {!msg.content && isThisMsgStreaming ? (
                           <ThinkingIndicator
@@ -2333,17 +2522,30 @@ export function CerraAIView({
                             label={liveStatus || undefined}
                           />
                         ) : msg.content ? (
-                          <div
-                            className={`text-sm text-[#0D1F18] ${
-                              msg.content.length > 220 ? 'max-w-full' : 'max-w-xl'
-                            }`}
+                          <StreamingResponse
+                            status={isThisMsgStreaming ? 'streaming' : 'complete'}
+                            copyText={msg.content}
+                            sources={msg.sources}
+                            onOpenSourcesSheet={
+                              msg.sources && msg.sources.length > 0 ? openImageSources : undefined
+                            }
+                            feedback={msg.feedback ?? null}
+                            onFeedbackChange={(next) => handleFeedbackChange(msg.id, next)}
+                            language={language}
+                            metaText={
+                              msg.tokens
+                                ? `${msg.tokens.toLocaleString(language === 'en' ? 'en-US' : 'id-ID')} token`
+                                : undefined
+                            }
+                            costText={msg.costIdr ? formatIDR(msg.costIdr) : undefined}
                           >
                             <MarkdownRenderer
                               content={msg.content}
                               uiLanguage={language}
                               streaming={isThisMsgStreaming}
+                              sources={msg.sources}
                             />
-                          </div>
+                          </StreamingResponse>
                         ) : null}
                       </div>
                     );
@@ -2436,11 +2638,12 @@ export function CerraAIView({
                           </div>
                         )}
                         {msg.content && (
-                          <div className="max-w-xl text-sm text-[#0D1F18]">
+                          <div className="cerra-prose w-full">
                             <MarkdownRenderer
                               content={msg.content}
                               uiLanguage={language}
                               streaming={false}
+                              sources={msg.sources}
                             />
                           </div>
                         )}
@@ -2549,6 +2752,7 @@ export function CerraAIView({
                               content={msg.content}
                               uiLanguage={language}
                               streaming={isThisMsgStreaming}
+                              sources={msg.sources}
                             />
                           </StreamingResponse>
                         </div>

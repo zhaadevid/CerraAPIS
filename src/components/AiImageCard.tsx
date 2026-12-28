@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, Download, MoreVertical, Share2 } from 'lucide-react';
+import { createPortal } from 'react-dom';
+import { Check, Download, Globe, MoreVertical, Share2, X } from 'lucide-react';
 import type { Language } from '../lib/types';
 
 interface AiImageCardProps {
@@ -7,18 +8,37 @@ interface AiImageCardProps {
   alt?: string;
   loading?: boolean;
   language: Language;
+  variant?: 'image' | 'screenshot';
+  title?: string;
+  favicon?: string;
 }
 
-export function AiImageCard({ url, alt, loading = false, language }: AiImageCardProps) {
+export function AiImageCard({
+  url,
+  alt,
+  loading = false,
+  language,
+  variant = 'image',
+  title,
+  favicon,
+}: AiImageCardProps) {
+  const isScreenshot = variant === 'screenshot';
   const [menuOpen, setMenuOpen] = useState<boolean>(false);
+  const [lightboxOpen, setLightboxOpen] = useState<boolean>(false);
   const [imgLoaded, setImgLoaded] = useState<boolean>(false);
+  const [favFailed, setFavFailed] = useState<boolean>(false);
   const [shareToast, setShareToast] = useState<string>('');
   const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setImgLoaded(false);
     setMenuOpen(false);
+    setLightboxOpen(false);
   }, [url]);
+
+  useEffect(() => {
+    setFavFailed(false);
+  }, [favicon]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -31,8 +51,24 @@ export function AiImageCard({ url, alt, loading = false, language }: AiImageCard
     return () => document.removeEventListener('mousedown', onOutside);
   }, [menuOpen]);
 
+  useEffect(() => {
+    if (!lightboxOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setLightboxOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [lightboxOpen]);
+
   const showShimmer = loading || !url || !imgLoaded;
   const ready = !loading && Boolean(url) && imgLoaded;
+  const isValidExternalAlt = Boolean(alt && /^https?:\/\//i.test(alt));
+  const resolvedTitle = title?.trim() || (isValidExternalAlt ? alt!.replace(/^https?:\/\/(?:www\.)?/i, '').replace(/\/$/, '') : '');
 
   async function handleDownload() {
     if (!url) return;
@@ -44,7 +80,7 @@ export function AiImageCard({ url, alt, loading = false, language }: AiImageCard
       const a = document.createElement('a');
       a.href = objUrl;
       const ext = blob.type.includes('jpeg') ? 'jpg' : blob.type.includes('webp') ? 'webp' : 'png';
-      a.download = `cerra-ai-${Date.now()}.${ext}`;
+      a.download = `cerra-${isScreenshot ? 'screenshot' : 'ai'}-${Date.now()}.${ext}`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -52,7 +88,7 @@ export function AiImageCard({ url, alt, loading = false, language }: AiImageCard
     } catch {
       const a = document.createElement('a');
       a.href = url;
-      a.download = `cerra-ai-${Date.now()}.png`;
+      a.download = `cerra-${isScreenshot ? 'screenshot' : 'ai'}-${Date.now()}.png`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -62,17 +98,20 @@ export function AiImageCard({ url, alt, loading = false, language }: AiImageCard
   async function handleShare() {
     if (!url) return;
     setMenuOpen(false);
-    const fullUrl = url.startsWith('http') ? url : `${window.location.origin}${url}`;
+    const shareTarget =
+      url.startsWith('data:') && isValidExternalAlt
+        ? alt!
+        : url.startsWith('http')
+        ? url
+        : `${window.location.origin}${url}`;
     try {
       if (navigator.share) {
         await navigator.share({
-          title: 'Cerra AI Image',
+          title: resolvedTitle || (isScreenshot ? 'Cerra AI Screenshot' : 'Cerra AI Image'),
           text:
-            alt ||
-            (language === 'en'
-              ? 'Generated with Cerra AI'
-              : 'Gambar dibuat dengan Cerra AI'),
-          url: fullUrl,
+            resolvedTitle ||
+            (language === 'en' ? 'Shared from Cerra AI' : 'Dibagikan dari Cerra AI'),
+          url: shareTarget,
         });
         return;
       }
@@ -80,7 +119,7 @@ export function AiImageCard({ url, alt, loading = false, language }: AiImageCard
       // Fall back to clipboard copy if share canceled or unsupported
     }
     try {
-      await navigator.clipboard.writeText(fullUrl);
+      await navigator.clipboard.writeText(shareTarget);
       setShareToast(language === 'en' ? 'Link copied' : 'Tautan disalin');
       window.setTimeout(() => setShareToast(''), 2200);
     } catch {
@@ -89,13 +128,29 @@ export function AiImageCard({ url, alt, loading = false, language }: AiImageCard
   }
 
   return (
-    <div className="relative w-full max-w-[380px] overflow-hidden rounded-2xl border border-[#E2E4EC] bg-[#F7F7FF]">
-      <div className="relative aspect-square w-full overflow-hidden">
+    <>
+      <div
+        className={`relative overflow-hidden rounded-2xl border border-[#E2E4EC] bg-[#F7F7FF] ${
+          showShimmer
+            ? isScreenshot
+              ? 'aspect-[16/10] w-full max-w-[460px]'
+              : 'aspect-square w-full max-w-[340px]'
+            : isScreenshot
+            ? 'inline-block w-fit max-w-full sm:max-w-[540px]'
+            : 'inline-block w-fit max-w-full sm:max-w-[420px]'
+        }`}
+      >
         {showShimmer && (
           <div className="cerra-skeleton-shimmer absolute inset-0 flex flex-col items-center justify-center p-4 text-center">
-            <span className="h-8 w-8 rounded-full border-2 border-[#064734]/20 border-t-[#064734] animate-spin" />
+            <span className="h-8 w-8 animate-spin rounded-full border-2 border-[#064734]/20 border-t-[#064734]" />
             <p className="mt-3 text-xs font-medium text-[#52605A]">
-              {language === 'en' ? 'Generating image...' : 'Sedang membuat gambar...'}
+              {isScreenshot
+                ? language === 'en'
+                  ? 'Capturing page...'
+                  : 'Mengambil tangkapan layar...'
+                : language === 'en'
+                ? 'Generating image...'
+                : 'Sedang membuat gambar...'}
             </p>
           </div>
         )}
@@ -104,21 +159,26 @@ export function AiImageCard({ url, alt, loading = false, language }: AiImageCard
           <img
             src={url}
             alt={
+              resolvedTitle ||
               alt ||
-              (language === 'en'
-                ? 'Generated by Cerra AI'
-                : 'Gambar dibuat oleh Cerra AI')
+              (language === 'en' ? 'Generated by Cerra AI' : 'Gambar dibuat oleh Cerra AI')
             }
             onLoad={() => setImgLoaded(true)}
-            className={`h-full w-full object-cover transition-opacity duration-300 ${
-              imgLoaded ? 'opacity-100' : 'opacity-0'
+            onClick={() => {
+              if (ready) setLightboxOpen(true);
+            }}
+            className={`block h-auto max-h-[440px] w-auto max-w-full object-contain transition-opacity duration-300 ${
+              ready ? 'cursor-zoom-in opacity-100' : 'opacity-0'
             }`}
           />
         )}
 
-        {/* Vertical 3-dot menu shown ONLY after image finished generating */}
         {ready && (
-          <div ref={menuRef} className="absolute top-2.5 right-2.5 z-10">
+          <div
+            ref={menuRef}
+            className="absolute top-2.5 right-2.5 z-10"
+            onClick={(e) => e.stopPropagation()}
+          >
             <button
               type="button"
               aria-label={language === 'en' ? 'Image options' : 'Opsi gambar'}
@@ -152,13 +212,98 @@ export function AiImageCard({ url, alt, loading = false, language }: AiImageCard
           </div>
         )}
 
-        {shareToast && (
+        {shareToast && !lightboxOpen && (
           <div className="animate-cerra-panel absolute bottom-2.5 left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-full bg-[#064734] px-3 py-1.5 text-[11px] font-medium text-[#F7F7FF] shadow-md">
             <Check className="h-3 w-3" />
             <span>{shareToast}</span>
           </div>
         )}
       </div>
-    </div>
+
+      {lightboxOpen &&
+        url &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={resolvedTitle || (language === 'en' ? 'Image preview' : 'Pratinjau gambar')}
+            className="cerra-admin-backdrop fixed inset-0 z-[120] flex flex-col bg-black/94 backdrop-blur-sm"
+            onClick={() => setLightboxOpen(false)}
+          >
+            {/* Top action bar: Close + Download & Share */}
+            <div
+              className="flex shrink-0 items-center justify-between gap-3 px-4 pb-3 pt-[max(0.75rem,env(safe-area-inset-top))]"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <button
+                type="button"
+                aria-label={language === 'en' ? 'Close preview' : 'Tutup pratinjau'}
+                onClick={() => setLightboxOpen(false)}
+                className="flex h-10 w-10 items-center justify-center rounded-full bg-white/12 text-white transition-colors hover:bg-white/22 active:scale-95"
+              >
+                <X className="h-5 w-5" />
+              </button>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleDownload()}
+                  className="inline-flex h-10 items-center gap-2 rounded-full bg-white/14 px-4 text-xs font-medium text-white transition-colors hover:bg-white/24 active:scale-95"
+                >
+                  <Download className="h-4 w-4 shrink-0" />
+                  <span>{language === 'en' ? 'Download' : 'Unduh'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleShare()}
+                  className="inline-flex h-10 items-center gap-2 rounded-full bg-[#064734] px-4 text-xs font-medium text-white transition-colors hover:bg-[#0A6349] active:scale-95"
+                >
+                  <Share2 className="h-4 w-4 shrink-0" />
+                  <span>{language === 'en' ? 'Share' : 'Bagikan'}</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Centered full uncropped image */}
+            <div className="flex min-h-0 flex-1 items-center justify-center p-3 sm:p-6">
+              <img
+                src={url}
+                alt={resolvedTitle || alt || 'Preview'}
+                onClick={(e) => e.stopPropagation()}
+                className="max-h-full max-w-full rounded-xl object-contain shadow-2xl"
+              />
+            </div>
+
+            {/* Optional site caption / share toast */}
+            <div
+              className="flex shrink-0 items-center justify-center px-4 pt-1 pb-[max(0.9rem,env(safe-area-inset-bottom))]"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {shareToast ? (
+                <div className="inline-flex items-center gap-1.5 rounded-full bg-[#064734] px-3.5 py-1.5 text-xs font-medium text-white shadow-md">
+                  <Check className="h-3.5 w-3.5" />
+                  <span>{shareToast}</span>
+                </div>
+              ) : isScreenshot && resolvedTitle ? (
+                <div className="inline-flex max-w-full items-center gap-2 rounded-full bg-white/10 px-3.5 py-1.5 text-xs font-medium text-white/90">
+                  {favicon && !favFailed ? (
+                    <img
+                      src={favicon}
+                      alt=""
+                      className="h-4 w-4 shrink-0 rounded-sm bg-white object-cover"
+                      onError={() => setFavFailed(true)}
+                    />
+                  ) : (
+                    <Globe className="h-3.5 w-3.5 shrink-0 text-white/75" />
+                  )}
+                  <span className="truncate">{resolvedTitle}</span>
+                </div>
+              ) : null}
+            </div>
+          </div>,
+          document.body
+        )}
+    </>
   );
 }
