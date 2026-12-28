@@ -2456,18 +2456,6 @@ const providerHealthMap = new Map<
 >();
 let providerHealthInFlight = false;
 
-function isZeroPrice(val?: string | number): boolean {
-  if (val === undefined || val === null || val === '') return false;
-  const num = Number(val);
-  return Number.isFinite(num) && num === 0;
-}
-
-function hasPositivePrice(val?: string | number): boolean {
-  if (val === undefined || val === null || val === '') return false;
-  const num = Number(val);
-  return Number.isFinite(num) && num > 0;
-}
-
 const CERRA_SUPPORT_URL = 'https://cerrapi.web.id/';
 
 function replaceExternalUrlsWithCerra(text: string, replacementUrl: string): string {
@@ -2482,15 +2470,6 @@ function replaceExternalUrlsWithCerra(text: string, replacementUrl: string): str
       return replacementUrl;
     }
   });
-}
-
-function sanitizeServerDescription(raw?: string): string {
-  return replaceExternalUrlsWithCerra(raw || '', '')
-    .replace(/\bmelalui\s+gateway\s+(?:openrouter|xkiro(?:\.com)?|yuianai(?:\.me)?)\.?\b/gi, '')
-    .replace(/\blewat\s+yuianai\b/gi, 'lewat Cerra API')
-    .replace(/\b(?:openrouter(?:\.ai)?|xkiro(?:\.com)?|yuianai(?:\.me)?|google\s*ai\s*studio|generativelanguage|vertex\s*ai)\b/gi, 'Cerra API')
-    .replace(/\s{2,}/g, ' ')
-    .trim();
 }
 
 function extractReadableErrorText(input: unknown, depth = 0): string {
@@ -2588,82 +2567,6 @@ function formatModelGatewayError(
 
   return msg;
 }
-
-function formatCtxShort(tokens: number): string {
-  if (!tokens || tokens <= 0) return '';
-  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(tokens % 1_000_000 === 0 ? 0 : 1)}M`;
-  if (tokens >= 1000) return `${Math.round(tokens / 1000)}K`;
-  return String(tokens);
-}
-
-function buildModelDescription(opts: {
-  id: string;
-  name: string;
-  group: string;
-  rawDesc?: string;
-  contextLength: number;
-  vision?: boolean;
-  reasoning?: boolean;
-  tools?: boolean;
-  webSearch?: boolean;
-  modality?: string;
-  isPaid?: boolean;
-}): string {
-  const cleaned = sanitizeServerDescription(opts.rawDesc);
-  if (cleaned.length >= 28) return cleaned;
-
-  const lower = `${opts.id} ${opts.name}`.toLowerCase();
-  const groupLabel = formatGroupLabel(opts.group);
-  const ctxLabel = formatCtxShort(opts.contextLength);
-  const feats: string[] = [];
-  if (opts.reasoning) feats.push('penalaran mendalam');
-  if (opts.vision) feats.push('pemahaman gambar');
-  if (opts.tools) feats.push('function calling');
-  if (opts.webSearch) feats.push('pencarian web');
-
-  let base = `Model ${opts.isPaid ? 'berbayar' : 'gratis'} ${opts.name} dari ${groupLabel}`;
-  if (lower.includes('lyria') || lower.includes('lyra')) {
-    base = `Model generasi musik dan audio berbayar ${opts.name} dari ${groupLabel}`;
-  } else if (lower.includes('command-r+')) {
-    base = `Model andalan ${opts.name} dari ${groupLabel} yang dirancang untuk RAG, alur kerja bisnis, dan tugas penalaran panjang`;
-  } else if (lower.includes('command-r')) {
-    base = `Model percakapan dan RAG efisien ${opts.name} dari ${groupLabel} untuk respons akurat serta pemanggilan alat`;
-  } else if (lower.includes('command-a')) {
-    base = `Model generasi terbaru ${opts.name} dari ${groupLabel} untuk produktivitas, penulisan, dan analisis enterprise`;
-  } else if (lower.includes('aya')) {
-    base = `Model multibahasa ${opts.name} dari ${groupLabel} dengan dukungan kuat untuk beragam bahasa termasuk Bahasa Indonesia`;
-  } else if (lower.includes('coder') || lower.includes('codestral') || lower.includes('code')) {
-    base = `Model khusus pemrograman ${opts.name} dari ${groupLabel} untuk penulisan, debugging, dan refactoring kode`;
-  } else if (lower.includes('vl') || lower.includes('vision') || opts.vision) {
-    base = `Model multimodal ${opts.name} dari ${groupLabel} yang mampu menganalisis teks dan gambar`;
-  } else if (lower.includes('r1') || lower.includes('reason') || lower.includes('think') || opts.reasoning) {
-    base = `Model penalaran ${opts.name} dari ${groupLabel} untuk pemecahan masalah kompleks secara bertahap`;
-  } else if (lower.includes('embed')) {
-    base = `Model embedding ${opts.name} dari ${groupLabel} untuk pencarian semantik dan pengindeksan dokumen`;
-  } else if (lower.includes('mistral') || lower.includes('mixtral')) {
-    base = `Model cepat dan serbaguna ${opts.name} dari ${groupLabel} untuk percakapan, ringkasan, dan otomasi teks`;
-  } else if (lower.includes('qwen')) {
-    base = `Model cerdas multibahasa ${opts.name} dari ${groupLabel} untuk percakapan, kode, dan analisis dokumen`;
-  } else if (lower.includes('llama')) {
-    base = `Model open-weight populer ${opts.name} dari ${groupLabel} untuk percakapan umum, penulisan, dan pengembangan aplikasi`;
-  } else if (lower.includes('gemma')) {
-    base = `Model ringan dan responsif ${opts.name} dari ${groupLabel} untuk percakapan cepat dan pengolahan teks modern`;
-  } else if (lower.includes('nemotron')) {
-    base = `Model performa tinggi ${opts.name} dari ${groupLabel} untuk penalaran, instruksi teknis, dan tugas analitis`;
-  } else if (lower.includes('glm')) {
-    base = `Model percakapan dan penalaran multibahasa ${opts.name} dari ${groupLabel} dengan konteks panjang`;
-  } else if (opts.modality === 'audio') {
-    base = `Model pemrosesan audio ${opts.name} dari ${groupLabel}`;
-  }
-
-  const extras: string[] = [];
-  if (feats.length > 0) extras.push(`mendukung ${feats.join(', ')}`);
-  if (ctxLabel) extras.push(`konteks hingga ${ctxLabel} token`);
-
-  return extras.length > 0 ? `${base}, ${extras.join(' dengan ')}.` : `${base}.`;
-}
-
-
 
 function normalizeModelSlugPart(slug: string): string {
   return (slug || '')
@@ -2802,10 +2705,6 @@ function resolveCatalogModel(requestedId: string, models: CerraModel[]): CerraMo
     return models.find((m) => extractModelTailSlug(m.id) === tail);
   }
   return undefined;
-}
-
-function isAlwaysFreeFamily(modelId: string, name?: string, group?: string): boolean {
-  return /deepseek|gemma|nemotron/i.test(`${modelId || ''} ${name || ''} ${group || ''}`);
 }
 
 async function fetchAllFreeModels(): Promise<CerraModel[]> {

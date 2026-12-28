@@ -4,7 +4,6 @@ import type {
   CerraModel,
   CerraState,
   ChatConversation,
-  DepositRecord,
   Language,
   ModelsTierFilter,
   TabKey,

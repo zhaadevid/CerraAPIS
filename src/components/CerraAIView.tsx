@@ -181,17 +181,49 @@ function normalizeMarkdownFormatting(input: string): string {
   const out: string[] = [];
   let inFence = false;
 
+  const isTableSepLike = (line: string) => {
+    const t = line.trim();
+    // Matches valid OR malformed pipe separators like "| | --- | | |", "||---|", "| --- |"
+    return t.includes('|') && /-{2,}/.test(t) && /^[\s|:\-]+$/.test(t);
+  };
+  const isEmptyPipeRow = (line: string) => {
+    const t = line.trim();
+    return t.includes('|') && /^[\s|]+$/.test(t);
+  };
   const isTableRow = (line: string) => {
     const t = line.trim();
-    return t.startsWith('|') && t.includes('|', 1);
-  };
-  const isTableSep = (line: string) => {
-    const t = line.trim();
-    return /^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?$/.test(t);
+    return (
+      t.startsWith('|') &&
+      t.includes('|', 1) &&
+      !isTableSepLike(t) &&
+      !isEmptyPipeRow(t)
+    );
   };
   const isHorizontalRule = (line: string) => {
     const t = line.trim();
     return /^(?:-{3,}|\*{3,}|_{3,})$/.test(t);
+  };
+  const countTableCols = (row: string) => {
+    const stripped = row.trim().replace(/^\|/, '').replace(/\|$/, '');
+    return stripped.split('|').length;
+  };
+  const buildCleanSepRow = (rawSep: string, colCount: number) => {
+    const rawCells = rawSep
+      .trim()
+      .replace(/^\|/, '')
+      .replace(/\|$/, '')
+      .split('|')
+      .map((c) => c.trim())
+      .filter((c) => /:?-{2,}:?/.test(c));
+    const cols = Math.max(1, colCount);
+    const cells: string[] = [];
+    for (let c = 0; c < cols; c++) {
+      const ref = rawCells[c] || '---';
+      const left = ref.startsWith(':');
+      const right = ref.endsWith(':');
+      cells.push(`${left ? ':' : ''}---${right ? ':' : ''}`);
+    }
+    return `| ${cells.join(' | ')} |`;
   };
 
   for (let i = 0; i < lines.length; i++) {
@@ -209,16 +241,35 @@ function normalizeMarkdownFormatting(input: string): string {
       continue;
     }
 
-    // Remove stray markdown divider lines (--- / *** / ___)
-    if (isHorizontalRule(trimmed)) {
+    // Remove stray markdown divider lines (--- / *** / ___) and empty pipe-only lines (| | |)
+    if (isHorizontalRule(trimmed) || isEmptyPipeRow(trimmed)) {
       continue;
     }
 
     const prev = out.length > 0 ? out[out.length - 1].trim() : '';
     const next = i + 1 < lines.length ? lines[i + 1].trim() : '';
 
+    // Handle valid or malformed separator rows (e.g. "| | --- | | |")
+    if (isTableSepLike(trimmed)) {
+      const prevPrev = out.length > 1 ? out[out.length - 2].trim() : '';
+      const isRightAfterHeader =
+        isTableRow(prev) && !isTableRow(prevPrev) && !isTableSepLike(prevPrev);
+      if (isRightAfterHeader) {
+        const headerCols = countTableCols(prev);
+        out.push(buildCleanSepRow(trimmed, headerCols));
+      }
+      // Drop orphan or duplicate mid-table separator lines
+      continue;
+    }
+
     // Ensure a blank line before a GFM table header so remark-gfm always parses it
-    if (isTableRow(trimmed) && isTableSep(next) && prev !== '' && !isTableRow(prev)) {
+    if (
+      isTableRow(trimmed) &&
+      isTableSepLike(next) &&
+      prev !== '' &&
+      !isTableRow(prev) &&
+      !isTableSepLike(prev)
+    ) {
       out.push('');
     }
 
@@ -227,20 +278,12 @@ function normalizeMarkdownFormatting(input: string): string {
       out.push('');
     }
 
-    // Ensure separator row starts & ends with pipe cleanly
-    if (isTableSep(trimmed)) {
-      const fixed = `${trimmed.startsWith('|') ? '' : '|'}${trimmed}${trimmed.endsWith('|') ? '' : '|'}`;
-      out.push(fixed);
-      continue;
-    }
-
     // Ensure blank line right after the last row of a table before regular prose
     if (
       prev !== '' &&
-      isTableRow(prev) &&
+      (isTableRow(prev) || isTableSepLike(prev)) &&
       trimmed !== '' &&
-      !isTableRow(trimmed) &&
-      !isTableSep(trimmed)
+      !isTableRow(trimmed)
     ) {
       out.push('');
     }
@@ -299,6 +342,9 @@ function InlineSiteChip({
   sources?: CitationSource[];
 }) {
   const [favFailed, setFavFailed] = useState(false);
+  useEffect(() => {
+    setFavFailed(false);
+  }, [href]);
   const resolved = href ? resolveSourceForUrl(href, sources) : null;
   if (!resolved) {
     return <span>{children}</span>;
