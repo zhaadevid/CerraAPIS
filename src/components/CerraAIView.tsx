@@ -1323,6 +1323,7 @@ export function CerraAIView({
     let rawReasoning = '';
     let rawSources: CitationSource[] = [];
     let rawSearchTrace: SearchTrace | undefined;
+    let rawMedia: ChatMessage['media'];
     let streamDone = false;
     let lastFrameTime = 0;
     let lastRenderedLen = 0;
@@ -1533,6 +1534,7 @@ export function CerraAIView({
               | 'reasoning'
               | 'status'
               | 'sources'
+              | 'media'
               | 'search_start'
               | 'search_query'
               | 'search_source'
@@ -1543,6 +1545,7 @@ export function CerraAIView({
             query?: string;
             queries?: string[];
             source?: CitationSource;
+            media?: ChatMessage['media'];
             activeDomain?: string;
             activeFavicon?: string;
             durationMs?: number;
@@ -1739,6 +1742,12 @@ export function CerraAIView({
                   : m
               )
             );
+          } else if (evt.type === 'media' && evt.media?.url) {
+            rawMedia = evt.media;
+            const mediaSnapshot = evt.media;
+            updateConvLiveMessages(convId, (prev) =>
+              prev.map((m) => (m.id === assistantId ? { ...m, media: mediaSnapshot } : m))
+            );
           } else if (evt.type === 'error') {
             const streamErr = new Error(
               evt.error ||
@@ -1797,6 +1806,7 @@ export function CerraAIView({
                 (language === 'id' ? '(Tidak ada respons.)' : '(No response.)'),
               reasoning: rawReasoning.trim() || undefined,
               sources: rawSources.length > 0 ? rawSources : undefined,
+              media: rawMedia,
               search: rawSearchTrace
                 ? {
                     ...rawSearchTrace,
@@ -1849,6 +1859,7 @@ export function CerraAIView({
               ...m,
               content: cleanMsg,
               errorCode: errCode,
+              media: rawMedia,
               topupUrl: CERRA_SUPPORT_URL,
               modelId: currentModel.id,
               modelName: currentModel.name,
@@ -2306,7 +2317,7 @@ export function CerraAIView({
                     </div>
                   ) : null;
 
-                  // Image generation box (with shimmer skeleton loading & 3-dot Download/Bagikan menu)
+                  // Image generation & live webpage screenshot box (with shimmer skeleton loading & 3-dot Download/Bagikan menu)
                   if (msg.mediaLoading === 'image' || msg.media?.kind === 'image') {
                     return (
                       <div key={msg.id} className="animate-cerra-panel w-full space-y-2.5 bg-transparent">
@@ -2316,15 +2327,24 @@ export function CerraAIView({
                           loading={msg.mediaLoading === 'image'}
                           language={language}
                         />
-                        {msg.content && (
-                          <div className="max-w-xl text-sm text-[#0D1F18]">
+                        {!msg.content && isThisMsgStreaming ? (
+                          <ThinkingIndicator
+                            language={language}
+                            label={liveStatus || undefined}
+                          />
+                        ) : msg.content ? (
+                          <div
+                            className={`text-sm text-[#0D1F18] ${
+                              msg.content.length > 220 ? 'max-w-full' : 'max-w-xl'
+                            }`}
+                          >
                             <MarkdownRenderer
                               content={msg.content}
                               uiLanguage={language}
-                              streaming={false}
+                              streaming={isThisMsgStreaming}
                             />
                           </div>
-                        )}
+                        ) : null}
                       </div>
                     );
                   }
